@@ -30,6 +30,9 @@ func (ds *DirectSearch) getConn(ctx context.Context) (*nntpPool.NNTPConn, error)
 	if err != nil {
 		return nil, err
 	}
+	if conn.CurrentGroup() == ds.group { // pooled connection already in the group: skip a round trip
+		return conn, nil
+	}
 	_, _, _, err = conn.Group(ds.group)
 	if err != nil {
 		ds.pool.Put(conn)

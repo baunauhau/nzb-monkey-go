@@ -175,5 +175,14 @@ show_counter = true
 # Only allow one instance of the direct search to run at the same time
 # (prevents too many connection errors if more than one search is started at the same time)
 one_instance_only = true
+# Ask the server to compress header data (XFEATURE COMPRESS GZIP, e.g. Giganews);
+# ignored if the server does not support it (default = true)
+compression = true
+# Fast scan: read only the subjects (XHDR), search outward from the provided date and
+# fetch full headers only for matches (default = true; false = classic full overview scan)
+fast_scan = true
+# Fast scan: stop as soon as a complete post (all files, all segments) has been found
+# (default = true; false = always scan the whole time window, e.g. to find reposts)
+stop_when_complete = true
 `, "\n")
 }

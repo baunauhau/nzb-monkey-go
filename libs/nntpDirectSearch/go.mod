@@ -13,3 +13,9 @@ require (
 	golang.org/x/net v0.25.0 // indirect
 	golang.org/x/text v0.15.0 // indirect
 )
+
+replace (
+	github.com/Tensai75/nntp => ../nntp
+	github.com/Tensai75/nntpPool => ../nntpPool
+	github.com/Tensai75/subjectparser => ../subjectparser
+)

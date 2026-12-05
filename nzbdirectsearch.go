@@ -22,6 +22,7 @@ var endDate int64
 var searchInGroupError error
 var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
+var fastScanStoppedEarly bool
 
 var FormatNumberWithApostrophe = func(n uint) string {
 	return nntpDirectSearch.FormatNumberWithApostrophe(n)
@@ -228,6 +229,9 @@ func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
 		peakMbitPerSecond = float64(peakBytesPerSecond) * 8 / 1000000
 	}
 	Log.Info("Scan completed in %s with %s messages processed", formattedDuration, formattedLinesRead)
+	if fastScanStoppedEarly {
+		Log.Info("Stopped early: a complete post was found (set stop_when_complete = false to scan the whole range)")
+	}
 	Log.Info("Average rate: %s messages/s / %.2f Mbit/s", formattedAverageMessagesPerSecond, averageMbitPerSecond)
 	Log.Info("Peak rate:    %s messages/s / %.2f Mbit/s", formatedPeakMessagesPerSecond, peakMbitPerSecond)
 	fmt.Println()
@@ -287,7 +291,31 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 
 	// scan for header
 	var nzbFiles []*nzbparser.Nzb
-	nzbFiles, err = directSearch.MessageScanner(args.Header, firstMessageID, lastMessageID, iterationFunc)
+	if conf.Directsearch.FastScan {
+		// the provided date lies between start and end date: interpolate its article number
+		// and scan outward from there
+		center := firstMessageID
+		if endDate > startDate && lastMessageID > firstMessageID {
+			frac := float64(args.UnixDate-startDate) / float64(endDate-startDate)
+			center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
+		}
+		Log.Debug("Fast scan: starting at message %s (interpolated for the provided date)", FormatNumberWithApostrophe(center))
+		nzbFiles, err = directSearch.FastMessageScanner(args.Header, firstMessageID, lastMessageID,
+			nntpDirectSearch.FastScanOptions{
+				Center:           center,
+				StopWhenComplete: conf.Directsearch.StopWhenComplete,
+				Stats: func(s nntpDirectSearch.FastScanStats) {
+					Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
+						s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),
+						s.Hits, s.StoppedEarly, s.Phase1.Round(time.Millisecond), s.Phase2.Round(time.Millisecond))
+					if s.StoppedEarly {
+						fastScanStoppedEarly = true
+					}
+				},
+			}, iterationFunc)
+	} else {
+		nzbFiles, err = directSearch.MessageScanner(args.Header, firstMessageID, lastMessageID, iterationFunc)
+	}
 	bar.ChangeMax64(int64(directSearch.GetLinesRead()))
 	bar.Finish()
 	fmt.Println()

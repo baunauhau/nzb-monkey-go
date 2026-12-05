@@ -54,6 +54,7 @@ type Conn struct {
 	r     *bufio.Reader
 	br    *bodyReader
 	close bool
+	fast  *fastState // compression / XOVER fallback state (fastread.go)
 }
 
 // A Group gives information about a single news group on the server.
@@ -191,7 +192,7 @@ func maybeId(cmd, id string) string {
 func newConn(c net.Conn) (res *Conn, err error) {
 	res = &Conn{
 		conn: c,
-		r:    bufio.NewReaderSize(c, 4096),
+		r:    bufio.NewReaderSize(c, 256*1024),
 	}
 
 	if _, err = res.r.ReadString('\n'); err != nil {
@@ -228,6 +229,14 @@ func DialTLS(network, addr string, config *tls.Config) (*Conn, error) {
 }
 
 func (c *Conn) body() io.Reader {
+	if c.lastCompressed() {
+		var buf bytes.Buffer
+		err := c.readCompressedLines(func(l []byte) error { buf.Write(l); buf.WriteByte('\n'); return nil })
+		if err != nil {
+			return errReader{err}
+		}
+		return &buf
+	}
 	c.br = &bodyReader{c: c}
 	return c.br
 }
@@ -236,6 +245,11 @@ func (c *Conn) body() io.Reader {
 // stopping at a line containing only a . (Convenience method for
 // LIST, etc.)
 func (c *Conn) readStrings() ([]string, error) {
+	if c.lastCompressed() {
+		var sv []string
+		err := c.readCompressedLines(func(l []byte) error { sv = append(sv, string(l)); return nil })
+		return sv, err
+	}
 	var sv []string
 	for {
 		line, err := c.r.ReadString('\n')
@@ -297,6 +311,7 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 	}
 	code = uint(i)
 	line = line[4:]
+	c.state().lastStatus = line
 	if 1 <= expectCode && expectCode < 10 && code/100 != expectCode ||
 		10 <= expectCode && expectCode < 100 && code/10 != expectCode ||
 		100 <= expectCode && expectCode < 1000 && code != expectCode {
@@ -453,6 +468,22 @@ func (c *Conn) OverviewReader(begin, end int) (*bufio.Reader, error) {
 			return nil, err
 		}
 	}
+	if c.lastCompressed() {
+		// compressed response: decompress it and hand out the plain text incl. terminator
+		var buf bytes.Buffer
+		if err := c.readCompressedLines(func(l []byte) error {
+			if len(l) > 0 && l[0] == '.' {
+				buf.WriteByte('.') // re-stuff: callers expect the wire format
+			}
+			buf.Write(l)
+			buf.WriteString("\r\n")
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		buf.WriteString(".\r\n")
+		return bufio.NewReaderSize(&buf, 128*1024), nil
+	}
 	return c.r, nil
 }
 
@@ -546,6 +577,7 @@ func (c *Conn) Group(group string) (number, low, high int, err error) {
 		n[i] = c
 	}
 	number, low, high = n[0], n[1], n[2]
+	c.state().group = group
 	return
 }
 

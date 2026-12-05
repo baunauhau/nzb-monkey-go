@@ -52,6 +52,7 @@ func initNntpPool() error {
 		Pass:                  conf.Directsearch.Password,
 		ConnWaitTime:          time.Duration(10) * time.Second,
 		MaxConns:              uint32(conf.Directsearch.Connections),
+		Compression:           conf.Directsearch.Compression,
 		IdleTimeout:           30 * time.Second,
 		HealthCheck:           true,
 		MaxConnErrors:         3,

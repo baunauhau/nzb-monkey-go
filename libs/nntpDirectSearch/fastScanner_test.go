@@ -1,0 +1,233 @@
+package nntpDirectSearch
+
+import (
+	"bufio"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Tensai75/nntpPool"
+)
+
+// fake NNTP server: articles 1..total; the wanted post (3 files, 2+2+1 segments) is
+// spread around article 70,000; one XHDR chunk hangs once to exercise re-requesting.
+type fakeNNTP struct {
+	total     int
+	hits      map[int]string
+	hangChunk int // first article of the chunk that hangs on its first request
+	hung      atomic.Bool
+	xhdrCalls atomic.Int64
+	xhdrArts  atomic.Int64
+}
+
+func newFakeNNTP() *fakeNNTP {
+	f := &fakeNNTP{total: 200000, hits: map[int]string{}, hangChunk: 60001}
+	post := []struct {
+		name string
+		segs int
+	}{{"secret.part1.rar", 2}, {"secret.part2.rar", 2}, {"secret.par2", 1}}
+	n := 70010
+	for i, p := range post {
+		for s := 1; s <= p.segs; s++ {
+			f.hits[n] = fmt.Sprintf(`[%d/3] - "%s" yEnc (%d/%d)`, i+1, p.name, s, p.segs)
+			n += 37
+		}
+	}
+	return f
+}
+
+func (f *fakeNNTP) subject(n int) string {
+	if s, ok := f.hits[n]; ok {
+		return s
+	}
+	return fmt.Sprintf(`[1/9] - "noise%07d.rar" yEnc (1/1)`, n)
+}
+
+func (f *fakeNNTP) serve(t *testing.T, l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go f.handle(c)
+	}
+}
+
+func (f *fakeNNTP) handle(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	w := bufio.NewWriter(c)
+	compress := false
+	fmt.Fprint(w, "200 fake\r\n")
+	w.Flush()
+	send := func(code, text string) {
+		if compress {
+			var buf bytes.Buffer
+			z := zlib.NewWriter(&buf)
+			z.Write([]byte(text + ".\r\n"))
+			z.Close()
+			fmt.Fprintf(w, "%s ok [COMPRESS=GZIP]\r\n", code)
+			w.Write(buf.Bytes())
+			w.WriteString(".\r\n")
+		} else {
+			fmt.Fprintf(w, "%s ok\r\n%s.\r\n", code, text)
+		}
+	}
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.Fields(strings.TrimSpace(line))
+		if len(cmd) == 0 {
+			continue
+		}
+		switch strings.ToUpper(cmd[0]) {
+		case "AUTHINFO":
+			if strings.ToUpper(cmd[1]) == "USER" {
+				fmt.Fprint(w, "381 more\r\n")
+			} else {
+				fmt.Fprint(w, "281 ok\r\n")
+			}
+		case "XFEATURE":
+			compress = true
+			fmt.Fprint(w, "290 ok\r\n")
+		case "DATE":
+			fmt.Fprint(w, "111 20261205000000\r\n")
+		case "GROUP":
+			fmt.Fprintf(w, "211 %d 1 %d %s\r\n", f.total, f.total, cmd[1])
+		case "XHDR":
+			var a, b int
+			fmt.Sscanf(cmd[2], "%d-%d", &a, &b)
+			f.xhdrCalls.Add(1)
+			if a == f.hangChunk && f.hung.CompareAndSwap(false, true) {
+				w.Flush()
+				time.Sleep(3 * time.Second) // server-side stall
+			}
+			var sb strings.Builder
+			for n := a; n <= b && n <= f.total; n++ {
+				fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
+			}
+			f.xhdrArts.Add(int64(b - a + 1))
+			send("221", sb.String())
+		case "OVER":
+			fmt.Fprint(w, "400 Unrecognized command\r\n")
+		case "XOVER":
+			var a, b int
+			fmt.Sscanf(cmd[1], "%d-%d", &a, &b)
+			var sb strings.Builder
+			for n := a; n <= b && n <= f.total; n++ {
+				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\tSat, 05 Dec 2026 00:00:00 GMT\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), n)
+			}
+			send("224", sb.String())
+		case "QUIT":
+			fmt.Fprint(w, "205 bye\r\n")
+			w.Flush()
+			return
+		default:
+			fmt.Fprint(w, "500 what\r\n")
+		}
+		w.Flush()
+	}
+}
+
+func newTestSearch(t *testing.T, f *fakeNNTP) (*DirectSearch, func()) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.serve(t, l)
+	stop := make(chan struct{})
+	go func() { // the pool logs to unbuffered channels
+		for {
+			select {
+			case <-nntpPool.LogChan:
+			case <-nntpPool.WarnChan:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	pool, err := nntpPool.New(&nntpPool.Config{
+		Host: "127.0.0.1", Port: uint32(l.Addr().(*net.TCPAddr).Port), User: "u", Pass: "p",
+		MaxConns: 8, ConnWaitTime: time.Second, IdleTimeout: 30 * time.Second, HealthCheck: true,
+		Compression: true,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, err := New(pool, context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for range ds.Log {
+		}
+	}()
+	if err := ds.SetConfig(DirectSearchConfig{Connections: 8, Step: 10000, OverviewTimeout: 5, OverviewRetries: 3,
+		BoundariesScannerStep: 500, BoundariesScannerTolerance: 30}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.SwitchToGroup("alt.binaries.test"); err != nil {
+		t.Fatal(err)
+	}
+	return ds, func() { pool.Close(); l.Close(); close(stop) }
+}
+
+func TestFastMessageScanner(t *testing.T) {
+	cases := []struct {
+		name         string
+		center       uint
+		stop         bool
+		hedgeAfter   time.Duration
+		wantMaxArts  int64 // upper bound for articles read via XHDR
+		wantStopped  bool
+	}{
+		{"outward + early stop", 75000, true, 500 * time.Millisecond, 80000, true}, // 8 connections start 8 chunks at once
+		{"full scan with a hanging chunk", 75000, false, 500 * time.Millisecond, 210000, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeNNTP()
+			ds, done := newTestSearch(t, f)
+			defer done()
+			var stats FastScanStats
+			var mu sync.Mutex
+			progress := 0
+			nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+				Center: tc.center, StopWhenComplete: tc.stop, HedgeAfter: tc.hedgeAfter,
+				Stats: func(s FastScanStats) { stats = s },
+			}, func() { mu.Lock(); progress++; mu.Unlock() })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+				t.Fatalf("want 1 nzb with 3 files, got %d nzbs %+v", len(nzbs), nzbs)
+			}
+			segs := 0
+			for _, fl := range nzbs[0].Files {
+				segs += len(fl.Segments)
+			}
+			if segs != 5 {
+				t.Fatalf("want 5 segments, got %d", segs)
+			}
+			if stats.StoppedEarly != tc.wantStopped {
+				t.Fatalf("stopped early = %v, want %v (stats %+v)", stats.StoppedEarly, tc.wantStopped, stats)
+			}
+			if a := f.xhdrArts.Load(); a > tc.wantMaxArts {
+				t.Fatalf("read %d articles via XHDR, want <= %d (stats %+v)", a, tc.wantMaxArts, stats)
+			}
+			if !tc.stop && stats.ChunksHedged == 0 {
+				t.Fatalf("hanging chunk was not re-requested (stats %+v)", stats)
+			}
+			t.Logf("stats %+v, XHDR calls %d, articles %d, progress %d", stats, f.xhdrCalls.Load(), f.xhdrArts.Load(), progress)
+		})
+	}
+}

@@ -33,3 +33,11 @@ require (
 	golang.org/x/term v0.42.0 // indirect
 	golang.org/x/text v0.36.0 // indirect
 )
+
+// turbo: use the local, improved copies of the search libraries
+replace (
+	github.com/Tensai75/nntp => ./libs/nntp
+	github.com/Tensai75/nntpDirectSearch => ./libs/nntpDirectSearch
+	github.com/Tensai75/nntpPool => ./libs/nntpPool
+	github.com/Tensai75/subjectparser => ./libs/subjectparser
+)

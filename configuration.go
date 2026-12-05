@@ -107,6 +107,9 @@ type DirectSearch struct {
 	OneInstanceOnly            bool   `ini:"one_instance_only"`
 	BoundariesScannerStep      int    `ini:"boundaries_scanner_step"`
 	BoundariesScannerTolerance int    `ini:"boundaries_scanner_tolerance"`
+	Compression                bool   `ini:"compression"`
+	FastScan                   bool   `ini:"fast_scan"`
+	StopWhenComplete           bool   `ini:"stop_when_complete"`
 }
 
 // configuration structure
@@ -145,6 +148,9 @@ func loadConfig() {
 			OneInstanceOnly:            true, // Default must stay aligned with the generated config's one_instance_only value.
 			BoundariesScannerStep:      500,
 			BoundariesScannerTolerance: 30,
+			Compression:                true,
+			FastScan:                   true,
+			StopWhenComplete:           true,
 		},
 	}
 

@@ -37,3 +37,8 @@ oryxBuildBinary
 
 # dont ignore gh action yml
 !.github/workflows/build_and_publish.yml
+test.conf
+test-nzb/
+nzb-monkey-go-turbo
+nzb-monkey-go-orig
+bench-*.log
