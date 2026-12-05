@@ -110,3 +110,45 @@ func parseDateHint(text string, now time.Time) (dateHint, error) {
 	}
 	return dateHint{}, fmt.Errorf("cannot read '%s'", text)
 }
+
+const widenPromptTimeout = 30 * time.Second
+
+// askToWidenWindow: nothing found - offer to double the search window (30 s, default no).
+func askToWidenWindow() bool {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return false
+	}
+	describe := func() string {
+		if noDateWindow {
+			return fmt.Sprintf("the last %d h", conf.Directsearch.NoDateHours)
+		}
+		return fmt.Sprintf("-%d h / +%d h", conf.Directsearch.Hours, conf.Directsearch.ForwardHours)
+	}
+	current := describe()
+	fmt.Printf("\n   Not found in %s. Double the search window and search again?\n", current)
+	fmt.Printf("   [y = yes, Enter or %d s = no, quit]: ", int(widenPromptTimeout.Seconds()))
+	input := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		input <- strings.ToLower(strings.TrimSpace(line))
+	}()
+	select {
+	case text := <-input:
+		if text != "y" && text != "yes" && text != "j" && text != "ja" {
+			Log.Info("Not widening the search window")
+			return false
+		}
+	case <-time.After(widenPromptTimeout):
+		fmt.Println()
+		Log.Info("No input within %d s: not widening the search window", int(widenPromptTimeout.Seconds()))
+		return false
+	}
+	if noDateWindow {
+		conf.Directsearch.NoDateHours *= 2
+	} else {
+		conf.Directsearch.Hours *= 2
+		conf.Directsearch.ForwardHours *= 2
+	}
+	Log.Info("Search window widened from %s to %s", current, describe())
+	return true
+}

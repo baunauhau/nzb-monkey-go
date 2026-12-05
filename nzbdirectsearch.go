@@ -38,6 +38,15 @@ func probeSpacing(rangeSize uint) uint {
 	return max(uint(groupRate*300), 20000)
 }
 
+// envInt: integer from an environment variable (for tests), else the config value
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v >= 0 {
+		Log.Info("%s=%d (from the environment)", name, v)
+		return v
+	}
+	return def
+}
+
 func absDiffUint(a, b uint) uint {
 	if a > b {
 		return a - b
@@ -132,15 +141,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	}
 
 	// set start and end date for search
-	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
-	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
-	if noDateWindow {
-		startDate = args.UnixDate - int64(conf.Directsearch.NoDateHours*60*60)
-		endDate = args.UnixDate
-	}
-	if !args.IsTimestamp {
-		endDate += 60 * 60 * 24
-	}
+	setSearchWindow()
 
 	// acquire lock if configured to allow only one instance of the direct search
 	if conf.Directsearch.OneInstanceOnly {
@@ -193,6 +194,20 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 	}()
 
+	// search; with the fast scan the user may widen the window when nothing was found
+	for {
+		if searchGroups(name) || !conf.Directsearch.FastScan {
+			return nil
+		}
+		if !askToWidenWindow() {
+			return nil
+		}
+		setSearchWindow()
+	}
+}
+
+// searchGroups searches all groups of the link once; true if anything was found.
+func searchGroups(name string) (found bool) {
 	// fast scan with several groups: determine all ranges first (cheap), then scan the
 	// group with the fewest articles first; crossposts are the same articles, so a
 	// complete post ends the search
@@ -226,7 +241,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		group := plan.group
 		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {
 			Log.Info("Skipping other groups based on config settings.")
-			return nil
+			return found
 		}
 		Log.Info("Searching in group '%s' ...", group)
 		searchInGroupError = nil
@@ -241,6 +256,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 			continue
 		}
 		complete := false
+		found = true
 		for _, nzb := range nzbFiles {
 			nzbparser.MakeUnique(nzb)
 			nzbparser.ScanNzbFile(nzb)
@@ -255,10 +271,24 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && i < len(plans)-1 {
 			Log.Info("Complete post found in '%s': skipping the remaining groups (stop_when_complete)", group)
-			return nil
+			return true
 		}
 	}
-	return nil
+	return found
+}
+
+// setSearchWindow derives start and end date of the search from the date and the
+// configured hours (or no_date_hours when the link has no date).
+func setSearchWindow() {
+	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
+	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
+	if noDateWindow {
+		startDate = args.UnixDate - int64(conf.Directsearch.NoDateHours*60*60)
+		endDate = args.UnixDate
+	}
+	if !args.IsTimestamp {
+		endDate += 60 * 60 * 24
+	}
 }
 
 // groupPlan: the search range of one group, determined before scanning.
@@ -472,6 +502,8 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 				Center:           center,
 				StopWhenComplete: conf.Directsearch.StopWhenComplete,
 				ProbeSpacing:     probeSpacing(lastMessageID - firstMessageID + 1),
+				ProbeConns:       envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
+				ProbeDelay:       time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
 				Stats: func(s nntpDirectSearch.FastScanStats) {
 					Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
 						s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),

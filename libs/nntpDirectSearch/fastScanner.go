@@ -52,11 +52,14 @@ type FastScanOptions struct {
 	// them long before the scan gets there; the scan is then re-centered on the hit.
 	// Good value: ~5 minutes of the group's volume in articles.
 	ProbeSpacing uint
-	// ProbeConns: connections used for probing (default max(4, Connections/5)).
+	// ProbeConns: connections probing the coarse grid (default: all). After the coarse
+	// grid, all but max(4, Connections/5) of them switch to scanning; the rest probe the
+	// finer grids. Measured on the test provider: large post 43.5 M articles away hit after ~8 s, small
+	// post (not hittable) only ~1 coarse grid (~8 s) later than without probing.
 	ProbeConns int
 	// ProbeWindow: subjects per probe (default 100).
 	ProbeWindow uint
-	// ProbeDelay: probing starts only if there is no hit after this time (default 10 s);
+	// ProbeDelay: probing starts only if there is no hit after this time (0 = at once);
 	// until then the probe connections scan, so posts near the center lose nothing.
 	ProbeDelay time.Duration
 }
@@ -467,28 +470,28 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 	conns := max(1, int(ds.config.Connections))
 	probeConns := 0
 	var probes []uint
+	coarseEnd, keepProbing := 0, 0 // after the coarse grid only keepProbing connections go on probing
 	if opts.ProbeSpacing > 0 && conns >= 8 {
 		probeConns = opts.ProbeConns
 		if probeConns <= 0 {
-			probeConns = max(4, conns/5)
+			probeConns = conns
 		}
-		probeConns = min(probeConns, conns/2)
+		probeConns = min(probeConns, conns)
 		if opts.ProbeWindow == 0 {
 			opts.ProbeWindow = 100
-		}
-		if opts.ProbeDelay == 0 {
-			opts.ProbeDelay = 10 * time.Second
 		}
 		center := opts.Center
 		if center == 0 || center > last {
 			center = last
 		}
-		probes = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.ChunkSize, 20000)
+		probes, coarseEnd = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.ChunkSize, 20000)
+		keepProbing = min(probeConns, max(4, conns/5))
 	}
 	var (
 		probeNext int
 		probeDone bool
 		scanStart = time.Now()
+		probing   = probeConns // probe workers still probing
 	)
 	// recenter re-orders the chunks not started yet by distance to the hit (caller holds mu)
 	recenter := func(hit uint) {
@@ -497,18 +500,27 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 	}
 	probeWorker := func() {
 		defer worker(time.Time{}) // when probing is over, help scanning
-		// first scan like everybody else: most posts sit near the center and are found
-		// within seconds; probe only if there is no hit after ProbeDelay
-		worker(scanStart.Add(opts.ProbeDelay))
-		mu.Lock()
-		if len(hits) > 0 || stopped {
-			probeDone = true
+		// with a delay: first scan like everybody else (most posts sit near the center and
+		// are found within seconds); probe only if there is no hit after ProbeDelay
+		if opts.ProbeDelay > 0 {
+			worker(scanStart.Add(opts.ProbeDelay))
+			mu.Lock()
+			if len(hits) > 0 || stopped {
+				probeDone = true
+			}
+			mu.Unlock()
 		}
-		mu.Unlock()
 		for {
 			mu.Lock()
 			if stopped || probeDone || probeNext >= len(probes) {
 				probeDone = true
+				mu.Unlock()
+				return
+			}
+			if probeNext >= coarseEnd && probing > keepProbing {
+				// coarse grid done (it catches large posts): extra probe connections scan now,
+				// a few keep probing the finer grids for medium-sized posts
+				probing--
 				mu.Unlock()
 				return
 			}
@@ -713,9 +725,9 @@ func itoa(n int) string {
 
 // probeGrid returns probe positions around center, coarse to fine: first every `spacing`
 // articles, then the midpoints, then the quarter points, ... until the pitch drops below
-// minPitch. Within each level positions are ordered by distance to center.
-func probeGrid(center, first, last, spacing, minPitch uint, maxProbes int) []uint {
-	var out []uint
+// minPitch. Within each level positions are ordered by distance to center. coarseEnd is
+// the number of positions of the first (coarse) level.
+func probeGrid(center, first, last, spacing, minPitch uint, maxProbes int) (out []uint, coarseEnd int) {
 	add := func(off uint) bool {
 		ok := false
 		if center+off <= last && center+off >= center {
@@ -730,17 +742,18 @@ func probeGrid(center, first, last, spacing, minPitch uint, maxProbes int) []uin
 	}
 	for j := uint(0); add(j * spacing); j++ {
 		if len(out) >= maxProbes {
-			return out
+			return out, len(out)
 		}
 	}
+	coarseEnd = len(out)
 	for pitch := spacing; pitch/2 >= minPitch; pitch /= 2 {
 		for j := uint(0); add(j*pitch + pitch/2); j++ {
 			if len(out) >= maxProbes {
-				return out
+				return out, coarseEnd
 			}
 		}
 	}
-	return out
+	return out, coarseEnd
 }
 
 func chunkMid(c *fastChunk) uint { return c.first + (c.last-c.first)/2 }

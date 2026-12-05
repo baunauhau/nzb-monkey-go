@@ -112,6 +112,8 @@ type DirectSearch struct {
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
 	NoDateHours                int    `ini:"no_date_hours"`
 	Probing                    bool   `ini:"probing"`
+	ProbeConnections           int    `ini:"probe_connections"`
+	ProbeDelay                 int    `ini:"probe_delay"`
 }
 
 // configuration structure

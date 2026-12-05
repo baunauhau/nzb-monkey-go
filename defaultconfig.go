@@ -194,5 +194,10 @@ no_date_hours = 72
 # the provided date while the others scan; large posts are hit early and the scan jumps
 # there (default = true)
 probing = true
+# Connections probing the coarse grid first (default = 0 = all connections); afterwards
+# 20% (at least 4) go on probing finer grids while the others scan
+probe_connections = 0
+# Seconds without a hit before probing starts (default = 0 = probe at once, in parallel)
+probe_delay = 0
 `, "\n")
 }
