@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"log"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/acarl005/stripansi"
@@ -66,7 +68,7 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// log error
 	if logType == "error" {
 		if args.Debug {
-			logger.Printf("ERROR: %s\n", stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n")))
+			logger.Printf("ERROR: %s\n", maskSecrets(stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n"))))
 		}
 		color.Set(color.FgRed)
 		fmt.Printf("   ERROR:    %s\n", fmt.Sprintf(logText, vars...))
@@ -76,7 +78,7 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// log warn
 	if logType == "warn" {
 		if args.Debug {
-			logger.Printf("WARNING: %s\n", stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n")))
+			logger.Printf("WARNING: %s\n", maskSecrets(stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n"))))
 		}
 		color.Set(color.FgYellow)
 		fmt.Printf("   WARNING:  %s\n", fmt.Sprintf(logText, vars...))
@@ -86,7 +88,7 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// log info
 	if logType == "info" {
 		if args.Debug {
-			logger.Printf("INFO: %s\n", stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n")))
+			logger.Printf("INFO: %s\n", maskSecrets(stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n"))))
 		}
 		fmt.Printf("   %s\n", fmt.Sprintf(logText, vars...))
 	}
@@ -94,7 +96,7 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// log success
 	if logType == "success" {
 		if args.Debug {
-			logger.Printf("SUCCESS: %s\n", stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n")))
+			logger.Printf("SUCCESS: %s\n", maskSecrets(stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n"))))
 		}
 		color.Set(color.FgGreen)
 		fmt.Printf("   SUCCESS:  %s\n", fmt.Sprintf(logText, vars...))
@@ -103,14 +105,31 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 	// log debug
 	if logType == "debug" && args.Debug {
-		logger.Printf("DEBUG: %s\n", stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n")))
+		logger.Printf("DEBUG: %s\n", maskSecrets(stripansi.Strip(strings.Trim(fmt.Sprintf(logText, vars...), "\n"))))
 	}
 
 }
 
+// maskSecrets hides the extraction password (plain and URL-encoded, e.g. inside the
+// NZBLNK URI or the NZB file name) in the log file. The console still shows it.
+func maskSecrets(text string) string {
+	// p= of any NZBLNK URI, however it is encoded
+	text = nzblnkPassword.ReplaceAllString(text, "${1}***")
+	pw := args.Password
+	if len(pw) < 3 {
+		return text
+	}
+	for _, v := range []string{pw, url.QueryEscape(pw), url.PathEscape(pw), strings.ReplaceAll(url.QueryEscape(pw), "+", "%20")} {
+		text = strings.ReplaceAll(text, v, "***")
+	}
+	return text
+}
+
+var nzblnkPassword = regexp.MustCompile(`(nzblnk:[^\s]*?[?&]p=)[^&\s]*`)
+
 func initLogger(file string) {
 	var err error
-	if logFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0666); err == nil {
+	if logFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
 		logger = log.New(logFile, "", log.Ldate|log.Ltime)
 		logger.Printf("INFO: %s %s started", appName, appVersion)
 	} else {
