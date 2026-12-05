@@ -21,6 +21,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -110,7 +111,14 @@ func (c *Conn) EnableCompression() bool {
 // goroutine while a read is in progress (the read then fails), e.g. to cancel a request
 // that hangs on the server. The owner of the connection must still discard it.
 func (c *Conn) Abort() {
+	atomic.StoreInt32(&c.aborted, 1)
 	c.conn.Close()
+}
+
+// Aborted reports whether Abort was called. A connection that was aborted - even after
+// its last request had already completed - must not be reused.
+func (c *Conn) Aborted() bool {
+	return atomic.LoadInt32(&c.aborted) == 1
 }
 
 // CurrentGroup returns the group selected by the last successful Group call ("" if none).

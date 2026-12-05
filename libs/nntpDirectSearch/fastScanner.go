@@ -17,6 +17,8 @@ package nntpDirectSearch
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -44,15 +46,31 @@ type FastScanOptions struct {
 	Depth int
 	// Stats, if set, is called once at the end with counters for logging.
 	Stats func(FastScanStats)
+	// ProbeSpacing enables "battleship" probing (0 = off): some connections read small
+	// windows of subjects on a grid around the center while the others scan. Large posts
+	// span many articles (e.g. 3,173 segments over ~35k articles), so a probe lands in
+	// them long before the scan gets there; the scan is then re-centered on the hit.
+	// Good value: ~5 minutes of the group's volume in articles.
+	ProbeSpacing uint
+	// ProbeConns: connections used for probing (default max(4, Connections/5)).
+	ProbeConns int
+	// ProbeWindow: subjects per probe (default 100).
+	ProbeWindow uint
+	// ProbeDelay: probing starts only if there is no hit after this time (default 10 s);
+	// until then the probe connections scan, so posts near the center lose nothing.
+	ProbeDelay time.Duration
 }
 
 // FastScanStats summarizes a FastMessageScanner run.
 type FastScanStats struct {
 	ChunksTotal, ChunksScanned, ChunksHedged int
-	SubjectsRead                            uint64
-	Hits                                    int
-	StoppedEarly                            bool
-	Phase1, Phase2                          time.Duration
+	SubjectsRead                             uint64
+	Hits                                     int
+	StoppedEarly                             bool
+	Phase1, Phase2                           time.Duration
+	Probes                                   int           // probe requests sent
+	ProbeHit                                 uint          // article of the first probe hit (0 = none)
+	ProbeHitAfter                            time.Duration // time from scan start to the probe hit
 }
 
 type fastChunk struct {
@@ -60,6 +78,7 @@ type fastChunk struct {
 	started     time.Time
 	copies      int
 	fails       uint
+	connFaults  uint // errors caused by dead connections (not counted as fails up to a limit)
 	done        bool
 	conns       []*nntpPool.NNTPConn
 }
@@ -235,6 +254,10 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		sort.SliceStable(chunks, func(i, j int) bool { return dist(chunks[i]) < dist(chunks[j]) })
 	}
 	stats.ChunksTotal = len(chunks)
+	chunkAt := make(map[uint]*fastChunk, len(chunks)) // chunk index by position -> chunk
+	for _, c := range chunks {
+		chunkAt[(c.first-first)/opts.ChunkSize] = c
+	}
 
 	var (
 		mu       sync.Mutex
@@ -301,12 +324,18 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 
 	// release gives the batch's chunks back after a failure (caller holds mu)
 	release := func(batch []*fastChunk, err error) {
+		connFault := errors.Is(err, net.ErrClosed) // a dead connection, not a problem of the chunk
 		for _, c := range batch {
 			c.copies--
 			if c.done || stopped {
 				continue
 			}
-			c.fails++
+			if connFault {
+				c.connFaults++
+			}
+			if !connFault || c.connFaults > 10 {
+				c.fails++
+			}
 			if c.fails > ds.config.OverviewRetries {
 				if fatalErr == nil {
 					fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
@@ -320,8 +349,12 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		}
 	}
 
-	worker := func() {
+	// worker scans chunks until the scan is over or, if until is set, that time has passed
+	worker := func(until time.Time) {
 		for {
+			if !until.IsZero() && time.Now().After(until) {
+				return
+			}
 			batch, more := pick()
 			if !more {
 				return
@@ -423,16 +456,109 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				}
 			}
 			mu.Unlock()
-			if err != nil {
+			if err != nil || conn.Aborted() { // aborted after its read finished: discard as well
 				conn.Close()
 			}
 			ds.pool.Put(conn)
 		}
 	}
 
+	// ---- battleship probing ----
+	conns := max(1, int(ds.config.Connections))
+	probeConns := 0
+	var probes []uint
+	if opts.ProbeSpacing > 0 && conns >= 8 {
+		probeConns = opts.ProbeConns
+		if probeConns <= 0 {
+			probeConns = max(4, conns/5)
+		}
+		probeConns = min(probeConns, conns/2)
+		if opts.ProbeWindow == 0 {
+			opts.ProbeWindow = 100
+		}
+		if opts.ProbeDelay == 0 {
+			opts.ProbeDelay = 10 * time.Second
+		}
+		center := opts.Center
+		if center == 0 || center > last {
+			center = last
+		}
+		probes = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.ChunkSize, 20000)
+	}
+	var (
+		probeNext int
+		probeDone bool
+		scanStart = time.Now()
+	)
+	// recenter re-orders the chunks not started yet by distance to the hit (caller holds mu)
+	recenter := func(hit uint) {
+		rest := chunks[next:]
+		sort.SliceStable(rest, func(i, j int) bool { return absDiff(chunkMid(rest[i]), hit) < absDiff(chunkMid(rest[j]), hit) })
+	}
+	probeWorker := func() {
+		defer worker(time.Time{}) // when probing is over, help scanning
+		// first scan like everybody else: most posts sit near the center and are found
+		// within seconds; probe only if there is no hit after ProbeDelay
+		worker(scanStart.Add(opts.ProbeDelay))
+		mu.Lock()
+		if len(hits) > 0 || stopped {
+			probeDone = true
+		}
+		mu.Unlock()
+		for {
+			mu.Lock()
+			if stopped || probeDone || probeNext >= len(probes) {
+				probeDone = true
+				mu.Unlock()
+				return
+			}
+			p := probes[probeNext]
+			probeNext++
+			if c := chunkAt[(p-first)/opts.ChunkSize]; c != nil && (c.done || c.copies > 0) {
+				mu.Unlock()
+				continue // the scan is already there
+			}
+			stats.Probes++
+			mu.Unlock()
+
+			conn, err := ds.getConn(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			var hit uint
+			err = conn.HeaderLines("Subject", int(p), int(min(p+opts.ProbeWindow-1, last)), func(num int, v []byte) error {
+				if hit == 0 && containsFold(v, needle) {
+					hit = uint(num)
+				}
+				return nil
+			})
+			if err != nil || conn.Aborted() {
+				conn.Close()
+			}
+			ds.pool.Put(conn)
+			if hit != 0 {
+				mu.Lock()
+				if !probeDone {
+					probeDone = true
+					stats.ProbeHit = hit
+					stats.ProbeHitAfter = time.Since(scanStart)
+					recenter(hit)
+				}
+				mu.Unlock()
+				return
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
-	for range max(1, int(ds.config.Connections)) {
-		wg.Go(worker)
+	for range conns - probeConns {
+		wg.Go(func() { worker(time.Time{}) })
+	}
+	for range probeConns {
+		wg.Go(probeWorker)
 	}
 	wg.Wait()
 	if fatalErr != nil {
@@ -583,4 +709,45 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// probeGrid returns probe positions around center, coarse to fine: first every `spacing`
+// articles, then the midpoints, then the quarter points, ... until the pitch drops below
+// minPitch. Within each level positions are ordered by distance to center.
+func probeGrid(center, first, last, spacing, minPitch uint, maxProbes int) []uint {
+	var out []uint
+	add := func(off uint) bool {
+		ok := false
+		if center+off <= last && center+off >= center {
+			out = append(out, center+off)
+			ok = true
+		}
+		if off > 0 && center >= first+off {
+			out = append(out, center-off)
+			ok = true
+		}
+		return ok
+	}
+	for j := uint(0); add(j * spacing); j++ {
+		if len(out) >= maxProbes {
+			return out
+		}
+	}
+	for pitch := spacing; pitch/2 >= minPitch; pitch /= 2 {
+		for j := uint(0); add(j*pitch + pitch/2); j++ {
+			if len(out) >= maxProbes {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func chunkMid(c *fastChunk) uint { return c.first + (c.last-c.first)/2 }
+
+func absDiff(a, b uint) uint {
+	if a > b {
+		return a - b
+	}
+	return b - a
 }

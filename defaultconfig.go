@@ -153,10 +153,12 @@ username = ""
 password = ""
 # Number of connections to use for the overview requests (default = 20)
 connections = 20
-# Number of hours to search backward from the provided date (default = 12)
-hours = 12
-# Number of hours to search forward from the provided date (default = 12)
-forward_hours = 12
+# Number of hours to search backward from the provided date (default = 72)
+# (forum dates are often days after the upload; the fast scan starts at the date and
+# stops at the first complete hit, so a wide window only costs time when it is needed)
+hours = 72
+# Number of hours to search forward from the provided date (default = 72)
+forward_hours = 72
 # Number of articles to read per overview request (default = 20000)
 step = 20000
 # Timeout in seconds for overview requests (default = 5)
@@ -188,5 +190,9 @@ stop_when_complete = true
 # without input the search goes backwards from now over this many hours
 # (default = 72; the scan stops at the first complete hit, so recent posts are found fast)
 no_date_hours = 72
+# Fast scan: "battleship" probing - some connections read small samples on a grid around
+# the provided date while the others scan; large posts are hit early and the scan jumps
+# there (default = true)
+probing = true
 `, "\n")
 }

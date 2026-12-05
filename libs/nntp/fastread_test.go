@@ -70,7 +70,7 @@ func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
 					w := zlib.NewWriter(&buf)
 					w.Write([]byte(text))
 					if cut {
-						w.Flush() // sync flush, stream never finished
+						w.Flush()                               // sync flush, stream never finished
 						w.Write([]byte("2999 lost partial li")) // compressed but not flushed: lost
 					} else {
 						w.Close()

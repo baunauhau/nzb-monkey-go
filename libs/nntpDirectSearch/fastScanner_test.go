@@ -198,12 +198,12 @@ func newTestSearch(t *testing.T, f *fakeNNTP) (*DirectSearch, func()) {
 
 func TestFastMessageScanner(t *testing.T) {
 	cases := []struct {
-		name         string
-		center       uint
-		stop         bool
-		hedgeAfter   time.Duration
-		wantMaxArts  int64 // upper bound for articles read via XHDR
-		wantStopped  bool
+		name        string
+		center      uint
+		stop        bool
+		hedgeAfter  time.Duration
+		wantMaxArts int64 // upper bound for articles read via XHDR
+		wantStopped bool
 	}{
 		{"outward + early stop", 75000, true, 1500 * time.Millisecond, 90000, true}, // in flight: 8 conns x 2 pipelined x 5000 (+1 chunk being started)
 		{"full scan with a hanging chunk", 75000, false, 1500 * time.Millisecond, 210000, false},
@@ -242,6 +242,17 @@ func TestFastMessageScanner(t *testing.T) {
 			if !tc.stop && stats.ChunksHedged == 0 {
 				t.Fatalf("hanging chunk was not re-requested (stats %+v)", stats)
 			}
+			// regression: connections aborted after their read had finished must not be
+			// reused by the next scan (seen live: "use of closed network connection")
+			f.hung.Store(false)
+			for again := 0; again < 2; again++ {
+				nzbs2, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+					Center: tc.center, StopWhenComplete: tc.stop, HedgeAfter: tc.hedgeAfter,
+				}, nil)
+				if err != nil || len(nzbs2) != 1 {
+					t.Fatalf("follow-up scan %d: %v, %d nzbs", again, err, len(nzbs2))
+				}
+			}
 			t.Logf("stats %+v, XHDR calls %d, articles %d, progress %d", stats, f.xhdrCalls.Load(), f.xhdrArts.Load(), progress)
 		})
 	}
@@ -254,8 +265,8 @@ func TestFastBoundaries(t *testing.T) {
 	targets := []time.Time{
 		fakeEpoch.Add(50000 * time.Second),
 		fakeEpoch.Add(150000 * time.Second),
-		fakeEpoch.Add(-time.Hour),             // before the first article
-		fakeEpoch.Add(999999 * time.Second),   // after the last article
+		fakeEpoch.Add(-time.Hour),           // before the first article
+		fakeEpoch.Add(999999 * time.Second), // after the last article
 	}
 	start := f.xhdrCalls.Load()
 	res, err := ds.FastBoundaries(targets, 30*time.Second, nil)
@@ -272,4 +283,56 @@ func TestFastBoundaries(t *testing.T) {
 		}
 	}
 	t.Logf("results %+v, probes %d", res, f.xhdrCalls.Load()-start)
+}
+
+// a large post far away from the center (articles 750,000-770,000 of 1,000,000, scan
+// starting at 20,000): probing must find it with far fewer subjects read
+func newBigPostNNTP() *fakeNNTP {
+	f := &fakeNNTP{total: 1000000, hits: map[int]string{}, hangChunk: -1}
+	n := 750000
+	for file := 1; file <= 20; file++ {
+		for seg := 1; seg <= 100; seg++ {
+			f.hits[n] = fmt.Sprintf(`[%02d/20] - "bigpost.part%02d.rar" yEnc (%d/100)`, file, file, seg)
+			n += 10 // every 10th article belongs to the post
+		}
+	}
+	return f
+}
+
+func TestFastMessageScannerProbing(t *testing.T) {
+	read := map[bool]int64{}
+	for _, probe := range []bool{false, true} {
+		f := newBigPostNNTP()
+		ds, done := newTestSearch(t, f)
+		var stats FastScanStats
+		opts := FastScanOptions{Center: 20000, StopWhenComplete: true, HedgeAfter: 2 * time.Second,
+			Stats: func(s FastScanStats) { stats = s }}
+		if probe {
+			opts.ProbeSpacing = 5000
+			opts.ProbeDelay = time.Millisecond // the fake server is far faster than a real one
+		}
+		nzbs, err := ds.FastMessageScanner("BIGPOST", 1, uint(f.total), opts, nil)
+		done()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(nzbs) != 1 || len(nzbs[0].Files) != 20 {
+			t.Fatalf("probe=%v: want 1 nzb with 20 files, got %d", probe, len(nzbs))
+		}
+		segs := 0
+		for _, fl := range nzbs[0].Files {
+			segs += len(fl.Segments)
+		}
+		if segs != 2000 {
+			t.Fatalf("probe=%v: want 2000 segments, got %d", probe, segs)
+		}
+		if probe && stats.ProbeHit == 0 {
+			t.Fatalf("no probe hit (stats %+v)", stats)
+		}
+		read[probe] = f.xhdrArts.Load()
+		t.Logf("probe=%v: XHDR articles %d, stats %+v", probe, read[probe], stats)
+	}
+	if read[true] >= read[false]*2/3 {
+		t.Fatalf("probing did not save enough: %d vs %d articles", read[true], read[false])
+	}
 }

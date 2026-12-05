@@ -55,6 +55,8 @@ type Conn struct {
 	br    *bodyReader
 	close bool
 	fast  *fastState // compression / XOVER fallback state (fastread.go)
+	// set by Abort from another goroutine; read with atomic (Go 1.16: no atomic.Bool)
+	aborted int32
 }
 
 // A Group gives information about a single news group on the server.
@@ -287,6 +289,9 @@ func (c *Conn) Authenticate(username, password string) error {
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
 	if c.close {
 		return 0, "", ProtocolError("connection closed")
+	}
+	if c.Aborted() {
+		return 0, "", ProtocolError("connection aborted")
 	}
 	if c.br != nil {
 		if err := c.br.discard(); err != nil {

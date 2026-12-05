@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +28,23 @@ var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
 var noDateWindow bool // no date in the link: window = the last no_date_hours
 
+// probeSpacing: grid spacing for battleship probing, ~5 minutes of the group's volume
+// (large posts span at least that). 0 = no probing (disabled, or the range is small enough
+// that the regular scan is faster).
+func probeSpacing(rangeSize uint) uint {
+	if !conf.Directsearch.Probing || groupRate <= 0 || rangeSize < 250000 {
+		return 0
+	}
+	return max(uint(groupRate*300), 20000)
+}
+
+func absDiffUint(a, b uint) uint {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
 // scanCenterUnix: where the outward scan starts. A date given as a whole day
 // (DD.MM.YYYY) means "some time that day": start at midday, not at midnight.
 func scanCenterUnix() int64 {
@@ -33,7 +53,9 @@ func scanCenterUnix() int64 {
 	}
 	return args.UnixDate
 }
-var fastCenter uint // article at the provided date, from FastBoundaries (0 = unknown)
+
+var fastCenter uint   // article at the provided date, from FastBoundaries (0 = unknown)
+var groupRate float64 // articles per second in the search window of the current group
 
 var FormatNumberWithApostrophe = func(n uint) string {
 	return nntpDirectSearch.FormatNumberWithApostrophe(n)
@@ -101,6 +123,14 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		conf.Directsearch.BoundariesScannerTolerance = 30
 	}
 
+	// NZB_MONKEY_HOURS=<n> overrides hours and forward_hours (testing wider windows
+	// without editing the config)
+	if v, err := strconv.Atoi(os.Getenv("NZB_MONKEY_HOURS")); err == nil && v > 0 {
+		Log.Info("Search window from NZB_MONKEY_HOURS: -%d h / +%d h", v, v)
+		conf.Directsearch.Hours = v
+		conf.Directsearch.ForwardHours = v
+	}
+
 	// set start and end date for search
 	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
 	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
@@ -163,8 +193,37 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 	}()
 
+	// fast scan with several groups: determine all ranges first (cheap), then scan the
+	// group with the fewest articles first; crossposts are the same articles, so a
+	// complete post ends the search
+	var plans []*groupPlan
+	if conf.Directsearch.FastScan && len(args.Groups) > 1 {
+		for _, group := range args.Groups {
+			Log.Info("Determining the search range in group '%s' ...", group)
+			plans = append(plans, planGroup(group))
+		}
+		sort.SliceStable(plans, func(i, j int) bool {
+			if (plans[i].err == nil) != (plans[j].err == nil) {
+				return plans[i].err == nil
+			}
+			return plans[i].size() < plans[j].size()
+		})
+		var order []string
+		for _, p := range plans {
+			if p.err == nil {
+				order = append(order, fmt.Sprintf("%s (%s articles)", p.group, FormatNumberWithApostrophe(p.size())))
+			}
+		}
+		Log.Info("Search order (smallest first): %s", strings.Join(order, ", "))
+	} else {
+		for _, group := range args.Groups {
+			plans = append(plans, &groupPlan{group: group, lazy: true})
+		}
+	}
+
 	// iterate over groups
-	for i, group := range args.Groups {
+	for i, plan := range plans {
+		group := plan.group
 		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {
 			Log.Info("Skipping other groups based on config settings.")
 			return nil
@@ -172,7 +231,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		Log.Info("Searching in group '%s' ...", group)
 		searchInGroupError = nil
 
-		nzbFiles, searchInGroupError := searchInGroup(group)
+		nzbFiles, searchInGroupError := searchInGroup(plan)
 		if searchInGroupError != nil {
 			Log.Error(searchInGroupError.Error())
 			continue
@@ -181,6 +240,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 			Log.Warn("No result found in group '%s'", group)
 			continue
 		}
+		complete := false
 		for _, nzb := range nzbFiles {
 			nzbparser.MakeUnique(nzb)
 			nzbparser.ScanNzbFile(nzb)
@@ -189,27 +249,72 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 				sort.Sort(nzb.Files[id].Segments)
 			}
 			processResult(nzb, name)
+			if nzb.Files.Len() >= nzb.TotalFiles && nzb.Segments >= nzb.TotalSegments {
+				complete = true
+			}
+		}
+		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && i < len(plans)-1 {
+			Log.Info("Complete post found in '%s': skipping the remaining groups (stop_when_complete)", group)
+			return nil
 		}
 	}
 	return nil
 }
 
-func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
+// groupPlan: the search range of one group, determined before scanning.
+type groupPlan struct {
+	group      string
+	boundaries nntpDirectSearch.BoundariesScannerResult
+	center     uint
+	err        error
+	lazy       bool // not planned yet (single group or classic scan): plan right before scanning
+}
 
-	// switch to group
-	err = directSearch.SwitchToGroup(group)
-	if err != nil {
-		return nil, fmt.Errorf("failed to switch to group '%s': %v", group, err)
+func (p *groupPlan) size() uint {
+	if p.boundaries.LastMessage.MessageID < p.boundaries.FirstMessage.MessageID {
+		return 0
 	}
+	return p.boundaries.LastMessage.MessageID - p.boundaries.FirstMessage.MessageID + 1
+}
 
-	// scan for first and last message
+// planGroup switches to the group and determines the article range of the search window.
+func planGroup(group string) *groupPlan {
+	p := &groupPlan{group: group}
+	if err := directSearch.SwitchToGroup(group); err != nil {
+		p.err = fmt.Errorf("failed to switch to group '%s': %v", group, err)
+		return p
+	}
 	Log.Info("Scanning for first and last message from %s to %s", time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
+	fastCenter = 0
 	boundaries, err := scanForBoundaries()
 	if err != nil {
-		return nil, fmt.Errorf("failed to scan for first and last message: %v", err)
+		p.err = fmt.Errorf("failed to scan for first and last message: %v", err)
+		return p
 	}
 	Log.Info("First message ID set to: %s - Average date: %s", FormatNumberWithApostrophe(boundaries.FirstMessage.MessageID), boundaries.FirstMessage.Date.Local().Format("02.01.2006 15:04 MST"))
 	Log.Info("Last message ID set to:  %s - Average date: %s", FormatNumberWithApostrophe(boundaries.LastMessage.MessageID), boundaries.LastMessage.Date.Local().Format("02.01.2006 15:04 MST"))
+	p.boundaries, p.center = boundaries, fastCenter
+	return p
+}
+
+func searchInGroup(plan *groupPlan) ([]*nzbparser.Nzb, error) {
+	if plan.lazy {
+		*plan = *planGroup(plan.group)
+	} else if plan.err == nil {
+		// planned earlier while other groups were looked at: select the group again
+		if err := directSearch.SwitchToGroup(plan.group); err != nil {
+			return nil, fmt.Errorf("failed to switch to group '%s': %v", plan.group, err)
+		}
+	}
+	if plan.err != nil {
+		return nil, plan.err
+	}
+	boundaries := plan.boundaries
+	fastCenter = plan.center
+	groupRate = 0
+	if d := boundaries.LastMessage.Date.Sub(boundaries.FirstMessage.Date).Seconds(); d > 0 {
+		groupRate = float64(plan.size()) / d // articles per second, for the probe spacing
+	}
 
 	// start peak rate measurement
 	Log.Debug("Starting peak rate measurement.")
@@ -366,10 +471,20 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 			nntpDirectSearch.FastScanOptions{
 				Center:           center,
 				StopWhenComplete: conf.Directsearch.StopWhenComplete,
+				ProbeSpacing:     probeSpacing(lastMessageID - firstMessageID + 1),
 				Stats: func(s nntpDirectSearch.FastScanStats) {
 					Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
 						s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),
 						s.Hits, s.StoppedEarly, s.Phase1.Round(time.Millisecond), s.Phase2.Round(time.Millisecond))
+					if s.Probes > 0 {
+						if s.ProbeHit > 0 {
+							Log.Debug("Fast scan: probe hit at message %s after %d probes / %s (distance from start: %s articles)",
+								FormatNumberWithApostrophe(s.ProbeHit), s.Probes, s.ProbeHitAfter.Round(time.Millisecond),
+								FormatNumberWithApostrophe(absDiffUint(s.ProbeHit, center)))
+						} else {
+							Log.Debug("Fast scan: %d probes, no probe hit", s.Probes)
+						}
+					}
 					if s.StoppedEarly {
 						fastScanStoppedEarly = true
 					}

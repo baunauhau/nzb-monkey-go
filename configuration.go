@@ -111,6 +111,7 @@ type DirectSearch struct {
 	FastScan                   bool   `ini:"fast_scan"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
 	NoDateHours                int    `ini:"no_date_hours"`
+	Probing                    bool   `ini:"probing"`
 }
 
 // configuration structure
@@ -137,8 +138,8 @@ func loadConfig() {
 	conf = Configuration{
 		Directsearch: DirectSearch{
 			Connections:                20,
-			Hours:                      12,
-			ForwardHours:               12,
+			Hours:                      72,
+			ForwardHours:               72,
 			Step:                       20000,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,
@@ -153,6 +154,7 @@ func loadConfig() {
 			FastScan:                   true,
 			StopWhenComplete:           true,
 			NoDateHours:                72,
+			Probing:                    true,
 		},
 	}
 

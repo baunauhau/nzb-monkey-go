@@ -411,8 +411,8 @@ func (cp *connectionPool) closeConn(conn *NNTPConn) {
 }
 
 func (cp *connectionPool) checkConnIsHealthy(conn NNTPConn) bool {
-	// closing already closed connection
-	if conn.closed {
+	// closing already closed (or aborted) connection
+	if conn.closed || (conn.Conn != nil && conn.Conn.Aborted()) {
 		cp.debug("closing already closed connection")
 		cp.closeConn(&conn)
 		return false
