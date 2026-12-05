@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Tensai75/nntpPool"
@@ -11,6 +13,8 @@ var (
 	pool    nntpPool.ConnectionPool
 	maxConn uint32
 )
+
+var tooManyConnsOnce sync.Once
 
 func initNntpPool() error {
 	var err error
@@ -22,8 +26,12 @@ func initNntpPool() error {
 				Log.Debug("NNTPPool%v", v)
 			case w := <-nntpPool.WarnChan:
 				warning := w.Error()
-				if strings.Contains(warning, "502") {
+				if strings.Contains(warning, "502") || strings.Contains(warning, "482") {
 					Log.Debug("NNTPPool%v", warning)
+					tooManyConnsOnce.Do(func() {
+						fmt.Println()
+						Log.Warn("The server reports too many connections - another download or search may be using this account. Waiting and retrying every 10 s; the search continues with the connections available.")
+					})
 				} else {
 					Log.Warn("NNTPPool%v", warning)
 				}

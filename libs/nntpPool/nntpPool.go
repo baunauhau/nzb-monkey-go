@@ -350,12 +350,18 @@ func (cp *connectionPool) addConn() {
 			cp.error(err)
 			// abort and handle error
 			abort()
-			if cp.maxTooManyConnsErrors > 0 && (err.Error()[0:3] == "482" || err.Error()[0:3] == "502") && cp.conns > 0 {
-				// handle too many connections error
-				cp.tooManyConnsErrors++
-				if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
-					cp.serverLimit = cp.conns
-					cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+			msg := err.Error()
+			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
+			if busy {
+				// "too many connections": another client of the account (a download, a second
+				// search) holds them. Not a failure: keep retrying every connWaitTime and work
+				// with the connections available; never counted towards maxConnErrors.
+				if cp.maxTooManyConnsErrors > 0 && cp.conns > 0 {
+					cp.tooManyConnsErrors++
+					if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
+						cp.serverLimit = cp.conns
+						cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+					}
 				}
 			} else {
 				// handle any other error

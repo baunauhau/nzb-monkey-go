@@ -1,6 +1,7 @@
 package nntpDirectSearch
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -215,4 +216,47 @@ func (n *callbackNotifier) processPending() {
 			n.callback()
 		}
 	}
+}
+
+// NormalizeHeader makes header and subject comparable: ASCII lower case, non-ASCII bytes
+// dropped, runs of whitespace collapsed to one space, trimmed. Posting tools often drop
+// umlauts and typographic characters: "Hörbuch-Sammlung – 2023" is posted as
+// "Hrbuch-Sammlung  2023"; both normalise to "hrbuch-sammlung 2023". dst is reused.
+func NormalizeHeader(src, dst []byte) []byte {
+	dst = dst[:0]
+	space := false
+	for _, c := range src {
+		if c >= 0x80 {
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			space = true
+			continue
+		}
+		if space && len(dst) > 0 {
+			dst = append(dst, ' ')
+		}
+		space = false
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+// headerMatcher checks normalised subjects for a normalised header (not concurrency safe:
+// one per goroutine).
+type headerMatcher struct {
+	needle []byte
+	buf    []byte
+}
+
+func newHeaderMatcher(header string) *headerMatcher {
+	return &headerMatcher{needle: NormalizeHeader([]byte(header), nil)}
+}
+
+func (m *headerMatcher) match(subject []byte) bool {
+	m.buf = NormalizeHeader(subject, m.buf)
+	return bytes.Contains(m.buf, m.needle)
 }

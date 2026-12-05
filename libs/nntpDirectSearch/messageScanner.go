@@ -208,6 +208,7 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 
 // overviewReader streams overview lines and dispatches matching entries.
 func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Reader, first, last, restart uint) {
+	matcher := newHeaderMatcher(ds.messageScanner.header)
 	type readResult struct {
 		line string
 		err  error
@@ -275,7 +276,7 @@ func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Re
 				ds.pool.Put(conn)
 				return
 			}
-			if strings.Contains(strings.ToLower(result.line), ds.messageScanner.headerLower) {
+			if matcher.match([]byte(result.line)) {
 				ds.messageScanner.linesScannerChannel <- result.line
 			} else {
 				ds.messageScanner.messagesRead.Add(1)
@@ -323,6 +324,7 @@ func (ds *DirectSearch) maybeRestartOverviewScanner(lineNumber, first, last, res
 
 // lineScanner parses overview lines into NZB structures.
 func (ds *DirectSearch) lineScanner() {
+	matcher := newHeaderMatcher(ds.messageScanner.header)
 	for {
 		select {
 		case <-ds.messageScanner.ctx.Done():
@@ -337,7 +339,7 @@ func (ds *DirectSearch) lineScanner() {
 				continue
 			}
 			subject := html.UnescapeString(strings.ToValidUTF8(overview.Subject, ""))
-			if strings.Contains(strings.ToLower(subject), ds.messageScanner.headerLower) {
+			if matcher.match([]byte(subject)) {
 				if subject, err := subjectparser.Parse(subject); err == nil {
 					var date int64
 					if date = overview.Date.Unix(); date < 0 {

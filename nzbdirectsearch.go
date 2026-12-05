@@ -502,6 +502,7 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 				Center:           center,
 				StopWhenComplete: conf.Directsearch.StopWhenComplete,
 				ProbeSpacing:     probeSpacing(lastMessageID - firstMessageID + 1),
+				OnEvent:          func(e string) { fmt.Println(); Log.Info("%s", e) },
 				ProbeConns:       envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
 				ProbeDelay:       time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
 				Stats: func(s nntpDirectSearch.FastScanStats) {

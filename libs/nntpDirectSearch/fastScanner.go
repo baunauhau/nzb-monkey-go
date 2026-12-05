@@ -18,6 +18,7 @@ package nntpDirectSearch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sort"
 	"strings"
@@ -59,6 +60,9 @@ type FastScanOptions struct {
 	ProbeConns int
 	// ProbeWindow: subjects per probe (default 100).
 	ProbeWindow uint
+	// OnEvent, if set, is called with short human-readable progress events (probing
+	// started, probe hit, coarse grid done).
+	OnEvent func(string)
 	// ProbeDelay: probing starts only if there is no hit after this time (0 = at once);
 	// until then the probe connections scan, so posts near the center lose nothing.
 	ProbeDelay time.Duration
@@ -271,7 +275,6 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		fatalErr error
 		hits     = map[uint]struct{}{}
 		seen     = &completeness{posts: map[string]*postFiles{}}
-		needle   = []byte(ms.headerLower)
 	)
 
 	stopAll := func() { // caller holds mu
@@ -407,11 +410,12 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				bytes    uint64
 			}
 			parts := make([]part, len(live))
+			matcher := newHeaderMatcher(ms.header)
 			err = conn.HeaderLinesPipelined("Subject", ranges, func(i, num int, v []byte) error {
 				p := &parts[i]
 				p.lines++
 				p.bytes += uint64(len(v))
-				if containsFold(v, needle) {
+				if matcher.match(v) {
 					p.hits = append(p.hits, uint(num))
 					p.subjects = append(p.subjects, string(v))
 				}
@@ -486,6 +490,10 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		}
 		probes, coarseEnd = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.ChunkSize, 20000)
 		keepProbing = min(probeConns, max(4, conns/5))
+		if opts.OnEvent != nil && len(probes) > 0 {
+			opts.OnEvent(fmt.Sprintf("Probing: %d connections sample %d subjects every %s articles outward from the start (%d positions on the coarse grid)",
+				probeConns, opts.ProbeWindow, FormatNumberWithApostrophe(opts.ProbeSpacing), coarseEnd))
+		}
 	}
 	var (
 		probeNext int
@@ -518,6 +526,10 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				return
 			}
 			if probeNext >= coarseEnd && probing > keepProbing {
+				if probing == probeConns && opts.OnEvent != nil {
+					opts.OnEvent(fmt.Sprintf("Probing: coarse grid done without a hit after %s - scanning outward from the start, %d connections keep probing finer",
+						time.Since(scanStart).Round(100*time.Millisecond), keepProbing))
+				}
 				// coarse grid done (it catches large posts): extra probe connections scan now,
 				// a few keep probing the finer grids for medium-sized posts
 				probing--
@@ -541,8 +553,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				continue
 			}
 			var hit uint
+			matcher := newHeaderMatcher(ms.header)
 			err = conn.HeaderLines("Subject", int(p), int(min(p+opts.ProbeWindow-1, last)), func(num int, v []byte) error {
-				if hit == 0 && containsFold(v, needle) {
+				if hit == 0 && matcher.match(v) {
 					hit = uint(num)
 				}
 				return nil
@@ -558,6 +571,11 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 					stats.ProbeHit = hit
 					stats.ProbeHitAfter = time.Since(scanStart)
 					recenter(hit)
+					if opts.OnEvent != nil {
+						opts.OnEvent(fmt.Sprintf("Probing: hit at message %s after %d probes / %s (%s articles from the start) - scanning around it",
+							FormatNumberWithApostrophe(hit), stats.Probes, stats.ProbeHitAfter.Round(100*time.Millisecond),
+							FormatNumberWithApostrophe(absDiff(hit, opts.Center))))
+					}
 				}
 				mu.Unlock()
 				return
@@ -657,29 +675,6 @@ func (ds *DirectSearch) fastFetchOverviews(ctx context.Context, ms *messageScann
 }
 
 // small allocation-free helpers for the hot loop
-
-func containsFold(s, lowerNeedle []byte) bool {
-	n := len(lowerNeedle)
-	if n == 0 {
-		return true
-	}
-	for i := 0; i+n <= len(s); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := s[i+j]
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != lowerNeedle[j] {
-				break
-			}
-		}
-		if j == n {
-			return true
-		}
-	}
-	return false
-}
 
 func indexByte(b []byte, c byte) int {
 	for i, x := range b {
