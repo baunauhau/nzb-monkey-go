@@ -23,6 +23,16 @@ var searchInGroupError error
 var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
+var noDateWindow bool // no date in the link: window = the last no_date_hours
+
+// scanCenterUnix: where the outward scan starts. A date given as a whole day
+// (DD.MM.YYYY) means "some time that day": start at midday, not at midnight.
+func scanCenterUnix() int64 {
+	if !args.IsTimestamp {
+		return args.UnixDate + 12*60*60
+	}
+	return args.UnixDate
+}
 var fastCenter uint // article at the provided date, from FastBoundaries (0 = unknown)
 
 var FormatNumberWithApostrophe = func(n uint) string {
@@ -44,7 +54,30 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return errors.New("no groups provided")
 	}
 	if args.UnixDate == 0 {
-		return errors.New("no date provided")
+		if !conf.Directsearch.FastScan {
+			return errors.New("no date provided")
+		}
+		// fast scan without a date: ask for an approximate date (5 s), otherwise search
+		// backwards from now. The scan goes outward from the newest article and stops at the
+		// first complete hit, so recent posts are found quickly (window: no_date_hours)
+		if conf.Directsearch.NoDateHours <= 0 {
+			conf.Directsearch.NoDateHours = 72
+		}
+		if hint := askForDate(); hint.set {
+			if hint.isDay { // same as d=DD.MM.YYYY: the day at 00:00, scan starts at midday
+				day := hint.center.Add(-12 * time.Hour)
+				args.UnixDate = day.Unix()
+				args.IsTimestamp = false
+			} else {
+				args.UnixDate = hint.center.Unix()
+				args.IsTimestamp = true
+			}
+		} else {
+			args.UnixDate = time.Now().Unix()
+			args.IsTimestamp = true
+			noDateWindow = true
+			Log.Warn("No date provided: searching backwards from now (%d hours, setting no_date_hours)", conf.Directsearch.NoDateHours)
+		}
 	}
 	if conf.Directsearch.Connections == 0 {
 		conf.Directsearch.Connections = 20
@@ -71,6 +104,10 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	// set start and end date for search
 	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
 	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
+	if noDateWindow {
+		startDate = args.UnixDate - int64(conf.Directsearch.NoDateHours*60*60)
+		endDate = args.UnixDate
+	}
 	if !args.IsTimestamp {
 		endDate += 60 * 60 * 24
 	}
@@ -265,7 +302,7 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 		// window edges and the start point need no second precision: +-5 min is ~40k articles
 		// even in alt.binaries.busy, far less than what the scan reads anyway; saves rounds
 		tolerance := max(time.Duration(conf.Directsearch.BoundariesScannerTolerance)*time.Second, 5*time.Minute)
-		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(args.UnixDate, 0)}, tolerance, iterationFunc)
+		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, tolerance, iterationFunc)
 		bar.Finish()
 		fmt.Println()
 		if err != nil {
@@ -321,7 +358,7 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 			center = firstMessageID
 		}
 		if fastCenter == 0 && endDate > startDate && lastMessageID > firstMessageID {
-			frac := float64(args.UnixDate-startDate) / float64(endDate-startDate)
+			frac := float64(scanCenterUnix()-startDate) / float64(endDate-startDate)
 			center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
 		}
 		Log.Debug("Fast scan: starting at message %s (article at the provided date)", FormatNumberWithApostrophe(center))

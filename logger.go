@@ -56,6 +56,10 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 	// init logger if nil
 	if args.Debug && logFile == nil {
+		// NZB_MONKEY_LOG overrides the log file (e.g. one file per run for analysis)
+		if p := os.Getenv("NZB_MONKEY_LOG"); p != "" {
+			logFilePath = p
+		}
 		initLogger(logFilePath)
 	}
 

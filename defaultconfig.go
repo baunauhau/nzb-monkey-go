@@ -184,5 +184,9 @@ fast_scan = true
 # Fast scan: stop as soon as a complete post (all files, all segments) has been found
 # (default = true; false = always scan the whole time window, e.g. to find reposts)
 stop_when_complete = true
+# Fast scan without a date in the link: you are asked for an approximate date (5 s);
+# without input the search goes backwards from now over this many hours
+# (default = 72; the scan stops at the first complete hit, so recent posts are found fast)
+no_date_hours = 72
 `, "\n")
 }

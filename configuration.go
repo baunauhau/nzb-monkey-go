@@ -110,6 +110,7 @@ type DirectSearch struct {
 	Compression                bool   `ini:"compression"`
 	FastScan                   bool   `ini:"fast_scan"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
+	NoDateHours                int    `ini:"no_date_hours"`
 }
 
 // configuration structure
@@ -151,6 +152,7 @@ func loadConfig() {
 			Compression:                true,
 			FastScan:                   true,
 			StopWhenComplete:           true,
+			NoDateHours:                72,
 		},
 	}
 
