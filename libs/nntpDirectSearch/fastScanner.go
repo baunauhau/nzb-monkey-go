@@ -513,7 +513,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		for {
 			mu.Lock()
 			if stopped || probeDone || probeNext >= len(probes) {
-				probeDone = true
+				// hit found, or nothing left to hand out (probes still in flight may hit)
 				mu.Unlock()
 				return
 			}
@@ -553,7 +553,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			ds.pool.Put(conn)
 			if hit != 0 {
 				mu.Lock()
-				if !probeDone {
+				if stats.ProbeHit == 0 {
 					probeDone = true
 					stats.ProbeHit = hit
 					stats.ProbeHitAfter = time.Since(scanStart)
