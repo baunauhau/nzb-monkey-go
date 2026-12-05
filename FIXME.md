@@ -1,0 +1,181 @@
+# Findings for upstream (Tensai75: nntp, nntpPool, nntpDirectSearch, nzb-monkey-go)
+
+Found while speeding up the NZB direct search (fork branch `turbo`, commits `523c510` and
+`b76e280`). Line numbers refer to the upstream versions this fork is based on:
+nntp `7281384`, nntpPool `5df6e01`, nntpDirectSearch `37e5ecf`.
+All measurements: a large European provider, 40 connections, December 2026.
+
+| # | Where | Kind | Severity |
+|---|---|---|---|
+| 1 | nntp `date.go` | wrong dates for `-0800 (UTC)` style Date headers | bug |
+| 2 | nntpPool `NNTPConn.Close` + nntpDirectSearch timeout path | data race on the read buffer | bug |
+| 3 | Provider server, relevant once compression is used | compressed answers truncated | server bug, client workaround |
+| 4 | nntp `nntp_test.go` | `TestBasics` fails | test bug |
+| 5 | nntp / nntpPool / nntpDirectSearch | 3 extra round trips per overview request | performance |
+| 6 | nntpDirectSearch `MessageScanner` | full XOVER, no compression, no early stop | performance |
+
+---
+
+## 1. `parseDate` ignores the numeric offset when a zone comment follows (bug)
+
+**File:** `nntp/date.go`, `parseDate` (line 40).
+
+**Symptom:** many Usenet posts carry Date headers like `Fri, 04 Dec 2026 13:53:30 -0800 (UTC)`.
+`parseDate` returns `2026-12-04 13:53:30 +0000 UTC`, which is 8 hours off. The correct
+value is `21:53:30 UTC`.
+
+**Cause:** the layouts include `"-0700 (MST)"`. When the comment contains a known zone
+abbreviation such as `UTC`, `time.Parse` takes the zone from the abbreviation and drops
+the offset. The offset is the authoritative part of RFC 5322; the comment is free text.
+
+**Impact:** wrong file dates in generated NZBs, and boundary scans (date to article
+number) that are pulled hours away by such posts.
+
+**Reproduce:**
+```go
+t, _ := parseDate("Fri, 04 Dec 2026 13:53:30 -0800 (UTC)")
+fmt.Println(t.UTC()) // 2026-12-04 13:53:30 +0000 UTC   (expected 21:53:30)
+```
+
+**Fix** (`b76e280`): drop a trailing ` (...)` comment before trying the layouts.
+```go
+func parseDate(date string) (time.Time, error) {
+	if i := strings.LastIndex(date, " ("); i > 0 && strings.HasSuffix(date, ")") {
+		date = date[:i]
+	}
+	for _, layout := range dateLayouts {
+		...
+```
+
+---
+
+## 2. `NNTPConn.Close()` races with a running read (bug)
+
+**Files:** `nntpPool/nntpPool.go` `NNTPConn.Close` (line 449) → `nntp/nntp.go` `Quit`
+(line 709). Triggered by `nntpDirectSearch/messageScanner.go` `overviewReader` on a line
+timeout.
+
+**Cause:** on a timeout, `overviewReader` calls `conn.Close()` while its reader goroutine is
+still blocked in `r.ReadString('\n')` on the same `bufio.Reader`. `Close` starts
+`go c.Conn.Quit()`, and `Quit` runs `c.r.Discard(c.r.Buffered())` and then reads the QUIT
+answer through the **same** `bufio.Reader`. Two goroutines are now using one
+`bufio.Reader`, which is a data race. (Found by code reading; I have not run the race
+detector against the upstream timeout path.) Also, the socket is only
+closed after the QUIT answer arrives, and that answer sits behind the large pending
+overview response. So the stuck reader is not actually unblocked quickly.
+
+**Fix** (`523c510`): add `Conn.Abort()`, which only closes the network connection. Closing
+a `net.Conn` while another goroutine reads from it is safe in Go: the read returns an
+error. The goroutine that owns the connection then discards it as usual (`Close` + `Put`).
+```go
+// Abort closes the network connection immediately. It is safe to call from another
+// goroutine while a read is in progress (the read then fails).
+func (c *Conn) Abort() { c.conn.Close() }
+```
+Use `Abort()` wherever a connection has to be cancelled from another goroutine.
+
+---
+
+## 3. A provider truncates some compressed XHDR/XOVER answers (server bug)
+
+**Not a bug in the current upstream code:** upstream never enables compression. This is
+a warning for anyone adding `XFEATURE COMPRESS GZIP`, which cuts the transferred volume
+about 3–4× and helps a lot on fast connections (see 6).
+
+**Observed:** for some article ranges, the test provider announces `221 ... [COMPRESS=GZIP]`, sends a
+zlib stream and then `.\r\n`, but **the stream is never finished**. There is no final
+deflate block and no Adler-32 trailer, and the last lines are missing. Example:
+`XHDR Subject 59820233733-59820238732` in `alt.binaries.busy` returned 86,843 compressed
+bytes. They decode to only 4,437 of the 5,000 lines, and the last one is cut off in the
+middle. This is **deterministic** for the range, so retrying returns the same broken
+answer. The server apparently does not flush its compressor before appending the
+terminator.
+
+**Effect on a naive client:**
+- A reader that waits for the end of the zlib stream either blocks (no further data), or,
+  with pipelining, reads `.\r\n` and the **next** answer as compressed data and fails with
+  `flate: corrupt input before offset ...`.
+- Scanning for `.\r\n` in the raw bytes is unreliable, because compressed data can contain
+  that sequence.
+
+**Client workaround** (`b76e280`, `nntp/fastread.go`):
+1. **Sentinel:** every compressible command (`OVER`, `XOVER`, `XHDR`, `LIST`, …) on a
+   compressing connection is followed by a `DATE` command (one per pipelined batch). The
+   end of a compressed answer is then exactly `".\r\n"` followed by a status line
+   (`\d\d\d `). Pending sentinel answers are consumed lazily before the next command.
+2. **Byte-exact decompression:** the zlib/gzip reader gets an `io.ByteReader` wrapper over
+   the connection's `bufio.Reader` (Go's flate never reads ahead from a ByteReader). The
+   wrapper reports EOF when the next bytes are `.\r\n` plus a status line. This avoids
+   wrapping the decompressor in a `bufio.Reader`, which would make flate continue into the
+   next answer.
+3. **Recovery:** complete lines received so far are delivered and `ErrCompressedTruncated`
+   is returned. The ranged helpers then automatically request the rest, from the last
+   article number seen + 1 (`HeaderLines`, `OverviewLines`, `HeaderLinesPipelined`; up to 8
+   continuations, stopping when there is no progress).
+
+Test: `TestCompressedTruncation` simulates the server behavior (sync-flushed, unfinished
+stream) for plain, pipelined and overview requests, and checks that the connection stays
+in sync afterwards.
+
+Worth reporting to the provider as well: a compressed answer must contain the complete stream.
+
+---
+
+## 4. `TestBasics` fails on a clean checkout (test bug)
+
+`go test ./...` in nntp `7281384`:
+```
+nntp_test.go:178: Quit shouldn't error: EOF
+```
+The test's fake connection ends before the QUIT answer, so `Quit` returns `EOF`. Either the
+fake should answer `205`, or the test should accept `io.EOF` from `Quit`. Not fixed in the
+fork; the test still fails the same way.
+
+---
+
+## 5. Three avoidable round trips per overview request (performance)
+
+Every chunk of the direct search costs up to four request/answer round trips instead of
+one:
+
+| Extra round trip | Where | Fix in the fork |
+|---|---|---|
+| `DATE` health ping on **every** `pool.Get` | nntpPool `checkConnIsHealthy` (line 418) → `ping` (line 460) | ping only connections idle for more than 5 s (`healthCheckGrace`) |
+| `GROUP` on **every** connection checkout | nntpDirectSearch `getConn` (helper.go line 33) | `Conn.CurrentGroup()`; skip `GROUP` if the connection is already in the group |
+| `OVER` sent first, rejected with `400` by the test provider (and others, as the code comment notes), then `XOVER` — on **every** request | nntp `Overview`/`OverviewReader` (lines 372, 444) | remember the rejection per connection, send `XOVER` directly afterwards |
+
+Also: the connection's read buffer is 4 KB (`newConn`, line 194). Overview answers are
+several MB, so the fork uses 256 KB.
+
+---
+
+## 6. Direct search reads far more than needed (performance)
+
+`MessageScanner` reads full `XOVER` lines (~270 bytes per article) for the whole window
+(−12 h…+12 h by default), uncompressed, oldest first, and always to the end. In big
+groups this is several GB and saturates the line.
+
+The fork adds `FastMessageScanner` (and `FastBoundaries`). The upstream scanner is left
+untouched and selectable via `fast_scan = false`. Same search as the baseline
+(`alt.binaries.busy`, a post 1.5 h from the given date, 40 connections, 100 Mbit/s line):
+
+| | upstream | fork |
+|---|---|---|
+| total | 309 s | 11–15 s |
+| headers read | 12.65 M full overview lines, ~3.3 GB | ~1.9 M subjects, compressed (~0.05 GB, estimated) |
+| NZB | complete | identical |
+
+How:
+- `XHDR Subject` instead of `XOVER` (~80 instead of ~270 bytes per article),
+  gzip-compressed (with the workaround from 3);
+- start at the article of the provided date (found by `FastBoundaries`: parallel `XHDR
+  Date` probes on separate connections, galloping from the newest article, median of 20
+  dates per probe) and scan outward;
+- stop once the hits form a complete post (`[f/F]`, `(p/P)` via subjectparser);
+- 5,000-article chunks, 2 pipelined requests per connection; a chunk that hangs on the
+  server for more than 4 s is requested again before any new chunk, and the first answer
+  wins (the loser is cancelled with `Abort()`);
+- full `XOVER` only for the matching articles; NZBs are built by the existing
+  `lineScanner`.
+
+Config (`[DIRECTSEARCH]`, all default on): `compression`, `fast_scan`, `stop_when_complete`.
