@@ -75,7 +75,7 @@ func (f *fakeNNTP) handle(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
 	w := bufio.NewWriter(c)
-	compress := false
+	compress, terminator := false, false
 	fmt.Fprint(w, "200 fake\r\n")
 	w.Flush()
 	send := func(code, text string) {
@@ -86,7 +86,9 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			z.Close()
 			fmt.Fprintf(w, "%s ok [COMPRESS=GZIP]\r\n", code)
 			w.Write(buf.Bytes())
-			w.WriteString(".\r\n")
+			if !terminator { // TERMINATOR mode: the terminator is inside the stream
+				w.WriteString(".\r\n")
+			}
 		} else {
 			fmt.Fprintf(w, "%s ok\r\n%s.\r\n", code, text)
 		}
@@ -109,6 +111,7 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			}
 		case "XFEATURE":
 			compress = true
+			terminator = strings.Contains(strings.ToUpper(line), "TERMINATOR")
 			fmt.Fprint(w, "290 ok\r\n")
 		case "DATE":
 			fmt.Fprint(w, "111 20261205000000\r\n")

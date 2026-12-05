@@ -98,7 +98,16 @@ terminator.
 - Scanning for `.\r\n` in the raw bytes is unreliable, because compressed data can contain
   that sequence.
 
-**Client workaround** (`b76e280`, `nntp/fastread.go`):
+**Proper fix: `XFEATURE COMPRESS GZIP TERMINATOR`.** The test provider advertises it
+(`CAPABILITIES`: `XFEATURE-COMPRESS GZIP TERMINATOR`). In that mode the terminator line is
+**inside** the compressed stream, the stream is **always finished**, and nothing follows it.
+The known broken range above comes back complete (5,000 lines). The end of the answer is
+simply the end of the zlib stream, and Go's decompressors stop exactly there (the
+connection's `bufio.Reader` is an `io.ByteReader`). The fork now tries `TERMINATOR` first
+(`EnableCompression`, `readTerminatedLines`) and only falls back to plain `COMPRESS GZIP`
+with the workaround below.
+
+**Fallback client workaround for servers without TERMINATOR** (`b76e280`, `nntp/fastread.go`):
 1. **Sentinel:** every compressible command (`OVER`, `XOVER`, `XHDR`, `LIST`, …) on a
    compressing connection is followed by a `DATE` command (one per pipelined batch). The
    end of a compressed answer is then exactly `".\r\n"` followed by a status line

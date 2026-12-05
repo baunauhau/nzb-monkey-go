@@ -34,6 +34,9 @@ type fastState struct {
 	lastStatus string
 	// sentinel DATE answers still to be read (sent after each compressed request)
 	sentinels int
+	// XFEATURE COMPRESS GZIP TERMINATOR: the terminator is inside the compressed stream and
+	// the stream is always finished (fixes the test provider's truncated answers); no sentinel needed
+	terminator bool
 }
 
 // multiline commands whose answers may come compressed
@@ -53,7 +56,7 @@ func isCompressible(cmd string) bool {
 // a compressing connection: its answer is a status line that marks the end of the
 // compressed body unambiguously.
 func (c *Conn) sentinelSuffix(cmd string) string {
-	if c.fast == nil || !c.fast.compress || !isCompressible(cmd) {
+	if c.fast == nil || !c.fast.compress || c.fast.terminator || !isCompressible(cmd) {
 		return ""
 	}
 	c.fast.sentinels++
@@ -100,11 +103,53 @@ func (c *Conn) state() *fastState {
 // (XFEATURE COMPRESS GZIP). It returns false if the server does not support it;
 // the connection keeps working uncompressed in that case.
 func (c *Conn) EnableCompression() bool {
+	// prefer TERMINATOR: complete, self-delimiting streams (plain GZIP truncates on the test provider)
+	if _, _, err := c.cmd(290, "XFEATURE COMPRESS GZIP TERMINATOR"); err == nil {
+		c.state().compress = true
+		c.state().terminator = true
+		return true
+	}
 	if _, _, err := c.cmd(290, "XFEATURE COMPRESS GZIP"); err != nil {
 		return false
 	}
 	c.state().compress = true
 	return true
+}
+
+// CompressionTerminator reports whether the TERMINATOR variant is active.
+func (c *Conn) CompressionTerminator() bool {
+	return c.fast != nil && c.fast.terminator
+}
+
+// readTerminatedLines: TERMINATOR mode - the zlib/gzip stream contains the whole body incl.
+// the "." line and is always finished; nothing follows it. Go's decompressors stop exactly
+// at the end of a finished stream, so the next answer stays untouched.
+func (c *Conn) readTerminatedLines(fn func([]byte) error) error {
+	head, err := c.r.Peek(2)
+	if err != nil {
+		return err
+	}
+	var zr io.ReadCloser
+	if head[0] == 0x1f && head[1] == 0x8b {
+		gz, err := gzip.NewReader(c.r)
+		if err != nil {
+			return err
+		}
+		gz.Multistream(false)
+		zr = gz
+	} else if zr, err = zlib.NewReader(c.r); err != nil {
+		return err
+	}
+	dr := bufio.NewReaderSize(zr, 256*1024)
+	cbErr := scanBody(dr, fn)
+	if _, err := io.Copy(io.Discard, dr); err != nil { // checksum / end of stream
+		return err
+	}
+	zr.Close()
+	if cbErr == errStopLines {
+		return nil
+	}
+	return cbErr
 }
 
 // Abort closes the network connection immediately. It is safe to call from another
@@ -230,6 +275,9 @@ func (g *streamGuard) Read(p []byte) (int, error) {
 }
 
 func (c *Conn) readCompressedLines(fn func([]byte) error) error {
+	if c.fast != nil && c.fast.terminator {
+		return c.readTerminatedLines(fn)
+	}
 	if c.fast == nil || c.fast.sentinels == 0 {
 		return ProtocolError("compressed response without sentinel")
 	}

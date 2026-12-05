@@ -16,9 +16,13 @@ import (
 // with truncate set, compressed answers covering article 3000 are cut off after
 // article 2999 (the stream is sync-flushed but never finished, like the test provider sometimes does).
 func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
+	fakeServerOpts(t, srv, lines, truncate, false)
+}
+
+func fakeServerOpts(t *testing.T, srv net.Conn, lines int, truncate, allowTerminator bool) {
 	r := bufio.NewReader(srv)
 	fmt.Fprint(srv, "200 ready\r\n")
-	compressNext := false
+	compressNext, terminator := false, false
 	body := func(prefix string, a, b int, upto int) string {
 		var sb strings.Builder
 		for i := a; i <= b && i <= lines && i <= upto; i++ {
@@ -36,6 +40,13 @@ func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
 		}
 		cmd = strings.TrimSpace(cmd)
 		switch {
+		case cmd == "XFEATURE COMPRESS GZIP TERMINATOR":
+			if !allowTerminator {
+				fmt.Fprint(srv, "500 unknown\r\n")
+				continue
+			}
+			compressNext, terminator = true, true
+			fmt.Fprint(srv, "290 ok\r\n")
 		case cmd == "XFEATURE COMPRESS GZIP":
 			compressNext = true
 			fmt.Fprint(srv, "290 ok\r\n")
@@ -60,7 +71,14 @@ func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
 			if !cut {
 				text += ".\r\n"
 			}
-			if compressNext {
+			if compressNext && terminator { // complete stream incl. terminator, nothing after it
+				var buf bytes.Buffer
+				w := zlib.NewWriter(&buf)
+				w.Write([]byte(body(cmd[:4], a, b, b) + ".\r\n"))
+				w.Close()
+				fmt.Fprintf(srv, "%s data follows [COMPRESS=GZIP]\r\n", code)
+				srv.Write(buf.Bytes())
+			} else if compressNext {
 				var buf bytes.Buffer
 				if strings.Contains(cmd, "gzip") {
 					w := gzip.NewWriter(&buf)
@@ -233,6 +251,41 @@ func TestCompressedTruncation(t *testing.T) {
 		t.Fatalf("overview after truncation: %v, %d lines", err, overview)
 	}
 	if _, err := c.Date(); err != nil { // stream still in sync (pending sentinels consumed)
+		t.Fatalf("DATE afterwards: %v", err)
+	}
+	c.Quit()
+}
+
+// TERMINATOR mode (preferred): complete streams, no sentinel, stream stays in sync.
+func TestTerminatorMode(t *testing.T) {
+	cli, srv := net.Pipe()
+	go fakeServerOpts(t, srv, 5000, true, true) // truncation would only hit the old mode
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() || !c.CompressionTerminator() {
+		t.Fatal("TERMINATOR mode not enabled")
+	}
+	seen := map[int]bool{}
+	if err := c.HeaderLines("Subject", 1, 5000, func(n int, v []byte) error { seen[n] = true; return nil }); err != nil || len(seen) != 5000 {
+		t.Fatalf("HeaderLines: %v, %d", err, len(seen))
+	}
+	per := map[int]int{}
+	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 2000}, {2001, 4000}, {4001, 5000}}, func(i, n int, v []byte) error {
+		per[i]++
+		return nil
+	}); err != nil || per[0] != 2000 || per[1] != 2000 || per[2] != 1000 {
+		t.Fatalf("pipelined: %v %v", err, per)
+	}
+	n := 0
+	if err := c.OverviewLines(2500, 3500, func(l []byte) error { n++; return nil }); err != nil || n != 1002 {
+		t.Fatalf("overview: %v %d", err, n)
+	}
+	if c.fast.sentinels != 0 {
+		t.Fatal("no sentinel expected in TERMINATOR mode")
+	}
+	if _, err := c.Date(); err != nil {
 		t.Fatalf("DATE afterwards: %v", err)
 	}
 	c.Quit()
