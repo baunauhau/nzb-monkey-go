@@ -12,17 +12,22 @@ import (
 )
 
 // fakeServer answers a scripted sequence of commands on one side of a pipe.
-func fakeServer(t *testing.T, srv net.Conn, lines int) {
+// XHDR/XOVER return the requested range of `lines` articles plus a dot-stuffed line;
+// with truncate set, compressed answers covering article 3000 are cut off after
+// article 2999 (the stream is sync-flushed but never finished, like the test provider sometimes does).
+func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
 	r := bufio.NewReader(srv)
 	fmt.Fprint(srv, "200 ready\r\n")
 	compressNext := false
-	body := func(prefix string) string {
-		var b strings.Builder
-		for i := 1; i <= lines; i++ {
-			fmt.Fprintf(&b, "%d %s subject %d\r\n", i, prefix, i)
+	body := func(prefix string, a, b int, upto int) string {
+		var sb strings.Builder
+		for i := a; i <= b && i <= lines && i <= upto; i++ {
+			fmt.Fprintf(&sb, "%d %s subject %d\r\n", i, prefix, i)
 		}
-		b.WriteString("..dotstuffed\r\n")
-		return b.String()
+		if upto >= b {
+			sb.WriteString("..dotstuffed\r\n")
+		}
+		return sb.String()
 	}
 	for {
 		cmd, err := r.ReadString('\n')
@@ -34,6 +39,8 @@ func fakeServer(t *testing.T, srv net.Conn, lines int) {
 		case cmd == "XFEATURE COMPRESS GZIP":
 			compressNext = true
 			fmt.Fprint(srv, "290 ok\r\n")
+		case cmd == "DATE":
+			fmt.Fprint(srv, "111 20261205010203\r\n")
 		case strings.HasPrefix(cmd, "OVER "):
 			fmt.Fprint(srv, "400 Unrecognized command\r\n")
 		case strings.HasPrefix(cmd, "XOVER "), strings.HasPrefix(cmd, "XHDR "):
@@ -41,7 +48,18 @@ func fakeServer(t *testing.T, srv net.Conn, lines int) {
 			if strings.HasPrefix(cmd, "XOVER") {
 				code = "224"
 			}
-			text := body(cmd[:4]) + ".\r\n"
+			f := strings.Fields(cmd)
+			var a, b int
+			fmt.Sscanf(f[len(f)-1], "%d-%d", &a, &b)
+			cut := truncate && compressNext && a < 3000 && b >= 3000
+			upto := b
+			if cut {
+				upto = 2999
+			}
+			text := body(cmd[:4], a, b, upto)
+			if !cut {
+				text += ".\r\n"
+			}
 			if compressNext {
 				var buf bytes.Buffer
 				if strings.Contains(cmd, "gzip") {
@@ -51,7 +69,12 @@ func fakeServer(t *testing.T, srv net.Conn, lines int) {
 				} else {
 					w := zlib.NewWriter(&buf)
 					w.Write([]byte(text))
-					w.Close()
+					if cut {
+						w.Flush() // sync flush, stream never finished
+						w.Write([]byte("2999 lost partial li")) // compressed but not flushed: lost
+					} else {
+						w.Close()
+					}
 				}
 				fmt.Fprintf(srv, "%s data follows [COMPRESS=GZIP]\r\n", code)
 				srv.Write(buf.Bytes())
@@ -70,7 +93,7 @@ func fakeServer(t *testing.T, srv net.Conn, lines int) {
 
 func TestFastReads(t *testing.T) {
 	cli, srv := net.Pipe()
-	go fakeServer(t, srv, 5000)
+	go fakeServer(t, srv, 5000, false)
 	c, err := newConn(cli)
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +175,65 @@ func TestFastReads(t *testing.T) {
 	}
 	if count, _ := count("Subject"); count != 5000 {
 		t.Fatalf("XHDR after OverviewReader: %d lines (stream out of sync?)", count)
+	}
+	// pipelining: three requests at once, answers in order, stream stays in sync
+	per := map[int]int{}
+	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 5000}, {1, 5000}, {1, 5000}}, func(i, n int, v []byte) error {
+		per[i]++
+		return nil
+	}); err != nil || per[0] != 5000 || per[1] != 5000 || per[2] != 5000 {
+		t.Fatalf("pipelined: %v %v", err, per)
+	}
+	if count, _ := count("Subject"); count != 5000 {
+		t.Fatalf("XHDR after pipelining: %d lines (stream out of sync?)", count)
+	}
+	if d, err := ParseDate("Fri, 04 Dec 2026 13:53:30 -0800 (UTC)"); err != nil || d.UTC().Hour() != 21 {
+		t.Fatalf("ParseDate: %v %v", d, err)
+	}
+	c.Quit()
+}
+
+// The test provider sometimes truncates compressed answers: the complete lines must be delivered, the
+// rest requested again, and the connection must stay in sync (also when pipelining).
+func TestCompressedTruncation(t *testing.T) {
+	cli, srv := net.Pipe()
+	go fakeServer(t, srv, 5000, true)
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() {
+		t.Fatal("compression not enabled")
+	}
+	seen := map[int]int{}
+	if err := c.HeaderLines("Subject", 1, 5000, func(n int, v []byte) error {
+		seen[n]++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 5000 || seen[2999] != 1 || seen[3000] != 1 || seen[5000] != 1 {
+		t.Fatalf("after truncation: %d distinct articles, 2999 x%d, 3000 x%d", len(seen), seen[2999], seen[3000])
+	}
+	per := map[int]map[int]bool{}
+	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 2000}, {2001, 4000}, {4001, 5000}}, func(i, n int, v []byte) error {
+		if per[i] == nil {
+			per[i] = map[int]bool{}
+		}
+		per[i][n] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(per[0]) != 2000 || len(per[1]) != 2000 || len(per[2]) != 1000 {
+		t.Fatalf("pipelined after truncation: %d %d %d", len(per[0]), len(per[1]), len(per[2]))
+	}
+	overview := 0
+	if err := c.OverviewLines(2500, 3500, func(line []byte) error { overview++; return nil }); err != nil || overview != 1002 { // 1001 articles + the dot-stuffed line
+		t.Fatalf("overview after truncation: %v, %d lines", err, overview)
+	}
+	if _, err := c.Date(); err != nil { // stream still in sync (pending sentinels consumed)
+		t.Fatalf("DATE afterwards: %v", err)
 	}
 	c.Quit()
 }

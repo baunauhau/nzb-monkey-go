@@ -294,7 +294,11 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 		}
 		c.br = nil
 	}
-	if _, err := fmt.Fprintf(c.conn, format+"\r\n", args...); err != nil {
+	if err := c.consumeSentinels(); err != nil {
+		return 0, "", err
+	}
+	command := fmt.Sprintf(format, args...)
+	if _, err := io.WriteString(c.conn, command+"\r\n"+c.sentinelSuffix(command)); err != nil {
 		return 0, "", err
 	}
 	line, err = c.r.ReadString('\n')
@@ -740,6 +744,9 @@ func (c *Conn) IHave(a *Article) error {
 // Quit sends the QUIT command and closes the connection to the server.
 func (c *Conn) Quit() error {
 	c.r.Discard(c.r.Buffered())
+	if c.fast != nil {
+		c.fast.sentinels = 0 // their answers may just have been discarded
+	}
 	_, _, err := c.cmd(0, "QUIT")
 	c.conn.Close()
 	c.close = true

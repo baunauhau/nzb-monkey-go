@@ -50,6 +50,17 @@ func (f *fakeNNTP) subject(n int) string {
 	return fmt.Sprintf(`[1/9] - "noise%07d.rar" yEnc (1/1)`, n)
 }
 
+// one article per second from fakeEpoch; every 7th article carries a skewed date
+var fakeEpoch = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+func (f *fakeNNTP) date(n int) time.Time {
+	d := fakeEpoch.Add(time.Duration(n) * time.Second)
+	if n%7 == 0 {
+		d = d.Add(-5 * time.Hour) // a poster with a wrong clock
+	}
+	return d
+}
+
 func (f *fakeNNTP) serve(t *testing.T, l net.Listener) {
 	for {
 		c, err := l.Accept()
@@ -113,7 +124,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			}
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {
-				fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
+				if strings.EqualFold(cmd[1], "Date") {
+					fmt.Fprintf(&sb, "%d %s\r\n", n, f.date(n).Format(time.RFC1123Z))
+				} else {
+					fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
+				}
 			}
 			f.xhdrArts.Add(int64(b - a + 1))
 			send("221", sb.String())
@@ -190,8 +205,8 @@ func TestFastMessageScanner(t *testing.T) {
 		wantMaxArts  int64 // upper bound for articles read via XHDR
 		wantStopped  bool
 	}{
-		{"outward + early stop", 75000, true, 500 * time.Millisecond, 80000, true}, // 8 connections start 8 chunks at once
-		{"full scan with a hanging chunk", 75000, false, 500 * time.Millisecond, 210000, false},
+		{"outward + early stop", 75000, true, 1500 * time.Millisecond, 90000, true}, // in flight: 8 conns x 2 pipelined x 5000 (+1 chunk being started)
+		{"full scan with a hanging chunk", 75000, false, 1500 * time.Millisecond, 210000, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,4 +245,31 @@ func TestFastMessageScanner(t *testing.T) {
 			t.Logf("stats %+v, XHDR calls %d, articles %d, progress %d", stats, f.xhdrCalls.Load(), f.xhdrArts.Load(), progress)
 		})
 	}
+}
+
+func TestFastBoundaries(t *testing.T) {
+	f := newFakeNNTP()
+	ds, done := newTestSearch(t, f)
+	defer done()
+	targets := []time.Time{
+		fakeEpoch.Add(50000 * time.Second),
+		fakeEpoch.Add(150000 * time.Second),
+		fakeEpoch.Add(-time.Hour),             // before the first article
+		fakeEpoch.Add(999999 * time.Second),   // after the last article
+	}
+	start := f.xhdrCalls.Load()
+	res, err := ds.FastBoundaries(targets, 30*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []uint{50000, 150000, 1, uint(f.total)}
+	for i, r := range res {
+		if r.Low.MessageID > want[i] || r.High.MessageID < want[i] && i < 3 {
+			t.Errorf("target %d: bracket %d-%d does not contain %d", i, r.Low.MessageID, r.High.MessageID, want[i])
+		}
+		if i < 2 && r.High.MessageID-r.Low.MessageID > 200 {
+			t.Errorf("target %d: bracket %d-%d too wide", i, r.Low.MessageID, r.High.MessageID)
+		}
+	}
+	t.Logf("results %+v, probes %d", res, f.xhdrCalls.Load()-start)
 }

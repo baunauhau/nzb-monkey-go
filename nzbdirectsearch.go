@@ -23,6 +23,7 @@ var searchInGroupError error
 var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
+var fastCenter uint // article at the provided date, from FastBoundaries (0 = unknown)
 
 var FormatNumberWithApostrophe = func(n uint) string {
 	return nntpDirectSearch.FormatNumberWithApostrophe(n)
@@ -257,6 +258,27 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 
 	// scan for boundaries
 	var boundaries nntpDirectSearch.BoundariesScannerResult
+	if conf.Directsearch.FastScan {
+		// start, end and the provided date in one go: parallel Date probes, galloping from
+		// the newest article; the article at the provided date is where the scan starts
+		var res []nntpDirectSearch.FastBoundary
+		// window edges and the start point need no second precision: +-5 min is ~40k articles
+		// even in alt.binaries.busy, far less than what the scan reads anyway; saves rounds
+		tolerance := max(time.Duration(conf.Directsearch.BoundariesScannerTolerance)*time.Second, 5*time.Minute)
+		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(args.UnixDate, 0)}, tolerance, iterationFunc)
+		bar.Finish()
+		fmt.Println()
+		if err != nil {
+			return boundaries, err
+		}
+		boundaries.FirstMessage = res[0].Low
+		boundaries.LastMessage = res[1].High
+		fastCenter = res[2].Low.MessageID
+		if boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
+			boundaries.LastMessage.Date = time.Now()
+		}
+		return boundaries, nil
+	}
 	boundaries, err = directSearch.BoundariesScanner(time.Unix(startDate, 0), time.Unix(endDate, 0), iterationFunc)
 	bar.Finish()
 	fmt.Println()
@@ -294,12 +316,15 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 	if conf.Directsearch.FastScan {
 		// the provided date lies between start and end date: interpolate its article number
 		// and scan outward from there
-		center := firstMessageID
-		if endDate > startDate && lastMessageID > firstMessageID {
+		center := fastCenter
+		if center < firstMessageID || center > lastMessageID {
+			center = firstMessageID
+		}
+		if fastCenter == 0 && endDate > startDate && lastMessageID > firstMessageID {
 			frac := float64(args.UnixDate-startDate) / float64(endDate-startDate)
 			center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
 		}
-		Log.Debug("Fast scan: starting at message %s (interpolated for the provided date)", FormatNumberWithApostrophe(center))
+		Log.Debug("Fast scan: starting at message %s (article at the provided date)", FormatNumberWithApostrophe(center))
 		nzbFiles, err = directSearch.FastMessageScanner(args.Header, firstMessageID, lastMessageID,
 			nntpDirectSearch.FastScanOptions{
 				Center:           center,

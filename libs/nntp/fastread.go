@@ -21,6 +21,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // compression state per connection (kept outside Conn to keep the original struct unchanged)
@@ -30,6 +31,47 @@ type fastState struct {
 	group    string // currently selected group (set by Group)
 	// status text of the last command; a compressed body is announced there
 	lastStatus string
+	// sentinel DATE answers still to be read (sent after each compressed request)
+	sentinels int
+}
+
+// multiline commands whose answers may come compressed
+var compressibleCmds = []string{"OVER ", "XOVER ", "XHDR ", "HDR ", "LIST", "NEWGROUPS", "NEWNEWS", "LISTGROUP"}
+
+func isCompressible(cmd string) bool {
+	u := strings.ToUpper(cmd)
+	for _, p := range compressibleCmds {
+		if strings.HasPrefix(u, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// sentinelSuffix returns "DATE\r\n" (and counts it) when a compressible command is sent on
+// a compressing connection: its answer is a status line that marks the end of the
+// compressed body unambiguously.
+func (c *Conn) sentinelSuffix(cmd string) string {
+	if c.fast == nil || !c.fast.compress || !isCompressible(cmd) {
+		return ""
+	}
+	c.fast.sentinels++
+	return "DATE\r\n"
+}
+
+// consumeSentinels reads pending sentinel answers before the next command.
+func (c *Conn) consumeSentinels() error {
+	for c.fast != nil && c.fast.sentinels > 0 {
+		line, err := c.r.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, "111") {
+			return ProtocolError("unexpected answer instead of sentinel DATE: " + strings.TrimSpace(line))
+		}
+		c.fast.sentinels--
+	}
+	return nil
 }
 
 func (c *Conn) lastCompressed() bool {
@@ -133,48 +175,145 @@ func scanBody(r *bufio.Reader, fn func([]byte) error) error {
 	}
 }
 
+// ErrCompressedTruncated: the server ended a compressed response before the compressed
+// stream was complete (seen on the test provider for some ranges: the last lines are missing). The
+// complete lines received so far have been delivered; the connection stays usable.
+var ErrCompressedTruncated = errors.New("compressed response truncated by the server")
+
+// streamGuard feeds the raw compressed bytes to the decompressor byte by byte (flate never
+// reads ahead from an io.ByteReader) and reports the end of the response when the next
+// bytes are the terminator ".\r\n" followed by a status line. Every compressed request is
+// followed by a sentinel DATE command (see cmd), so a status line always follows.
+type streamGuard struct {
+	r     *bufio.Reader
+	ended bool
+}
+
+func (g *streamGuard) atEnd() bool {
+	b, err := g.r.Peek(7)
+	if err != nil || b[0] != '.' || b[1] != '\r' || b[2] != '\n' {
+		return false
+	}
+	return isDigit(b[3]) && isDigit(b[4]) && isDigit(b[5]) && b[6] == ' '
+}
+
+func isDigit(b byte) bool { return '0' <= b && b <= '9' }
+
+func (g *streamGuard) ReadByte() (byte, error) {
+	if g.ended || g.atEnd() {
+		g.ended = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	return g.r.ReadByte()
+}
+
+func (g *streamGuard) Read(p []byte) (int, error) {
+	for i := range p {
+		b, err := g.ReadByte()
+		if err != nil {
+			if i > 0 {
+				return i, nil
+			}
+			return 0, err
+		}
+		p[i] = b
+	}
+	return len(p), nil
+}
+
 func (c *Conn) readCompressedLines(fn func([]byte) error) error {
-	// gzip starts with 0x1f 0x8b, zlib with 0x78
-	head, err := c.r.Peek(2)
+	if c.fast == nil || c.fast.sentinels == 0 {
+		return ProtocolError("compressed response without sentinel")
+	}
+	g := &streamGuard{r: c.r}
+	head, err := c.r.Peek(2) // gzip starts with 0x1f 0x8b, zlib with 0x78
 	if err != nil {
 		return err
 	}
-	var zr io.ReadCloser
+	var zr io.Reader
 	if head[0] == 0x1f && head[1] == 0x8b {
-		gz, err := gzip.NewReader(c.r)
+		gz, err := gzip.NewReader(g)
 		if err != nil {
 			return err
 		}
-		gz.Multistream(false) // stop exactly at the end of this stream
+		gz.Multistream(false)
 		zr = gz
 	} else {
-		if zr, err = zlib.NewReader(c.r); err != nil {
+		if zr, err = zlib.NewReader(g); err != nil {
 			return err
 		}
 	}
-	dr := bufio.NewReaderSize(zr, 256*1024)
-	cbErr := scanBody(dr, fn)
-	// drain to the end of the compressed stream (checksum), then the outer ".\r\n"
-	if _, err := io.Copy(io.Discard, dr); err != nil {
+
+	var cbErr error
+	var pending []byte
+	buf := make([]byte, 32*1024)
+	innerEnd, truncated := false, false
+	for !innerEnd {
+		n, err := zr.Read(buf)
+		pending = append(pending, buf[:n]...)
+		for {
+			i := bytes.IndexByte(pending, '\n')
+			if i < 0 {
+				break
+			}
+			line := bytes.TrimRight(pending[:i], "\r")
+			pending = pending[i+1:]
+			if len(line) == 1 && line[0] == '.' {
+				innerEnd = true // the server compressed the terminator, too
+				break
+			}
+			if cbErr != nil {
+				continue
+			}
+			if len(line) > 1 && line[0] == '.' && line[1] == '.' {
+				line = line[1:]
+			}
+			cbErr = fn(line)
+		}
+		if err == io.EOF {
+			break // complete stream
+		}
+		if err != nil {
+			if g.ended {
+				truncated = !innerEnd // stream cut off; a partial last line is dropped
+				break
+			}
+			return err
+		}
+	}
+	// skip whatever is left of the compressed stream (flush marker, checksum), then ".\r\n"
+	for !g.ended {
+		if _, err := g.ReadByte(); err != nil && !g.ended {
+			return err
+		}
+	}
+	if _, err := c.r.Discard(3); err != nil {
 		return err
 	}
-	zr.Close()
-	term, err := c.r.ReadString('\n')
-	if err != nil {
-		return err
+	if cbErr != nil && cbErr != errStopLines {
+		return cbErr
 	}
-	if strings.TrimSpace(term) != "." {
-		return ProtocolError("missing terminator after compressed body: " + term)
+	if truncated {
+		return ErrCompressedTruncated
 	}
-	if cbErr == errStopLines {
-		return nil
-	}
-	return cbErr
+	return nil
 }
 
 // OverviewLines streams the overview lines of articles begin..end to fn (compressed if
-// enabled). Lines are passed raw (tab separated); see ParseOverviewLine.
+// enabled). Lines are passed raw (tab separated); see ParseOverviewLine. If the server
+// truncates a compressed answer, the rest is requested again from the last article seen.
 func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
+	return c.withContinuation(begin, end, func(a, b int, seen func(int)) error {
+		return c.overviewOnce(a, b, func(line []byte) error {
+			if n, ok := leadingNumber(line); ok {
+				seen(n)
+			}
+			return fn(line)
+		})
+	})
+}
+
+func (c *Conn) overviewOnce(begin, end int, fn func(line []byte) error) error {
 	st := c.state()
 	if !st.noOver {
 		code, status, err := c.cmd(224, "OVER %d-%d", begin, end)
@@ -199,9 +338,47 @@ func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
 	return c.readLines(status, fn)
 }
 
+// withContinuation runs a ranged request and, if the server truncated its compressed
+// answer, requests the remainder after the last article seen (up to 8 times).
+func (c *Conn) withContinuation(begin, end int, run func(a, b int, seen func(int)) error) error {
+	a := begin
+	for attempt := 0; ; attempt++ {
+		last := -1
+		err := run(a, end, func(n int) {
+			if n > last {
+				last = n
+			}
+		})
+		if err != ErrCompressedTruncated {
+			return err
+		}
+		if last < a || last >= end || attempt >= 8 {
+			return err // no progress: give up
+		}
+		a = last + 1
+	}
+}
+
+func leadingNumber(line []byte) (int, bool) {
+	n, i := 0, 0
+	for ; i < len(line) && isDigit(line[i]); i++ {
+		n = n*10 + int(line[i]-'0')
+	}
+	return n, i > 0
+}
+
 // HeaderLines streams one header field (e.g. "Subject", "Date", "From") of articles
 // begin..end to fn as (article number, value). Uses XHDR, compressed if enabled.
 func (c *Conn) HeaderLines(header string, begin, end int, fn func(number int, value []byte) error) error {
+	return c.withContinuation(begin, end, func(a, b int, seen func(int)) error {
+		return c.headerOnce(header, a, b, func(n int, v []byte) error {
+			seen(n)
+			return fn(n, v)
+		})
+	})
+}
+
+func (c *Conn) headerOnce(header string, begin, end int, fn func(number int, value []byte) error) error {
 	code, status, err := c.cmd(221, "XHDR %s %d-%d", header, begin, end)
 	if err != nil {
 		if code == 423 || code == 420 {
@@ -225,4 +402,113 @@ func (c *Conn) HeaderLines(header string, begin, end int, fn func(number int, va
 // String form for debugging.
 func (s *fastState) String() string {
 	return fmt.Sprintf("compress=%v noOver=%v", s.compress, s.noOver)
+}
+
+// ParseDate parses an RFC 5322 date as found in Date headers.
+func ParseDate(date string) (time.Time, error) {
+	return parseDate(strings.TrimSpace(date))
+}
+
+// readStatus reads one response status line (like cmd, without sending anything).
+func (c *Conn) readStatus() (code uint, line string, err error) {
+	line, err = c.r.ReadString('\n')
+	if err != nil {
+		return 0, "", err
+	}
+	line = strings.TrimSpace(line)
+	if len(line) < 4 || line[3] != ' ' {
+		return 0, "", ProtocolError("short response: " + line)
+	}
+	i, err := strconv.ParseUint(line[0:3], 10, 0)
+	if err != nil {
+		return 0, "", ProtocolError("invalid response code: " + line)
+	}
+	code = uint(i)
+	line = line[4:]
+	c.state().lastStatus = line
+	return code, line, nil
+}
+
+// HeaderLinesPipelined sends one XHDR per range at once (pipelining, RFC 3977 3.5) and
+// then reads the answers in order; fn gets the range index with every line. This hides
+// the server's per-request latency without opening more connections.
+// A server error for one range is returned after all answers have been read, so the
+// connection stays in sync.
+func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rangeIndex, number int, value []byte) error) error {
+	if c.close {
+		return ProtocolError("connection closed")
+	}
+	if c.br != nil {
+		if err := c.br.discard(); err != nil {
+			return err
+		}
+		c.br = nil
+	}
+	if err := c.consumeSentinels(); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, r := range ranges {
+		fmt.Fprintf(&b, "XHDR %s %d-%d\r\n", header, r[0], r[1])
+	}
+	b.WriteString(c.sentinelSuffix("XHDR ")) // one sentinel after the batch is enough
+	if _, err := io.WriteString(c.conn, b.String()); err != nil {
+		return err
+	}
+	var firstErr error
+	type cont struct{ index, from int }
+	var truncated []cont
+	for i := range ranges {
+		code, status, err := c.readStatus()
+		if err != nil {
+			return err // stream broken: the connection must be discarded
+		}
+		if code == 420 || code == 423 {
+			continue
+		}
+		if code != 221 {
+			if firstErr == nil {
+				firstErr = Error{code, status}
+			}
+			continue
+		}
+		idx := i
+		last := -1
+		err = c.readLines(status, func(line []byte) error {
+			sp := bytes.IndexByte(line, ' ')
+			if sp <= 0 {
+				return nil
+			}
+			n, err := strconv.Atoi(string(line[:sp]))
+			if err != nil {
+				return nil
+			}
+			if n > last {
+				last = n
+			}
+			return fn(idx, n, line[sp+1:])
+		})
+		if err == ErrCompressedTruncated {
+			from := ranges[i][0]
+			if last >= from {
+				from = last + 1
+			}
+			if from <= ranges[i][1] {
+				truncated = append(truncated, cont{i, from})
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, t := range truncated { // the stream is in sync again: fetch the missing tails
+		idx := t.index
+		if err := c.HeaderLines(header, t.from, ranges[idx][1], func(n int, v []byte) error {
+			return fn(idx, n, v)
+		}); err != nil {
+			return err
+		}
+	}
+	return firstErr
 }

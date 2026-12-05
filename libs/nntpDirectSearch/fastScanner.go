@@ -34,11 +34,14 @@ type FastScanOptions struct {
 	Center uint
 	// StopWhenComplete ends the scan once the hits form a complete post.
 	StopWhenComplete bool
-	// HedgeAfter: a chunk outstanding longer than this is also requested by an idle
-	// connection (default 10 s).
+	// HedgeAfter: a chunk outstanding longer than this is requested again, before any new
+	// chunk (default 4 s).
 	HedgeAfter time.Duration
-	// ChunkSize: articles per XHDR request (default: config Step).
+	// ChunkSize: articles per XHDR request (default 5000). Smaller chunks waste less work
+	// when the scan stops early; pipelining (Depth) keeps the throughput up.
 	ChunkSize uint
+	// Depth: XHDR requests pipelined per connection (default 2).
+	Depth int
 	// Stats, if set, is called once at the end with counters for logging.
 	Stats func(FastScanStats)
 }
@@ -132,10 +135,13 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		iterationFunc = func() {}
 	}
 	if opts.HedgeAfter == 0 {
-		opts.HedgeAfter = 10 * time.Second
+		opts.HedgeAfter = 4 * time.Second
 	}
 	if opts.ChunkSize == 0 {
-		opts.ChunkSize = ds.config.Step
+		opts.ChunkSize = 5000
+	}
+	if opts.Depth <= 0 {
+		opts.Depth = 2
 	}
 
 	ctx, cancel := context.WithCancel(ds.ctx)
@@ -253,45 +259,74 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		}
 	}
 
-	pick := func() (*fastChunk, bool) {
+	// pick returns up to opts.Depth chunks to pipeline on one connection (a hedged
+	// re-request is always a single chunk); more=false when the scan is over.
+	pick := func() ([]*fastChunk, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		if stopped || doneN == len(chunks) {
 			return nil, false
 		}
-		var c *fastChunk
-		if len(retry) > 0 {
-			c, retry = retry[0], retry[1:]
-		} else if next < len(chunks) {
-			c = chunks[next]
+		// a chunk hanging on the server is re-requested before any new chunk: chunks are
+		// ordered by distance to the center, so a straggler near it (possibly holding the
+		// missing segment of the post) would otherwise let the scan run far outward
+		now := time.Now()
+		for _, x := range chunks[:next] {
+			if !x.done && x.copies == 1 && now.Sub(x.started) > opts.HedgeAfter {
+				x.copies++
+				stats.ChunksHedged++
+				return []*fastChunk{x}, true
+			}
+		}
+		var batch []*fastChunk
+		for len(batch) < opts.Depth && len(retry) > 0 {
+			batch = append(batch, retry[0])
+			retry = retry[1:]
+		}
+		for len(batch) < opts.Depth && next < len(chunks) {
+			batch = append(batch, chunks[next])
 			next++
-		} else {
-			now := time.Now()
-			for _, x := range chunks[:next] {
-				if !x.done && x.copies == 1 && now.Sub(x.started) > opts.HedgeAfter {
-					c = x
-					stats.ChunksHedged++
-					break
+		}
+		if len(batch) == 0 {
+			return nil, true // nothing to do right now, but not finished
+		}
+		for _, c := range batch {
+			if c.copies == 0 {
+				c.started = time.Now()
+			}
+			c.copies++
+		}
+		return batch, true
+	}
+
+	// release gives the batch's chunks back after a failure (caller holds mu)
+	release := func(batch []*fastChunk, err error) {
+		for _, c := range batch {
+			c.copies--
+			if c.done || stopped {
+				continue
+			}
+			c.fails++
+			if c.fails > ds.config.OverviewRetries {
+				if fatalErr == nil {
+					fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
 				}
+				stopAll()
+				return
 			}
-			if c == nil {
-				return nil, true // nothing to do right now, but not finished
+			if c.copies == 0 {
+				retry = append(retry, c)
 			}
 		}
-		if c.copies == 0 {
-			c.started = time.Now()
-		}
-		c.copies++
-		return c, true
 	}
 
 	worker := func() {
 		for {
-			c, more := pick()
+			batch, more := pick()
 			if !more {
 				return
 			}
-			if c == nil {
+			if batch == nil {
 				select {
 				case <-ctx.Done():
 					return
@@ -302,15 +337,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			conn, err := ds.getConn(ctx)
 			if err != nil {
 				mu.Lock()
-				c.copies--
-				if !c.done {
-					retry = append(retry, c)
-				}
-				c.fails++
-				if c.fails > ds.config.OverviewRetries && fatalErr == nil && !c.done {
-					fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
-					stopAll()
-				}
+				release(batch, err)
 				mu.Unlock()
 				if ctx.Err() != nil {
 					return
@@ -318,65 +345,81 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				continue
 			}
 			mu.Lock()
-			if c.done || stopped {
-				mu.Unlock()
+			live := batch[:0:0]
+			for _, c := range batch {
+				if c.done || stopped {
+					c.copies--
+					continue
+				}
+				c.conns = append(c.conns, conn)
+				live = append(live, c)
+			}
+			mu.Unlock()
+			if len(live) == 0 {
 				ds.pool.Put(conn)
 				continue
 			}
-			c.conns = append(c.conns, conn)
-			mu.Unlock()
 
-			var local []uint
-			var localSubjects []string
-			var lines, bytes uint64
-			err = conn.HeaderLines("Subject", int(c.first), int(c.last), func(num int, v []byte) error {
-				lines++
-				bytes += uint64(len(v))
+			ranges := make([][2]int, len(live))
+			for i, c := range live {
+				ranges[i] = [2]int{int(c.first), int(c.last)}
+			}
+			type part struct {
+				hits     []uint
+				subjects []string
+				lines    uint64
+				bytes    uint64
+			}
+			parts := make([]part, len(live))
+			err = conn.HeaderLinesPipelined("Subject", ranges, func(i, num int, v []byte) error {
+				p := &parts[i]
+				p.lines++
+				p.bytes += uint64(len(v))
 				if containsFold(v, needle) {
-					local = append(local, uint(num))
-					localSubjects = append(localSubjects, string(v))
+					p.hits = append(p.hits, uint(num))
+					p.subjects = append(p.subjects, string(v))
 				}
 				return nil
 			})
 
 			mu.Lock()
-			for i, x := range c.conns {
-				if x == conn {
-					c.conns = append(c.conns[:i], c.conns[i+1:]...)
-					break
+			for _, c := range live {
+				for i, x := range c.conns {
+					if x == conn {
+						c.conns = append(c.conns[:i], c.conns[i+1:]...)
+						break
+					}
 				}
 			}
-			c.copies--
-			if err == nil && !c.done {
-				c.done = true
-				doneN++
-				stats.ChunksScanned++
-				stats.SubjectsRead += lines
-				ms.messagesRead.Add(lines)
-				ms.bytesRead.Add(bytes)
-				for range lines {
-					ms.iterationNotifier.Enqueue()
+			if err != nil {
+				release(live, err)
+			} else {
+				for i, c := range live {
+					c.copies--
+					if c.done {
+						continue // the other copy was faster
+					}
+					c.done = true
+					doneN++
+					p := parts[i]
+					stats.ChunksScanned++
+					stats.SubjectsRead += p.lines
+					ms.messagesRead.Add(p.lines)
+					ms.bytesRead.Add(p.bytes)
+					for range p.lines {
+						ms.iterationNotifier.Enqueue()
+					}
+					for j, n := range p.hits {
+						hits[n] = struct{}{}
+						seen.add(p.subjects[j])
+					}
+					for _, other := range c.conns { // a slower copy is still running: cancel it
+						other.Abort()
+					}
 				}
-				for i, n := range local {
-					hits[n] = struct{}{}
-					seen.add(localSubjects[i])
-				}
-				for _, other := range c.conns { // a slower copy is still running: cancel it
-					other.Abort()
-				}
-				if opts.StopWhenComplete && len(hits) > 0 && seen.complete() {
+				if opts.StopWhenComplete && len(hits) > 0 && seen.complete() && !stopped {
 					stats.StoppedEarly = doneN < len(chunks)
 					stopAll()
-				}
-			} else if err != nil && !c.done && !stopped {
-				c.fails++
-				if c.fails > ds.config.OverviewRetries {
-					if fatalErr == nil {
-						fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
-					}
-					stopAll()
-				} else if c.copies == 0 {
-					retry = append(retry, c)
 				}
 			}
 			mu.Unlock()
