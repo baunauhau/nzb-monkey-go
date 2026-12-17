@@ -8,6 +8,25 @@
 A completely rewritten version in Golang of the [NZB Monkey](https://github.com/nzblnk/nzb-monkey), the reference implementation written in Python of how to handle a [NZBLNK](https://nzblnk.github.io/)-URI.
 NZB Monkey Go also includes the functionality of the [NZBSearcher](https://github.com/Tensai75/nzbsearcher) so besides in the nzb search engines it can also search directly on the news server and create the NZB file from the article headers.
 
+## Turbo fork
+
+> **This is a fork** of [Tensai75/nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go)
+> with a much faster **direct search**. All other features are unchanged; the badges and
+> release links above point to upstream.
+
+The turbo direct search reads only the subject headers (gzip-compressed where the server
+supports it), starts at the article of the date in the link, scans outward and stops at the
+first complete post. Probes on a grid around the start point find large posts that are far
+away, and slow requests are re-sent on idle connections. The NZB is built by the upstream
+code, so the result is the same.
+
+- How it works, configuration, results: [docs/turbo.md](docs/turbo.md)
+- Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
+- Back to the classic scanner: `fast_scan = false` in `[DIRECTSEARCH]`
+
+Ideas and code from this fork are free to be taken over upstream or into other forks.
+Feedback via issues is welcome.
+
 ## Running the Monkey
 
 Running the NZB Monkey Go is virtually identical to running the original NZB Monkey.

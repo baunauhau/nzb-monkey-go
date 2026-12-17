@@ -1,0 +1,234 @@
+# NZB Monkey Go – turbo direct search
+
+This fork speeds up the **direct search** of NZB Monkey Go: finding a post on the news
+server itself and building the NZB from the article headers. Everything else (search
+engines, targets, NZBLNK handling) is unchanged.
+
+The upstream direct search reads the full overview (`XOVER`) of every article in the time
+window, uncompressed, oldest first, and always to the end. In a busy binary group, that's
+millions of lines and several GB per search. The turbo search reads far less data and stops
+as soon as it has the complete post.
+
+> **Status:** works in daily use on one provider (40 connections). Other providers have not
+> been tested yet. Reports are welcome.
+> The classic scanner is still there: `fast_scan = false` switches back to it.
+
+---
+
+## Contents
+
+1. [Results](#results)
+2. [How it works](#how-it-works)
+3. [Configuration](#configuration)
+4. [Building and testing](#building-and-testing)
+5. [Findings for upstream](#findings-for-upstream)
+6. [Ideas that could be adopted separately](#ideas-that-could-be-adopted-separately)
+
+---
+
+## Results
+
+Measured in December 2026 on one large provider, 40 connections, 100 Mbit/s line:
+
+| Case | Upstream | Turbo |
+|---|---|---|
+| Small post (2 segments) in a group with ~12 M articles/day, 1.5 h away from the date in the link | 309 s, ~3.3 GB of overview data | 11–22 s, ~1.9 M subjects (compressed) |
+| Large post (3,173 segments), 43.5 M articles away from the start point | not measured | 20 s (without probing: 3 m 52 s) |
+| Subject posted with the umlaut dropped and the dash turned into a double space | not found | found (all 154 files) |
+
+The NZBs are identical to the ones the classic scanner builds. To measure yourself:
+`./bench.sh <binary> <header> <group> <unix-timestamp>` (uses `test.conf`, writes the NZB
+to `test-nzb/` only).
+
+---
+
+## How it works
+
+The search runs in two phases:
+
+```
+NZBLNK (header h, groups g, date d)
+  │
+  ├─ plan:  per group, date → article number (FastBoundaries); smallest group first
+  │
+  ├─ phase 1 (FastMessageScanner): read only Subject headers (XHDR), gzip-compressed,
+  │          outward from the article at date d, with probing and hedging;
+  │          stop as soon as the hits form a complete post
+  │
+  └─ phase 2: full XOVER only for the matching articles → existing line scanner → NZB
+```
+
+Phase 2 uses the upstream line scanner unchanged, so the NZB is identical to what the
+classic search produces.
+
+### 1. Compressed headers (`libs/nntp/fastread.go`)
+
+Many providers can compress multi-line answers (`XFEATURE COMPRESS GZIP`). Measured: XHDR
+Subject for 20,000 articles takes 0.64 s compressed instead of 7.85 s.
+
+- **Preferred mode: `XFEATURE COMPRESS GZIP TERMINATOR`.** The terminating `.` line is
+  *inside* the compressed stream, and the stream is always finished. The answer ends
+  exactly where the zlib stream ends.
+- **Fallback: plain `COMPRESS GZIP`.** At least one large provider sometimes truncates these
+  answers: the stream is flushed but never finished, so the last lines are missing. As a
+  workaround, every compressible command is followed by a `DATE` command (a sentinel). The
+  client knows the answer is over when the `DATE` reply arrives. Missing lines are
+  re-requested uncompressed (continuation).
+- Servers without compression work as before.
+
+### 2. Subjects only (`XHDR Subject`)
+
+Matching a post only needs the subject (~80 bytes per article), not the whole overview line
+(~270 bytes). Full overview lines are fetched in phase 2, and only for the hits.
+
+### 3. Start at the date, scan outward
+
+`FastBoundaries` (`libs/nntpDirectSearch/fastBoundaries.go`) turns dates into article
+numbers with few round trips:
+
+- **Round 1:** galloping probes at geometric distances from the newest article (1k, 4k,
+  16k, … back). This gives a bracket per date without knowing the group's posting rate.
+- **Round 2 and later:** evenly spaced probes inside each bracket, each round narrowing it.
+- Probes run in parallel on separate connections. Each probe reads 20 `Date` headers and
+  takes the median, because poster clocks scatter.
+
+The scanner then reads 5,000-article chunks **ordered by distance to that article**. A post
+near the date in the link is found within seconds instead of after the whole window.
+
+### 4. Early stop
+
+The subjects carry `[file/files]` and `(segment/segments)` counters (parsed with
+`subjectparser`). As soon as the hits form a complete post (all files, all segments), the
+scan stops. `stop_when_complete = false` always scans the whole window, for example to find
+reposts.
+
+### 5. "Battleship" probing
+
+Large posts span tens of thousands of articles. Instead of waiting until the outward scan
+reaches them, the scanner fires small probes (100 subjects each) on a grid around the
+start point:
+
+1. **Coarse grid:** all connections probe a coarse grid (~5 minutes of the group's volume
+   per cell).
+2. **Finer grids, while scanning:** afterwards, 80 % of the connections scan outward, while
+   the rest (20 %, at least 4) probe ever finer grids.
+3. **Re-centre on a hit:** when a probe hits, the scan jumps to that spot and continues
+   outward from there.
+
+A large post far from the start point is then hit after a few seconds. A small post that
+the probes can't hit is found only about one coarse grid (~8 s) later than without probing.
+
+### 6. Hedging
+
+A chunk the server hasn't answered for more than 4 s is requested again on an idle
+connection, before any new chunk. The first answer wins, and the slower request is
+cancelled with `Conn.Abort()`, which closes only the network connection, safely.
+
+### 7. Header normalisation (`NormalizeHeader`)
+
+Posters' tools mangle non-ASCII characters: an umlaut may be dropped, and a typographic dash
+may become a double space. Both the search term and the subjects are normalised (ASCII lower
+case, non-ASCII bytes dropped, runs of whitespace collapsed to one space, trimmed). A header
+like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023`: both become
+`hrbuch-sammlung 2023`.
+
+### 8. Fewer round trips per request (`libs/nntpPool`)
+
+- **No `DATE` health ping on every checkout:** only connections idle for more than 5 s are
+  pinged.
+- **No redundant `GROUP`:** it isn't sent again if the connection is already in that group.
+- **`OVER` is tried only once per connection:** if the server rejects it, later requests use
+  `XOVER` right away.
+- **Larger read buffer:** 256 KB instead of 4 KB.
+- **Busy server = wait:** `502`/`482` ("too many connections") means wait and retry, not
+  fail.
+
+### 9. Search planning and prompts
+
+- **Groups:** with several groups in the link, the smallest group (fewest articles in the
+  window) is searched first.
+- **Default window:** 72 h back and 72 h forward. Forum dates are often days after the
+  upload, and the early stop makes a wide window cheap when the post is near the date.
+- **No date in the link:** upstream skips the direct search. Turbo asks for an
+  approximate date (5 s timeout). Without input, it searches backwards from now over
+  `no_date_hours`.
+- **Nothing found:** you are asked (30 s) whether to widen the window.
+- **Logs:** the extraction password from the NZBLNK is masked in logs. `NZB_MONKEY_LOG`
+  sets a per-run log file.
+
+---
+
+## Configuration
+
+New keys in `[DIRECTSEARCH]` (all optional; defaults shown):
+
+```ini
+compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported
+fast_scan = true            # false = classic full-overview scanner from upstream
+stop_when_complete = true   # stop at the first complete post
+probing = true              # "battleship" probing
+probe_connections = 0       # connections on the coarse grid (0 = all)
+probe_delay = 0             # seconds without a hit before probing starts
+no_date_hours = 72          # window backwards from now when the link has no date
+hours = 72                  # window backwards from the date (upstream default: 12)
+forward_hours = 72          # window forwards from the date (upstream default: 12)
+```
+
+Environment overrides for testing:
+
+| Variable | Effect |
+|---|---|
+| `NZB_MONKEY_HOURS=<n>` | overrides `hours` and `forward_hours` |
+| `NZB_MONKEY_PROBE_CONNS=<n>` | overrides `probe_connections` |
+| `NZB_MONKEY_PROBE_DELAY=<s>` | overrides `probe_delay` |
+| `NZB_MONKEY_LOG=<file>` | log file for this run |
+
+Mind your provider's connection limit: `connections` should not exceed your plan, and two
+searches must not run at the same time.
+
+---
+
+## Building and testing
+
+```bash
+GOFLAGS=-mod=mod go build -o nzb-monkey-go-turbo .
+(cd libs/nntpDirectSearch && GOFLAGS=-mod=mod go test -race ./...)
+(cd libs/nntp && GOFLAGS=-mod=mod go test -race ./...)   # TestBasics already fails upstream
+```
+
+The vendored libraries (`libs/nntp`, `libs/nntpPool`, `libs/nntpDirectSearch`) were first
+committed unchanged ("Vendor upstream search libraries unchanged"), so
+`git diff <that commit>` shows every turbo change. The scanner tests run against an
+in-process fake NNTP server and need no network.
+
+---
+
+## Findings for upstream
+
+[`FIXME.md`](../FIXME.md) lists the bugs found along the way, each with cause, reproduction
+and fix:
+
+| # | Finding |
+|---|---|
+| 1 | `parseDate` ignores the numeric offset when a zone comment follows (`-0800 (UTC)`) |
+| 2 | Data race: `NNTPConn.Close()` while a read is still running |
+| 3 | Truncated compressed answers from one provider (client workaround + TERMINATOR) |
+| 4 | `TestBasics` fails |
+| 5 | Three avoidable round trips per overview request |
+| 6 | The direct search reads far more data than needed |
+
+---
+
+## Ideas that could be adopted separately
+
+The changes build on each other, but several are useful on their own and small enough for
+a focused pull request:
+
+| Idea | Size | Benefit |
+|---|---|---|
+| `parseDate` fix, `Close` race fix | tiny | correctness |
+| `XFEATURE COMPRESS GZIP TERMINATOR` + truncation workaround | medium | complete answers when compressing |
+| Skip `DATE` ping / redundant `GROUP` / repeated `OVER` | small | 3 fewer round trips per request |
+| `XHDR Subject` + outward scan + early stop | large | the main speed-up |
+| Battleship probing + hedging | medium | large or far-away posts |
+| `NormalizeHeader` | small | finds posts with mangled umlauts and dashes |
