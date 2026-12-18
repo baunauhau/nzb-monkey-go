@@ -418,20 +418,23 @@ Total times include a fixed 3 s countdown at the end of the program.
   per server and group could be downloaded. Article numbers differ per server, so it would
   only help users of that server; and downloading files at start is a decision of its own.
 - **Activity plot:** the date cache already gives articles per day per group.
-- **Header index:** remember for every post header the article range where it was seen, so a
-  range scanned once can answer later searches without the server. Measured on three
-  groups (subjects of a whole day each, 18 December 2026):
+- **Header index:** remember for every post where it was seen, so a range scanned once can
+  answer later searches without the server. Key it by the **base name** (the file name
+  without `.part01.rar`, `.7z.001`, `.vol03+04.par2` ...; or the subject without counters),
+  one article number per name (8-byte hash + 4 bytes), and **skip names seen only once**.
+  Measured on 2-hour samples of three groups (18 December 2026):
 
-  | Group | Articles/day | Posts/day | Index of posts (hash → range) | Index of files | Full subjects compressed |
-  |---|---|---|---|---|---|
-  | with readable names | 4.6 M | ~1,500 | 0.03 MB/day, 10 MB/year | 0.4 MB/day | 35 MB/day |
-  | obfuscated, busy | 16.4 M | 2.4 M | 46 MB/day, 17 GB/year | 310 MB/day | 533 MB/day |
-  | obfuscated, busiest | 27.2 M | 4.2 M | 122 MB/day, 45 GB/year | 409 MB/day | 741 MB/day |
+  | Group | Articles/day | Names with only one article | Index per day / year |
+  |---|---|---|---|
+  | readable names | 4.6 M | 1 % | 0.18 MB / 60 MB |
+  | obfuscated, busy | 16.4 M | **100 %** of the articles | 0 |
+  | obfuscated, busiest | 27.2 M | 78 % of the articles | 0.23 MB / 80 MB |
 
-  In obfuscated groups almost every article has its own random subject, so an index is as
-  large as the data. Reading a whole day of subjects from the server takes about a minute
-  anyway. **Verdict:** worth it only for readable groups or a short, chosen span (e.g. the
-  last 30 days of a few preferred groups, with a size limit); not as a default.
+  In obfuscated groups most articles carry their own random subject. Such posts can't be
+  found by a header at all (not by upstream, turbo or an index), so they need no entry.
+  What remains is small: **60–80 MB per group and year**. Feasible as an option, e.g. filled
+  from every range a search has scanned anyway, with a size limit. (A first estimate that
+  counted every distinct subject came to 17–45 GB per year: wrong key.)
 
 ## Ideas that could be adopted separately
 
