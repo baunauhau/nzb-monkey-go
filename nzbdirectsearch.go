@@ -213,10 +213,7 @@ func searchGroups(name string) (found bool) {
 	// complete post ends the search
 	var plans []*groupPlan
 	if conf.Directsearch.FastScan && len(args.Groups) > 1 {
-		for _, group := range args.Groups {
-			Log.Info("Determining the search range in group '%s' ...", group)
-			plans = append(plans, planGroup(group))
-		}
+		plans = planGroupsParallel(args.Groups)
 		sort.SliceStable(plans, func(i, j int) bool {
 			if (plans[i].err == nil) != (plans[j].err == nil) {
 				return plans[i].err == nil
@@ -305,6 +302,47 @@ func (p *groupPlan) size() uint {
 		return 0
 	}
 	return p.boundaries.LastMessage.MessageID - p.boundaries.FirstMessage.MessageID + 1
+}
+
+// planGroupsParallel determines the search ranges of all groups at the same time; the
+// connections are shared between the groups. Each group is selected again before it is
+// scanned (searchInGroup).
+func planGroupsParallel(groups []string) []*groupPlan {
+	Log.Info("Determining the search range in %d groups in parallel (%s to %s) ...", len(groups),
+		time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
+	conns := max(4, int(conf.Directsearch.Connections)/len(groups))
+	targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}
+	plans := make([]*groupPlan, len(groups))
+	t0 := time.Now()
+	var wg sync.WaitGroup
+	for i, group := range groups {
+		wg.Go(func() {
+			p := &groupPlan{group: group}
+			plans[i] = p
+			res, _, _, err := directSearch.FastBoundariesInGroup(group, targets, boundaryTolerance(), conns, nil)
+			if err != nil {
+				p.err = fmt.Errorf("failed to determine the search range in group '%s': %v", group, err)
+				return
+			}
+			p.boundaries.FirstMessage = res[0].Low
+			p.boundaries.LastMessage = res[1].High
+			if p.boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
+				p.boundaries.LastMessage.Date = time.Now()
+			}
+			p.center = res[2].Low.MessageID
+			Log.Info("Range in '%s': %s to %s (%s articles) after %s", group,
+				FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID),
+				FormatNumberWithApostrophe(p.size()), time.Since(t0).Round(100*time.Millisecond))
+		})
+	}
+	wg.Wait()
+	return plans
+}
+
+// boundaryTolerance: window edges and the start point need no second precision: +-5 min is
+// ~40k articles even in alt.binaries.busy, far less than what the scan reads anyway; saves rounds
+func boundaryTolerance() time.Duration {
+	return max(time.Duration(conf.Directsearch.BoundariesScannerTolerance)*time.Second, 5*time.Minute)
 }
 
 // planGroup switches to the group and determines the article range of the search window.
@@ -434,10 +472,7 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 		// start, end and the provided date in one go: parallel Date probes, galloping from
 		// the newest article; the article at the provided date is where the scan starts
 		var res []nntpDirectSearch.FastBoundary
-		// window edges and the start point need no second precision: +-5 min is ~40k articles
-		// even in alt.binaries.busy, far less than what the scan reads anyway; saves rounds
-		tolerance := max(time.Duration(conf.Directsearch.BoundariesScannerTolerance)*time.Second, 5*time.Minute)
-		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, tolerance, iterationFunc)
+		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, boundaryTolerance(), iterationFunc)
 		bar.Finish()
 		fmt.Println()
 		if err != nil {

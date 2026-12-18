@@ -339,3 +339,31 @@ func TestFastMessageScannerProbing(t *testing.T) {
 		t.Fatalf("probing did not save enough: %d vs %d articles", read[true], read[false])
 	}
 }
+
+// several groups at the same time, without selecting one (planning of crossposts)
+func TestFastBoundariesInGroupParallel(t *testing.T) {
+	f := newFakeNNTP()
+	ds, done := newTestSearch(t, f)
+	defer done()
+	targets := []time.Time{fakeEpoch.Add(50000 * time.Second), fakeEpoch.Add(150000 * time.Second)}
+	want := []uint{50000, 150000}
+	var wg sync.WaitGroup
+	for g := range 3 {
+		wg.Go(func() {
+			res, first, last, err := ds.FastBoundariesInGroup(fmt.Sprintf("alt.test.%d", g), targets, 30*time.Second, 4, nil)
+			if err != nil {
+				t.Errorf("group %d: %v", g, err)
+				return
+			}
+			if first != 1 || last != uint(f.total) {
+				t.Errorf("group %d: range %d-%d", g, first, last)
+			}
+			for i, r := range res {
+				if r.Low.MessageID > want[i] || r.High.MessageID < want[i] || r.High.MessageID-r.Low.MessageID > 200 {
+					t.Errorf("group %d target %d: bracket %d-%d for %d", g, i, r.Low.MessageID, r.High.MessageID, want[i])
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

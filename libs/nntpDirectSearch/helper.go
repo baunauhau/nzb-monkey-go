@@ -27,14 +27,19 @@ func (ds *DirectSearch) log(message string) {
 
 // getConn acquires a pooled connection and selects the current group.
 func (ds *DirectSearch) getConn(ctx context.Context) (*nntpPool.NNTPConn, error) {
+	return ds.getConnIn(ctx, ds.group)
+}
+
+// getConnIn acquires a pooled connection and selects the given group.
+func (ds *DirectSearch) getConnIn(ctx context.Context, group string) (*nntpPool.NNTPConn, error) {
 	conn, err := ds.pool.Get(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if conn.CurrentGroup() == ds.group { // pooled connection already in the group: skip a round trip
+	if conn.CurrentGroup() == group { // pooled connection already in the group: skip a round trip
 		return conn, nil
 	}
-	_, _, _, err = conn.Group(ds.group)
+	_, _, _, err = conn.Group(group)
 	if err != nil {
 		ds.pool.Put(conn)
 		return nil, err

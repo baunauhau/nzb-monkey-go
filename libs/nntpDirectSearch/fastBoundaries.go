@@ -44,11 +44,47 @@ type probeResult struct {
 	ok   bool
 }
 
+// groupScope: the group a boundary search runs in, independent of the selected group, so
+// several groups can be looked at in parallel.
+type groupScope struct {
+	name        string
+	first, last uint
+}
+
 // FastBoundaries finds the article brackets for all targets in the current group.
 func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Duration, iterationFunc func()) ([]FastBoundary, error) {
 	if ds.group == "" {
 		return nil, ErrNoGroupSelected
 	}
+	sc := groupScope{ds.group, ds.groupFirstArticle, ds.groupLastArticle}
+	return ds.fastBoundaries(sc, targets, tolerance, int(ds.config.Connections), iterationFunc)
+}
+
+// FastBoundariesInGroup is FastBoundaries for any group without selecting it: safe to run
+// for several groups at the same time. conns limits the connections it uses (0 = all);
+// first and last are the group's article range.
+func (ds *DirectSearch) FastBoundariesInGroup(group string, targets []time.Time, tolerance time.Duration, conns int, iterationFunc func()) (result []FastBoundary, first, last uint, err error) {
+	conn, err := ds.pool.Get(ds.ctx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	_, f, l, err := conn.Group(group)
+	ds.pool.Put(conn)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if f >= l {
+		return nil, 0, 0, ErrGroupHasNoArticles
+	}
+	if conns <= 0 {
+		conns = int(ds.config.Connections)
+	}
+	sc := groupScope{group, uint(f), uint(l)}
+	result, err = ds.fastBoundaries(sc, targets, tolerance, conns, iterationFunc)
+	return result, sc.first, sc.last, err
+}
+
+func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, tolerance time.Duration, conns int, iterationFunc func()) ([]FastBoundary, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -58,7 +94,7 @@ func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Durat
 	if tolerance <= 0 {
 		tolerance = time.Minute
 	}
-	first, last := ds.groupFirstArticle, ds.groupLastArticle
+	first, last := sc.first, sc.last
 	known := map[uint]time.Time{} // article -> median date of its probe window
 
 	probe := func(nums []uint) error {
@@ -69,8 +105,8 @@ func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Durat
 			}
 		}
 		t0 := time.Now()
-		res, err := ds.probeDates(todo)
-		ds.log(fmt.Sprintf("FastBoundaries: %d probes in %s", len(todo), time.Since(t0).Round(time.Millisecond)))
+		res, err := ds.probeDates(sc, todo, conns)
+		ds.log(fmt.Sprintf("FastBoundaries %s: %d probes in %s", sc.name, len(todo), time.Since(t0).Round(time.Millisecond)))
 		for _, r := range res {
 			if r.ok {
 				known[r.num] = r.date
@@ -134,7 +170,7 @@ func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Durat
 		if len(pending) == 0 {
 			break
 		}
-		k := max(2, min(16, int(ds.config.Connections)/len(pending)))
+		k := max(2, min(16, conns/len(pending)))
 		var next []uint
 		for _, i := range pending {
 			lo, hi := st[i].lo, st[i].hi
@@ -162,7 +198,7 @@ func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Durat
 
 // probeDates returns the median Date of fastProbeWindow articles around each number,
 // probing in parallel over separate connections.
-func (ds *DirectSearch) probeDates(nums []uint) ([]probeResult, error) {
+func (ds *DirectSearch) probeDates(sc groupScope, nums []uint, conns int) ([]probeResult, error) {
 	if len(nums) == 0 {
 		return nil, nil
 	}
@@ -175,10 +211,10 @@ func (ds *DirectSearch) probeDates(nums []uint) ([]probeResult, error) {
 	var out []probeResult
 	var errs []error
 	var wg sync.WaitGroup
-	for range min(len(nums), max(1, int(ds.config.Connections))) {
+	for range min(len(nums), max(1, conns)) {
 		wg.Go(func() {
 			for n := range work {
-				r, err := ds.probeDate(n)
+				r, err := ds.probeDate(sc, n)
 				mu.Lock()
 				if err != nil {
 					errs = append(errs, err)
@@ -196,18 +232,18 @@ func (ds *DirectSearch) probeDates(nums []uint) ([]probeResult, error) {
 	return out, nil
 }
 
-func (ds *DirectSearch) probeDate(n uint) (probeResult, error) {
+func (ds *DirectSearch) probeDate(sc groupScope, n uint) (probeResult, error) {
 	var lastErr error
 	for range max(1, ds.config.OverviewRetries) {
-		conn, err := ds.getConn(ds.ctx)
+		conn, err := ds.getConnIn(ds.ctx, sc.name)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		var dates []time.Time
 		// window centered on n, so the median date belongs to article n
-		begin := max(ds.groupFirstArticle, n-min(n, fastProbeWindow/2))
-		end := min(begin+fastProbeWindow-1, ds.groupLastArticle)
+		begin := max(sc.first, n-min(n, fastProbeWindow/2))
+		end := min(begin+fastProbeWindow-1, sc.last)
 		err = conn.HeaderLines("Date", int(begin), int(end), func(_ int, v []byte) error {
 			if d, err := nntp.ParseDate(string(v)); err == nil {
 				dates = append(dates, d)
