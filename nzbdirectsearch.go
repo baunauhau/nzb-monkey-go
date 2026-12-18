@@ -27,7 +27,8 @@ var searchInGroupError error
 var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
-var noDateWindow bool // no date in the link: window = the last no_date_hours
+var dateCache *fileDateCache // nil when disabled
+var noDateWindow bool        // no date in the link: window = the last no_date_hours
 
 // probeSpacing: grid spacing for battleship probing, ~5 minutes of the group's volume
 // (large posts span at least that). 0 = no probing (disabled, or the range is small enough
@@ -187,6 +188,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	}
 	if conf.Directsearch.FastScan && conf.Directsearch.DateCache && os.Getenv("NZB_MONKEY_NO_DATE_CACHE") == "" {
 		if c := newFileDateCache(conf.Directsearch.Host); c != nil {
+			dateCache = c
 			directSearch.SetDateCache(c)
 			Log.Debug("Date cache: %s", c.dir)
 		}
@@ -225,7 +227,12 @@ func searchGroups(name string) (found bool) {
 	// group with the fewest articles first; crossposts are the same articles, so a
 	// complete post ends the search
 	var plans []*groupPlan
-	if conf.Directsearch.FastScan && len(args.Groups) > 1 {
+	if est := orderFromDateCache(args.Groups); est != nil {
+		// every window can be estimated from the date cache: the order is known without
+		// asking the server; each group is planned exactly only when it is searched, so the
+		// scan starts after one group's date lookup instead of the slowest one's
+		plans = est
+	} else if conf.Directsearch.FastScan && len(args.Groups) > 1 {
 		plans = planGroupsParallel(args.Groups)
 		sort.SliceStable(plans, func(i, j int) bool {
 			if (plans[i].err == nil) != (plans[j].err == nil) {
@@ -394,6 +401,51 @@ func nzbDateSpan(nzbs []*nzbparser.Nzb) []int64 {
 		return nil
 	}
 	return []int64{lo, hi}
+}
+
+// orderFromDateCache returns lazy plans for all groups, smallest estimated window first,
+// if the date cache can estimate the window of every group (nil otherwise).
+func orderFromDateCache(groups []string) []*groupPlan {
+	if dateCache == nil || !conf.Directsearch.FastScan || len(groups) < 2 {
+		return nil
+	}
+	from, to := time.Unix(startDate, 0), time.Unix(endDate, 0)
+	type est struct {
+		group string
+		size  uint
+	}
+	var ests []est
+	for _, g := range groups {
+		a, okA := estimateArticle(dateCache.Points(g), from)
+		b, okB := estimateArticle(dateCache.Points(g), to)
+		if !okA || !okB || b < a {
+			return nil
+		}
+		ests = append(ests, est{g, b - a + 1})
+	}
+	sort.SliceStable(ests, func(i, j int) bool { return ests[i].size < ests[j].size })
+	var plans []*groupPlan
+	var order []string
+	for _, e := range ests {
+		plans = append(plans, &groupPlan{group: e.group, lazy: true})
+		order = append(order, fmt.Sprintf("%s (~%s articles)", e.group, FormatNumberWithApostrophe(e.size)))
+	}
+	Log.Info("Step 1/3: search order from the date cache (smallest window first): %s", strings.Join(order, ", "))
+	return plans
+}
+
+// estimateArticle interpolates the article at time t between the cached points around it
+// (false if t is not between two cached points).
+func estimateArticle(points []nntpDirectSearch.DatePoint, t time.Time) (uint, bool) {
+	sort.Slice(points, func(i, j int) bool { return points[i].Article < points[j].Article })
+	for i := 1; i < len(points); i++ {
+		lo, hi := points[i-1], points[i]
+		if lo.Date.Before(t) && !hi.Date.Before(t) {
+			f := float64(t.Sub(lo.Date)) / float64(hi.Date.Sub(lo.Date))
+			return lo.Article + uint(f*float64(hi.Article-lo.Article)), true
+		}
+	}
+	return 0, false
 }
 
 // describeBoundary tells how the article at the date was found, for users following the

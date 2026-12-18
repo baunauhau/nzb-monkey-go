@@ -40,3 +40,14 @@ func TestFileDateCache(t *testing.T) {
 		t.Errorf("server dir %q", filepath.Base(c.dir))
 	}
 }
+
+func TestEstimateArticle(t *testing.T) {
+	t0 := time.Date(2026, 1, 30, 0, 0, 0, 0, time.UTC)
+	pts := []nntpDirectSearch.DatePoint{{Article: 3000, Date: t0.Add(48 * time.Hour)}, {Article: 1000, Date: t0}, {Article: 2000, Date: t0.Add(24 * time.Hour)}}
+	if n, ok := estimateArticle(pts, t0.Add(36*time.Hour)); !ok || n != 2500 {
+		t.Errorf("got %d %v, want 2500", n, ok)
+	}
+	if _, ok := estimateArticle(pts, t0.Add(72*time.Hour)); ok {
+		t.Error("estimated beyond the newest cached point")
+	}
+}
