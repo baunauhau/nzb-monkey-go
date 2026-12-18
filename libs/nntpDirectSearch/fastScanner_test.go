@@ -25,6 +25,7 @@ type fakeNNTP struct {
 	hung      atomic.Bool
 	badChunk  int // first article of a subject chunk the server always fails (0 = none)
 	deadChunk int // first article of a subject chunk the server never answers (0 = none)
+	cutRange  [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
 	xhdrCalls atomic.Int64
 	xhdrArts  atomic.Int64
 }
@@ -131,6 +132,12 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			if f.deadChunk != 0 && a == f.deadChunk && !strings.EqualFold(cmd[1], "Date") {
 				w.Flush()
 				time.Sleep(time.Hour) // until the client gives up and closes the connection
+				return
+			}
+			if f.cutRange[0] != 0 && a == f.cutRange[0] && b == f.cutRange[1] && !strings.EqualFold(cmd[1], "Date") {
+				fmt.Fprintf(w, "221 Subject follows\r\n%d %s\r\n", a, f.subject(a)) // a few lines, then nothing
+				w.Flush()
+				time.Sleep(time.Hour)
 				return
 			}
 			if a == f.hangChunk && f.hung.CompareAndSwap(false, true) {
@@ -425,4 +432,27 @@ func TestFastScanAbortsDeadChunk(t *testing.T) {
 		t.Fatalf("want the dead chunk given up, stats %+v", stats)
 	}
 	t.Logf("done after %s, stats %+v", time.Since(t0).Round(time.Millisecond), stats)
+}
+
+// The test provider cuts off the compressed answer for an exact range: the chunk is asked for again in
+// parts, which the server answers, so nothing is lost
+func TestFastScanSplitsCutChunk(t *testing.T) {
+	f := newFakeNNTP()
+	f.cutRange = [2]int{100001, 105000}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	var stats FastScanStats
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond,
+		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+		t.Fatalf("want 1 nzb with 3 files, got %d nzbs", len(nzbs))
+	}
+	if stats.ChunksFailed != 0 || stats.SubjectsRead < uint64(f.total) {
+		t.Fatalf("want every chunk read, stats %+v", stats)
+	}
 }

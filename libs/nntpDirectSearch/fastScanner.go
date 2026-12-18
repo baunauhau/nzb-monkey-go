@@ -68,8 +68,9 @@ type FastScanOptions struct {
 	// OnStatus, if set, is called whenever the scan state changes (probe sent, hits, files
 	// complete, phase). It runs under the scanner's lock: keep it short.
 	OnStatus func(FastScanStatus)
-	// StallTimeout: a chunk or probe without an answer for this long (after its last copy
-	// was sent) is aborted and counts as a failure (default 60 s).
+	// StallTimeout: a chunk whose copies all hang this long after the last copy was sent is
+	// aborted and given up (a warning reports it); a probe is aborted after this time
+	// (default 20 s).
 	StallTimeout time.Duration
 	// SubjectSink, if set, receives every subject the scan reads (from several goroutines;
 	// hedged chunks may deliver an article twice). For analysis only.
@@ -108,15 +109,16 @@ type FastScanStatus struct {
 const fastMaxCopies = 4 // requests for one chunk at the same time (hedging)
 
 type fastChunk struct {
-	first, last uint
-	started     time.Time
-	copies      int
-	fails       uint
-	connFaults  uint      // errors caused by dead connections (not counted as fails up to a limit)
-	hedgedAt    time.Time // when the last extra copy was sent
-	stalled     bool      // its copies were aborted for hanging too long: counts as a failure
-	done        bool
-	conns       []*nntpPool.NNTPConn
+	first, last   uint
+	started       time.Time
+	copies        int
+	fails         uint
+	connFaults    uint      // errors caused by dead connections (not counted as fails up to a limit)
+	hedgedAt      time.Time // when the last extra copy was sent
+	stalled       bool      // its copies were aborted for hanging too long: counts as a failure
+	stalledCopies int       // how many copies hung
+	done          bool
+	conns         []*nntpPool.NNTPConn
 }
 
 // isConnFault: the error comes from a connection the server closed or reset, not from the
@@ -223,7 +225,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		opts.Depth = 2
 	}
 	if opts.StallTimeout <= 0 {
-		opts.StallTimeout = 60 * time.Second
+		opts.StallTimeout = 20 * time.Second
 	}
 
 	ctx, cancel := context.WithCancel(ds.ctx)
@@ -388,8 +390,11 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			// every copy hangs: abort them all (the reads fail, the chunk is retried or, after
 			// OverviewRetries, given up); without this a server that never answers two
 			// copies would stall the whole scan
-			if now.Sub(last) > opts.StallTimeout && !x.stalled {
+			// (only copies actually waiting on a connection count: one still waiting for a
+			// free connection from the pool is not hanging on the server)
+			if now.Sub(last) > opts.StallTimeout && !x.stalled && len(x.conns) == x.copies {
 				x.stalled = true
+				x.stalledCopies = len(x.conns)
 				ds.log(fmt.Sprintf("Fast scan: articles %d-%d hang on %d connections for %s - aborting them", x.first, x.last, x.copies, now.Sub(last).Round(time.Second)))
 				for _, conn := range x.conns {
 					conn.Abort()
@@ -445,10 +450,14 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			if c.done || stopped {
 				continue
 			}
-			if c.stalled { // aborted for hanging: a failure of the chunk, not of the connection
+			if c.stalled { // aborted for hanging on every copy: the server cannot deliver this
+				// range (seen live: always the same range); retrying only costs more time
 				if c.copies == 0 {
 					c.stalled = false
 					c.fails++
+					if c.stalledCopies >= 2 {
+						c.fails = ds.config.OverviewRetries + 1
+					}
 				}
 			} else {
 				if connFault {
@@ -525,10 +534,28 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				continue
 			}
 
-			ranges := make([][2]int, len(live))
+			// a second copy or a retry of a chunk asks for it in parts: the test provider cuts off some
+			// compressed answers for an exact range (always the same range, the stream just
+			// stops), and other bounds give other compressed bytes; every further copy uses a
+			// different number of parts
+			var ranges [][2]int
+			var owner []int // range -> index in live
+			mu.Lock()
 			for i, c := range live {
-				ranges[i] = [2]int{int(c.first), int(c.last)}
+				n := 1
+				if len(live) == 1 && (c.copies >= 2 || c.fails > 0) {
+					n = min(8, c.copies+int(c.fails))
+				}
+				size := c.last - c.first + 1
+				n = int(min(uint(n), size))
+				for j := range n {
+					a := c.first + size*uint(j)/uint(n)
+					b := c.first + size*uint(j+1)/uint(n) - 1
+					ranges = append(ranges, [2]int{int(a), int(b)})
+					owner = append(owner, i)
+				}
 			}
+			mu.Unlock()
 			type part struct {
 				hits     []uint
 				subjects []string
@@ -538,7 +565,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			parts := make([]part, len(live))
 			matcher := newHeaderMatcher(ms.header)
 			err = conn.HeaderLinesPipelined("Subject", ranges, func(i, num int, v []byte) error {
-				p := &parts[i]
+				p := &parts[owner[i]]
 				p.lines++
 				p.bytes += uint64(len(v))
 				if opts.SubjectSink != nil {

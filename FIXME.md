@@ -107,6 +107,18 @@ connection's `bufio.Reader` is an `io.ByteReader`). The fork now tries `TERMINAT
 (`EnableCompression`, `readTerminatedLines`) and only falls back to plain `COMPRESS GZIP`
 with the workaround below.
 
+**TERMINATOR does not fix every case (found 18 December 2026).** For some exact ranges the
+server stops in the middle of its compressed stream and sends nothing more, but keeps the
+connection open: no terminator, no error. Example: `XHDR Subject 4179913832-4179918831` in
+`alt.binaries.quiet` (5,000 articles) returns 30,624 compressed bytes that decode to 4,293
+lines, cut off in line 4,294, then silence. It is deterministic and happens on a fresh
+connection with a single request (no pipelining, no reuse). One article more or less
+(`…-4179918830` or `4179913833-…`) comes back complete in 0.1 s, uncompressed `XHDR`/`XOVER`
+of the same range is fine, and `XZHDR` returns the identical truncated bytes. The server
+does not offer standard `COMPRESS DEFLATE` (RFC 8054). The fork therefore re-requests a
+chunk that hangs in parts (different bounds, different compressed bytes) and aborts copies
+that hang for 20 s instead of waiting forever.
+
 **Fallback client workaround for servers without TERMINATOR** (`f82741c`, `nntp/fastread.go`):
 1. **Sentinel:** every compressible command (`OVER`, `XOVER`, `XHDR`, `LIST`, …) on a
    compressing connection is followed by a `DATE` command (one per pipelined batch). The
