@@ -333,6 +333,33 @@ Larger chunks spread the server's waiting time over more articles, but the early
 throws away more work, and on old ranges the gain disappears. The default stays 5,000
 until this is confirmed with real searches.
 
+**How reliably does the server answer?** (diagnosis tool, 18 December, 940 chunks of
+5,000 subjects in three groups, each requested compressed and uncompressed)
+
+- **When an answer arrives, it is complete:** no missing lines in any of the 1,880 answers.
+- **Stalls longer than 8 s:** 1–4 % of requests on recent ranges, 27–29 % on an old range the
+  server has not cached, **compressed and uncompressed alike**: compression is not the cause.
+- **Repeated three times with 20 s patience,** almost all stalls were random: the next try
+  answered in 0.1–5 s, a few only after 10–17 s. Only **2 of 940 chunks** were
+  deterministic: compressed, they stop at exactly the same line every time; uncompressed,
+  they arrive in under 1 s. That is the server bug in FIXME.md #3; asking in parts avoids it.
+- **Answer times of complete requests** (5,000 subjects, compressed): median 0.5–0.9 s,
+  90 % within 3.4–5.2 s, 99 % within 9.4 s, slowest 11.2 s. Hence a copy after 4 s (about
+  the 90 % mark) and giving up only 20 s after the last copy.
+- **Request size:** stalls per request grow with the size (compressed, two groups, 1 M
+  articles each):
+
+| Chunk | Requests | Stalled > 8 s |
+|---|---|---|
+| 1,000 | 2,000 | 0.1 % |
+| 2,500 | 800 | 0.6 % |
+| 5,000 | 400 | 4 % |
+| 10,000 | 200 | 4.5 % |
+| 20,000 | 100 | 13 % |
+
+  Small requests are reliable, large ones carry more subjects per round trip. That is the
+  case for the "two lanes" idea below.
+
 **Done (December 2026), with the measurement that motivated or confirmed it**
 
 | Change | Measured on | Before | After |
@@ -346,7 +373,7 @@ until this is confirmed with real searches.
 | | ~100 GB, 2 groups | 11 s | 6 s |
 | | ~10 GB post from 2020, 1 group (first run fills the cache) | 14 s | 6 s |
 | | ~2.6 GB post from 2019, 3 groups (first run fills the cache) | 23 s | 8 s |
-| Stuck chunk: copies in parts, abort after 20 s | ~16 GB post, the server cut off one chunk | hung for over 10 minutes | completes (cut-off chunk read in parts) |
+| Stuck chunk: copies in parts, abort after 20 s | ~16 GB post, the server cut off one chunk | hung for over 10 minutes | 73–93 s, nothing given up |
 | Idle connections take over stragglers after 1 s | test suite, chunks that fail / hang / are cut off | 3.5 / 2.2–2.6 / 3.0 s | 1.6 / 1.6 / 2.3 s |
 | Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
 
