@@ -234,6 +234,7 @@ func searchGroups(name string) (found bool) {
 	}
 
 	// iterate over groups
+	var postSpan []int64 // earliest and latest file date of a post found incomplete: narrows the next groups
 	for i, plan := range plans {
 		group := plan.group
 		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {
@@ -242,6 +243,9 @@ func searchGroups(name string) (found bool) {
 		}
 		Log.Info("Searching in group '%s' ...", group)
 		searchInGroupError = nil
+		if postSpan != nil {
+			narrowPlan(plan, postSpan)
+		}
 
 		nzbFiles, searchInGroupError := searchInGroup(plan)
 		if searchInGroupError != nil {
@@ -269,6 +273,9 @@ func searchGroups(name string) (found bool) {
 		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && i < len(plans)-1 {
 			Log.Info("Complete post found in '%s': skipping the remaining groups (stop_when_complete)", group)
 			return true
+		}
+		if !complete && postSpan == nil && conf.Directsearch.FastScan && i < len(plans)-1 {
+			postSpan = nzbDateSpan(nzbFiles)
 		}
 	}
 	return found
@@ -337,6 +344,61 @@ func planGroupsParallel(groups []string) []*groupPlan {
 	}
 	wg.Wait()
 	return plans
+}
+
+// narrowSpanMargin: crossposts carry the same articles at the same time; searching the other
+// groups this far around the found post's file dates is enough to find missing files.
+const narrowSpanMargin = time.Hour
+
+// nzbDateSpan returns the earliest and latest file date of the largest NZB (nil if unknown).
+func nzbDateSpan(nzbs []*nzbparser.Nzb) []int64 {
+	var best *nzbparser.Nzb
+	for _, n := range nzbs {
+		if best == nil || n.Segments > best.Segments {
+			best = n
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	var lo, hi int64
+	for _, f := range best.Files {
+		d := int64(f.Date)
+		if d <= 0 {
+			continue
+		}
+		if lo == 0 || d < lo {
+			lo = d
+		}
+		if d > hi {
+			hi = d
+		}
+	}
+	if lo == 0 {
+		return nil
+	}
+	return []int64{lo, hi}
+}
+
+// narrowPlan limits the search in a further group to the time span of the post found
+// (incomplete) in an earlier group, plus narrowSpanMargin on both sides, instead of the
+// whole window. On failure the plan is left as it is.
+func narrowPlan(plan *groupPlan, span []int64) {
+	from := time.Unix(span[0], 0).Add(-narrowSpanMargin)
+	to := time.Unix(span[1], 0).Add(narrowSpanMargin)
+	res, _, _, err := directSearch.FastBoundariesInGroup(plan.group, []time.Time{from, to, time.Unix(span[0], 0)}, boundaryTolerance(), 0, nil)
+	if err != nil {
+		Log.Debug("Narrowing the search in '%s' failed: %v", plan.group, err)
+		return
+	}
+	plan.boundaries.FirstMessage = res[0].Low
+	plan.boundaries.LastMessage = res[1].High
+	if plan.boundaries.LastMessage.Date.IsZero() {
+		plan.boundaries.LastMessage.Date = time.Now()
+	}
+	plan.center, plan.err, plan.lazy = res[2].Low.MessageID, nil, false
+	Log.Info("Post found incomplete earlier: searching '%s' only from %s to %s (%s articles)", plan.group,
+		from.Format("02.01.2006 15:04 MST"), to.Format("02.01.2006 15:04 MST"), FormatNumberWithApostrophe(plan.size()))
 }
 
 // boundaryTolerance: window edges and the start point need no second precision: +-5 min is
