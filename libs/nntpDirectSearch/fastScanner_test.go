@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,7 +240,7 @@ func TestFastMessageScanner(t *testing.T) {
 			var mu sync.Mutex
 			progress := 0
 			nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
-				Center: tc.center, StopWhenComplete: tc.stop, HedgeAfter: tc.hedgeAfter,
+				Center: tc.center, StopWhenComplete: tc.stop, HedgeAfter: tc.hedgeAfter, ChunkSize: 5000,
 				Stats: func(s FastScanStats) { stats = s },
 			}, func() { mu.Lock(); progress++; mu.Unlock() })
 			if err != nil {
@@ -396,7 +397,7 @@ func TestFastScanSkipsFailingChunk(t *testing.T) {
 	defer done()
 	var stats FastScanStats
 	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
-		Center: 75000, StopWhenComplete: false, Stats: func(s FastScanStats) { stats = s },
+		Center: 75000, StopWhenComplete: false, ChunkSize: 5000, Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +420,7 @@ func TestFastScanAbortsDeadChunk(t *testing.T) {
 	var stats FastScanStats
 	t0 := time.Now()
 	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
-		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond,
+		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond, ChunkSize: 5000,
 		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil {
@@ -443,7 +444,7 @@ func TestFastScanSplitsCutChunk(t *testing.T) {
 	defer done()
 	var stats FastScanStats
 	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
-		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond,
+		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond, ChunkSize: 5000,
 		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil {
@@ -455,4 +456,59 @@ func TestFastScanSplitsCutChunk(t *testing.T) {
 	if stats.ChunksFailed != 0 || stats.SubjectsRead < uint64(f.total) {
 		t.Fatalf("want every chunk read, stats %+v", stats)
 	}
+}
+
+// two lanes: small chunks around the center, large ones outside; together they cover the
+// range exactly once
+func TestLaneChunks(t *testing.T) {
+	opts := FastScanOptions{Center: 50000, InnerChunk: 1000, OuterChunk: 4000, InnerRadius: 5000}
+	chunks := laneChunks(1, 100000, opts)
+	sort.Slice(chunks, func(i, j int) bool { return chunks[i].first < chunks[j].first })
+	next := uint(1)
+	for _, c := range chunks {
+		if c.first != next || c.last < c.first {
+			t.Fatalf("gap or overlap at %d-%d (expected start %d)", c.first, c.last, next)
+		}
+		size := c.last - c.first + 1
+		inner := c.first >= 45000 && c.last <= 55000
+		if inner && size > 1000 || !inner && size > 4000 {
+			t.Errorf("chunk %d-%d has %d articles", c.first, c.last, size)
+		}
+		next = c.last + 1
+	}
+	if next != 100001 {
+		t.Fatalf("range not covered: ends at %d", next-1)
+	}
+	// center at an edge and a range smaller than the radius
+	for _, o := range []FastScanOptions{{Center: 1, InnerChunk: 1000, OuterChunk: 4000, InnerRadius: 5000},
+		{Center: 0, InnerChunk: 1000, OuterChunk: 4000, InnerRadius: 5000},
+		{Center: 500, InnerChunk: 1000, OuterChunk: 4000, InnerRadius: 50000}} {
+		cs := laneChunks(1, 30000, o)
+		var n uint
+		for _, c := range cs {
+			n += c.last - c.first + 1
+		}
+		if n != 30000 {
+			t.Errorf("center %d: %d articles covered, want 30000", o.Center, n)
+		}
+	}
+}
+
+// with the default lanes the scan finds the post and reads every article once
+func TestFastScanLanes(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = -1
+	ds, done := newTestSearch(t, f)
+	defer done()
+	var stats FastScanStats
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: false, Stats: func(s FastScanStats) { stats = s },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 || stats.SubjectsRead != uint64(f.total) {
+		t.Fatalf("want 1 nzb with 3 files and every subject once, got %d nzbs, stats %+v", len(nzbs), stats)
+	}
+	t.Logf("stats %+v", stats)
 }

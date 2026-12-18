@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,9 +43,15 @@ type FastScanOptions struct {
 	// HedgeAfter: a chunk outstanding longer than this is requested again, before any new
 	// chunk (default 4 s).
 	HedgeAfter time.Duration
-	// ChunkSize: articles per XHDR request (default 5000). Smaller chunks waste less work
-	// when the scan stops early; pipelining (Depth) keeps the throughput up.
+	// ChunkSize: articles per XHDR request for every chunk (0 = two lanes, see InnerChunk).
 	ChunkSize uint
+	// Two lanes (when ChunkSize is 0): chunks within InnerRadius articles of the center have
+	// InnerChunk articles (default 2500), the rest OuterChunk (default 10000). Measured on
+	// The test provider: requests of 1000-2500 subjects almost never stall (0.1-0.6 %), 5000-10000 stall
+	// in ~4 %, 20000 in 13 %; larger requests carry more subjects per round trip. So the scan
+	// starts reliable and fast near the date (first hit) and goes on with throughput further
+	// out. InnerRadius default: two rounds of all connections on each side.
+	InnerChunk, OuterChunk, InnerRadius uint
 	// Depth: XHDR requests pipelined per connection (default 2).
 	Depth int
 	// Stats, if set, is called once at the end with counters for logging.
@@ -123,6 +130,7 @@ type fastChunk struct {
 	stalledCopies int       // how many copies hung
 	done          bool
 	conns         []*nntpPool.NNTPConn
+	lastData      atomic.Int64 // unix nanos of the last line any copy received
 }
 
 // isConnFault: the error comes from a connection the server closed or reset, not from the
@@ -222,11 +230,20 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	if opts.HedgeAfter == 0 {
 		opts.HedgeAfter = 4 * time.Second
 	}
-	if opts.ChunkSize == 0 {
-		opts.ChunkSize = 5000
-	}
 	if opts.Depth <= 0 {
 		opts.Depth = 2
+	}
+	if opts.ChunkSize > 0 {
+		opts.InnerChunk, opts.OuterChunk = opts.ChunkSize, opts.ChunkSize
+	}
+	if opts.InnerChunk == 0 {
+		opts.InnerChunk = 2500
+	}
+	if opts.OuterChunk == 0 {
+		opts.OuterChunk = 10000
+	}
+	if opts.InnerRadius == 0 {
+		opts.InnerRadius = opts.InnerChunk * uint(max(1, int(ds.config.Connections))*opts.Depth)
 	}
 	if opts.StallTimeout <= 0 {
 		opts.StallTimeout = 20 * time.Second
@@ -309,13 +326,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 }
 
 func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner, first, last uint, opts FastScanOptions, stats *FastScanStats) (map[uint]struct{}, error) {
-	var chunks []*fastChunk
-	for a := first; a <= last; a += opts.ChunkSize {
-		chunks = append(chunks, &fastChunk{first: a, last: min(a+opts.ChunkSize-1, last)})
-		if a+opts.ChunkSize < a { // overflow guard
-			break
-		}
-	}
+	chunks := laneChunks(first, last, opts)
 	if opts.Center == 0 {
 		sort.Slice(chunks, func(i, j int) bool { return chunks[i].first > chunks[j].first })
 	} else {
@@ -329,9 +340,14 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		sort.SliceStable(chunks, func(i, j int) bool { return dist(chunks[i]) < dist(chunks[j]) })
 	}
 	stats.ChunksTotal = len(chunks)
-	chunkAt := make(map[uint]*fastChunk, len(chunks)) // chunk index by position -> chunk
-	for _, c := range chunks {
-		chunkAt[(c.first-first)/opts.ChunkSize] = c
+	byPos := append([]*fastChunk(nil), chunks...) // chunks by position, to find the one holding an article
+	sort.Slice(byPos, func(i, j int) bool { return byPos[i].first < byPos[j].first })
+	chunkAt := func(p uint) *fastChunk {
+		i := sort.Search(len(byPos), func(i int) bool { return byPos[i].last >= p })
+		if i < len(byPos) && byPos[i].first <= p {
+			return byPos[i]
+		}
+		return nil
 	}
 
 	var (
@@ -391,6 +407,11 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			last := x.started
 			if x.hedgedAt.After(last) {
 				last = x.hedgedAt
+			}
+			// a copy that is still receiving lines is slow, not hanging: large chunks on old
+			// ranges can take longer than StallTimeout in total
+			if d := x.lastData.Load(); d > last.UnixNano() {
+				last = time.Unix(0, d)
 			}
 			// every copy hangs: abort them all (the reads fail, the chunk is retried or, after
 			// OverviewRetries, given up); without this a server that never answers two
@@ -577,6 +598,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			matcher := newHeaderMatcher(ms.header)
 			err = conn.HeaderLinesPipelined("Subject", ranges, func(i, num int, v []byte) error {
 				p := &parts[owner[i]]
+				if p.lines&255 == 0 {
+					live[owner[i]].lastData.Store(time.Now().UnixNano())
+				}
 				p.lines++
 				p.bytes += uint64(len(v))
 				if opts.SubjectSink != nil {
@@ -658,7 +682,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		if center == 0 || center > last {
 			center = last
 		}
-		probes, coarseEnd = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.ChunkSize, 20000)
+		probes, coarseEnd = probeGrid(center, first, last, opts.ProbeSpacing, 2*opts.OuterChunk, 20000)
 		keepProbing = min(probeConns, max(4, conns/5))
 		if opts.OnEvent != nil && len(probes) > 0 {
 			opts.OnEvent(fmt.Sprintf("Probing: %d connections sample %d subjects every %s articles outward from the start (%d positions on the coarse grid)",
@@ -708,7 +732,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			}
 			p := probes[probeNext]
 			probeNext++
-			if c := chunkAt[(p-first)/opts.ChunkSize]; c != nil && (c.done || c.copies > 0) {
+			if c := chunkAt(p); c != nil && (c.done || c.copies > 0) {
 				mu.Unlock()
 				continue // the scan is already there
 			}
@@ -922,6 +946,41 @@ func probeGrid(center, first, last, spacing, minPitch uint, maxProbes int) (out 
 		}
 	}
 	return out, coarseEnd
+}
+
+// laneChunks splits first..last into chunks: InnerChunk articles within InnerRadius of the
+// center (the newest article when there is none), OuterChunk articles elsewhere.
+func laneChunks(first, last uint, opts FastScanOptions) []*fastChunk {
+	center := opts.Center
+	if center == 0 || center > last {
+		center = last
+	}
+	center = max(center, first)
+	innerLo := first
+	if center-first > opts.InnerRadius {
+		innerLo = center - opts.InnerRadius
+	}
+	innerHi := last
+	if last-center > opts.InnerRadius {
+		innerHi = center + opts.InnerRadius
+	}
+	var chunks []*fastChunk
+	cut := func(a, b, size uint) {
+		for x := a; x <= b; x += size {
+			chunks = append(chunks, &fastChunk{first: x, last: min(x+size-1, b)})
+			if x+size < x || x+size-1 >= b { // overflow guard / done
+				break
+			}
+		}
+	}
+	if innerLo > first {
+		cut(first, innerLo-1, opts.OuterChunk)
+	}
+	cut(innerLo, innerHi, opts.InnerChunk)
+	if innerHi < last {
+		cut(innerHi+1, last, opts.OuterChunk)
+	}
+	return chunks
 }
 
 func chunkMid(c *fastChunk) uint { return c.first + (c.last-c.first)/2 }

@@ -686,6 +686,8 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 				StopWhenComplete: conf.Directsearch.StopWhenComplete,
 				// test overrides for throughput experiments (0 = library defaults)
 				ChunkSize:    uint(envInt("NZB_MONKEY_CHUNK", 0)),
+				InnerChunk:   uint(envInt("NZB_MONKEY_INNER_CHUNK", 0)),
+				OuterChunk:   uint(envInt("NZB_MONKEY_OUTER_CHUNK", 0)),
 				Depth:        envInt("NZB_MONKEY_DEPTH", 0),
 				HedgeAfter:   time.Duration(envInt("NZB_MONKEY_HEDGE_MS", 0)) * time.Millisecond,
 				ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
