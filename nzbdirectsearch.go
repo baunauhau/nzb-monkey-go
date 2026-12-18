@@ -186,6 +186,9 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if err != nil {
 		return fmt.Errorf("failed to set direct search config: %v", err)
 	}
+	if v := envInt("NZB_MONKEY_OV_CHUNK", 0); v > 0 {
+		nntpDirectSearch.FastOverviewChunk = uint(v)
+	}
 	if conf.Directsearch.FastScan && conf.Directsearch.DateCache && os.Getenv("NZB_MONKEY_NO_DATE_CACHE") == "" {
 		if c := newFileDateCache(conf.Directsearch.Host); c != nil {
 			dateCache = c

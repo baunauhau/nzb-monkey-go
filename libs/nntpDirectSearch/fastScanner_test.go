@@ -6,6 +6,7 @@ import (
 	"compress/zlib"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strings"
@@ -27,6 +28,9 @@ type fakeNNTP struct {
 	badChunk  int    // first article of a subject chunk the server always fails (0 = none)
 	deadChunk int    // first article of a subject chunk the server never answers (0 = none)
 	cutRange  [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
+	overHang  int    // the first XOVER covering this article sends the lines before it, then hangs
+	overHung  atomic.Bool
+	xoverReqs atomic.Int64
 	xhdrCalls atomic.Int64
 	xhdrArts  atomic.Int64
 }
@@ -160,9 +164,29 @@ func (f *fakeNNTP) handle(c net.Conn) {
 		case "XOVER":
 			var a, b int
 			fmt.Sscanf(cmd[1], "%d-%d", &a, &b)
+			f.xoverReqs.Add(1)
+			hang := f.overHang != 0 && a <= f.overHang && f.overHang <= b && f.overHung.CompareAndSwap(false, true)
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {
+				if hang && n == f.overHang {
+					break
+				}
 				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\tSat, 05 Dec 2026 00:00:00 GMT\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), n)
+			}
+			if hang { // the lines so far, then nothing until the client gives up
+				if compress {
+					var buf bytes.Buffer
+					z := zlib.NewWriter(&buf)
+					z.Write([]byte(sb.String()))
+					z.Flush()
+					fmt.Fprint(w, "224 ok [COMPRESS=GZIP]\r\n")
+					w.Write(buf.Bytes())
+				} else {
+					fmt.Fprintf(w, "224 ok\r\n%s", sb.String())
+				}
+				w.Flush()
+				io.Copy(io.Discard, r)
+				return
 			}
 			send("224", sb.String())
 		case "QUIT":
@@ -511,4 +535,32 @@ func TestFastScanLanes(t *testing.T) {
 		t.Fatalf("want 1 nzb with 3 files and every subject once, got %d nzbs, stats %+v", len(nzbs), stats)
 	}
 	t.Logf("stats %+v", stats)
+}
+
+// an overview range that hangs midway is taken over from its last line by an idle
+// connection: every segment exactly once, long before the stall timeout
+func TestFastOverviewsTakeOver(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = -1
+	f.overHang = 70084 // the middle of the post's segments
+	ds, done := newTestSearch(t, f)
+	defer done()
+	start := time.Now()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{Center: 75000, StopWhenComplete: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs := 0
+	for _, n := range nzbs {
+		for _, file := range n.Files {
+			segs += len(file.Segments)
+		}
+	}
+	if len(nzbs) != 1 || segs != 5 || !f.overHung.Load() {
+		t.Fatalf("want 1 nzb with 5 segments after a hang, got %d nzbs, %d segments (hung %v)", len(nzbs), segs, f.overHung.Load())
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("took %s: the hanging range was not taken over", d)
+	}
+	t.Logf("%s, %d XOVER requests", time.Since(start).Round(10*time.Millisecond), f.xoverReqs.Load())
 }

@@ -799,78 +799,243 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 	return hits, nil
 }
 
+// FastOverviewChunk: at most this many articles per XOVER request when fetching the
+// overview lines of the hits. Smaller requests spread the work over more connections and
+// stall less often (see docs/turbo.md); one straggler of 5,000 articles held up a whole
+// 100 GB post for 39 s.
+var FastOverviewChunk uint = 2000
+
+// fastOverviewIdle: when no range is left to start, an idle connection takes over the rest
+// of a range that has received nothing for this long.
+const fastOverviewIdle = time.Second
+
+// fastOverviewStall: copies of a range that received nothing for this long are aborted.
+var fastOverviewStall = 20 * time.Second
+
 // fastFetchOverviews reads the overview lines of the hit articles and feeds them to the
-// line scanners.
+// line scanners. XOVER answers in ascending order, so a range that is slow or hangs is taken
+// over from its last received line by an idle connection; every line is delivered once.
 func (ds *DirectSearch) fastFetchOverviews(ctx context.Context, ms *messageScanner, hits map[uint]struct{}) error {
 	nums := make([]uint, 0, len(hits))
 	for n := range hits {
 		nums = append(nums, n)
 	}
 	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
-	type rng struct{ a, b uint }
-	var ranges []rng
+	type ovRange struct {
+		a, b     uint
+		covered  uint      // every hit in a..covered has been delivered (a-1 = none yet)
+		lastData time.Time // last line or start of the newest copy
+		copies   int       // copies running
+		attempts uint      // failed copies
+		done     bool
+		conns    []*nntpPool.NNTPConn
+	}
+	var ranges []*ovRange
 	lo, prev := nums[0], nums[0]
 	for _, n := range nums[1:] {
-		if n-prev > 1000 || n-lo >= 5000 {
-			ranges = append(ranges, rng{lo, prev})
+		if n-prev > 1000 || n-lo >= FastOverviewChunk {
+			ranges = append(ranges, &ovRange{a: lo, b: prev, covered: lo - 1})
 			lo = n
 		}
 		prev = n
 	}
-	ranges = append(ranges, rng{lo, prev})
+	ranges = append(ranges, &ovRange{a: lo, b: prev, covered: lo - 1})
 
-	work := make(chan rng, len(ranges))
+	var (
+		mu        sync.Mutex
+		next      int
+		left      = len(ranges)
+		firstErr  error
+		delivered = make(map[uint]struct{}, len(hits))
+		durs      []time.Duration
+		lines     atomic.Int64
+		takeovers int
+		span      uint
+	)
 	for _, r := range ranges {
-		work <- r
+		span += r.b - r.a + 1
 	}
-	close(work)
-	var errMu sync.Mutex
-	var firstErr error
-	var wg sync.WaitGroup
-	for range min(len(ranges), max(1, int(ds.config.Connections))) {
-		wg.Go(func() {
-			for r := range work {
-				var err error
-				for attempt := uint(0); attempt <= ds.config.OverviewRetries; attempt++ {
-					var conn *nntpPool.NNTPConn
-					conn, err = ds.getConn(ctx)
-					if err != nil {
-						continue
-					}
-					err = conn.OverviewLines(int(r.a), int(r.b), func(line []byte) error {
-						tab := indexByte(line, '\t')
-						if tab <= 0 {
-							return nil
-						}
-						if _, ok := hits[atou(line[:tab])]; ok {
-							select {
-							case ms.linesScannerChannel <- string(line):
-							case <-ctx.Done():
-								return ctx.Err()
-							}
-						}
-						return nil
-					})
-					if err != nil {
-						conn.Close()
-					}
+	start := time.Now()
+	defer func() {
+		sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+		q := func(f float64) time.Duration { return durs[int(f*float64(len(durs)-1))].Round(10 * time.Millisecond) }
+		if len(durs) > 0 {
+			ds.log(fmt.Sprintf("Overviews: %d hits in %d ranges (%d articles, %d lines read, %d taken over) in %s; per range p50 %s p90 %s max %s",
+				len(hits), len(ranges), span, lines.Load(), takeovers, time.Since(start).Round(100*time.Millisecond), q(.5), q(.9), q(1)))
+		}
+	}()
+	wake := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	// pick returns the range and first article for the next request (caller holds mu)
+	pick := func() (*ovRange, uint, bool) {
+		for next < len(ranges) {
+			r := ranges[next]
+			next++
+			if !r.done {
+				return r, r.a, true
+			}
+		}
+		now := time.Now()
+		var best *ovRange
+		for _, r := range ranges {
+			if !r.done && r.copies > 0 && len(r.conns) == r.copies && now.Sub(r.lastData) > fastOverviewStall {
+				for _, c := range r.conns { // every copy hangs: abort them, the range is retried
+					c.Abort()
+				}
+				r.lastData = now
+			}
+			if r.done || r.covered >= r.b || r.copies >= 3 {
+				continue
+			}
+			wait := fastOverviewIdle * time.Duration(max(1, r.copies))
+			if (r.copies == 0 || now.Sub(r.lastData) > wait) && (best == nil || r.lastData.Before(best.lastData)) {
+				best = r
+			}
+		}
+		if best == nil {
+			return nil, 0, false
+		}
+		if best.copies > 0 {
+			takeovers++
+		}
+		return best, best.covered + 1, true
+	}
+	worker := func() {
+		for {
+			mu.Lock()
+			if left == 0 || ctx.Err() != nil {
+				mu.Unlock()
+				return
+			}
+			r, from, ok := pick()
+			if !ok {
+				mu.Unlock()
+				select { // nothing to do now: wait for a change or the next idle check
+				case <-wake:
+				case <-time.After(200 * time.Millisecond):
+				case <-ctx.Done():
+				}
+				continue
+			}
+			r.copies++
+			r.lastData = time.Now()
+			mu.Unlock()
+
+			t0 := time.Now()
+			conn, err := ds.getConn(ctx)
+			if err == nil {
+				mu.Lock()
+				if r.done {
+					mu.Unlock()
 					ds.pool.Put(conn)
-					if err == nil {
+					mu.Lock()
+					r.copies--
+					mu.Unlock()
+					continue
+				}
+				r.conns = append(r.conns, conn)
+				mu.Unlock()
+				var batch []string
+				err = conn.OverviewLines(int(from), int(r.b), func(line []byte) error {
+					lines.Add(1)
+					tab := indexByte(line, '\t')
+					if tab <= 0 {
+						return nil
+					}
+					n := atou(line[:tab])
+					mu.Lock()
+					r.lastData = time.Now()
+					if n > r.covered {
+						r.covered = n
+					}
+					_, hit := hits[n]
+					_, dup := delivered[n]
+					if hit && !dup {
+						delivered[n] = struct{}{}
+					}
+					mu.Unlock()
+					if hit && !dup {
+						batch = append(batch, string(line))
+						if len(batch) >= 64 {
+							if err := sendLines(ctx, ms, batch); err != nil {
+								return err
+							}
+							batch = batch[:0]
+						}
+					}
+					return nil
+				})
+				if err == nil {
+					err = sendLines(ctx, ms, batch)
+				} else {
+					sendLines(ctx, ms, batch) // lines already marked delivered must not be lost
+				}
+				if err != nil {
+					conn.Close()
+				}
+				mu.Lock()
+				for i, c := range r.conns {
+					if c == conn {
+						r.conns = append(r.conns[:i], r.conns[i+1:]...)
 						break
 					}
 				}
-				if err != nil {
-					errMu.Lock()
+				mu.Unlock()
+				ds.pool.Put(conn)
+			}
+			mu.Lock()
+			r.copies--
+			switch {
+			case r.done:
+			case err == nil:
+				r.done = true
+				left--
+				durs = append(durs, time.Since(t0))
+				for _, c := range r.conns {
+					c.Abort() // slower copies of a finished range
+				}
+			case r.copies == 0:
+				r.attempts++
+				if r.attempts > ds.config.OverviewRetries {
 					if firstErr == nil {
 						firstErr = ErrRetrievingMessageOverview(r.a, r.b, err)
 					}
-					errMu.Unlock()
+					r.done = true // given up; the other ranges go on
+					left--
+				} else {
+					r.lastData = time.Time{} // to be taken over at once
 				}
 			}
-		})
+			mu.Unlock()
+			signal()
+		}
+	}
+	var wg sync.WaitGroup
+	for range min(len(ranges)*3, max(1, int(ds.config.Connections))) {
+		wg.Go(worker)
 	}
 	wg.Wait()
+	if firstErr == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return firstErr
+}
+
+// sendLines hands overview lines to the line scanners.
+func sendLines(ctx context.Context, ms *messageScanner, batch []string) error {
+	for _, l := range batch {
+		select {
+		case ms.linesScannerChannel <- l:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // small allocation-free helpers for the hot loop

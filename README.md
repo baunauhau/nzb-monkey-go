@@ -27,7 +27,7 @@ Measured on one large provider (40 connections), same search window, identical N
 | ~107 MB, 3 groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
 | ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
 | ~16 GB, 4 groups | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
-| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **112–134 s**, ~49 MB | 7–8× |
+| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **43–67 s**, ~49 MB | 13–20× |
 
 \* upstream measured at night, turbo in the afternoon, when the provider answers more
 slowly. Turbo with its date cache filled by an earlier search (the first search takes

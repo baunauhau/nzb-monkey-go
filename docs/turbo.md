@@ -40,15 +40,14 @@ gave):
 | ~107 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
 | ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
 | ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
-| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **112–134 s**, ~49 MB | 7–8× |
+| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **43–67 s**, ~49 MB | 13–20× |
 | ~2.6 GB from 2019, 3 crossposted groups | not measured | **14 s** | |
 | ~10 GB from 2020, 1 group | not measured | **34–40 s** | |
 
 \* Upstream was measured at night, turbo in the afternoon. In the afternoon the same provider
 answered about half as fast (the ~107 MB post took upstream 60 s at night, 119 s at midday),
 so these rows understate the difference. MB are received bytes of the whole machine,
-approximate. All times include a fixed 3 s countdown at the end. For the ~100 GB post most of
-the time is now downloading the 252,321 overviews for the NZB (62–66 s), not the search.
+approximate. All times include a fixed 3 s countdown at the end.
 
 Earlier measurements (5 December 2026, earlier turbo version):
 
@@ -101,7 +100,11 @@ Subject for 20,000 articles takes 0.64 s compressed instead of 7.85 s.
 ### 2. Subjects only (`XHDR Subject`)
 
 Matching a post only needs the subject (~80 bytes per article), not the whole overview line
-(~270 bytes). Full overview lines are fetched in phase 2, and only for the hits.
+(~270 bytes). Full overview lines are fetched in phase 2, and only for the hits, in ranges
+of at most 2,000 articles on all connections. `XOVER` answers in ascending order, so a range
+that has received nothing for 1 s while a connection is idle is taken over from its last
+line (up to three copies, every line delivered once); copies that receive nothing for 20 s
+are aborted and retried.
 
 ### 3. Start at the date, scan outward
 
@@ -280,6 +283,7 @@ Environment overrides for testing:
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
 | `NZB_MONKEY_INNER_CHUNK=<n>`, `NZB_MONKEY_OUTER_CHUNK=<n>` | two lanes: chunk size near the date / further out (tests only) |
 | `NZB_MONKEY_NO_DATE_CACHE=1` | ignore the date cache for this run |
+| `NZB_MONKEY_OV_CHUNK=<n>` | articles per `XOVER` request for the hits (default 2,000) |
 | `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics); stops at `NZB_MONKEY_DUMP_MAX_MB` (default 500) or a write error |
 
 Mind your provider's connection limit: `connections` should not exceed your plan, and two
@@ -406,14 +410,13 @@ early (the 10 GB post: 2.1 M subjects read instead of 1.0 M). So 5,000 stays the
 | Stuck chunk: copies in parts, abort after 20 s | ~16 GB post, the server cut off one chunk | hung for over 10 minutes | 73–93 s, nothing given up |
 | A chunk counts as hanging from its last received line, not from when it was sent | test suite, large chunks streaming slowly | aborted after 20 s in 1 of 5 runs | never (6 of 6 runs) |
 | Idle connections take over stragglers after 1 s | test suite, chunks that fail / hang / are cut off | 3.5 / 2.2–2.6 / 3.0 s | 1.6 / 1.6 / 2.3 s |
+| Overviews: ranges of 2,000, an idle connection takes over a straggler from its last line after 1 s | ~100 GB post, 252,321 overviews | overviews 39–66 s (one range of 5,000 took 39 s alone), total 100–134 s | overviews 12–22 s, total 43–67 s |
 | Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
 | Date cache on request (`--build-date-cache`, one year) | ~16 GB post, 4 groups | planning 6–12 s | 7–8 s (little gain, see 10) |
 
 Total times include a fixed 3 s countdown at the end of the program.
 
 **Ideas, not done yet**
-- **Continue after a cut-off answer** from the last complete line instead of reading the
-  whole chunk again (as `XOVER` already does).
 - **Share the date cache:** a year of one group is ~370 lines (~8 KB), so a ready-made file
   per server and group could be downloaded. Article numbers differ per server, so it would
   only help users of that server; and downloading files at start is a decision of its own.
