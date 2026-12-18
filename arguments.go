@@ -28,6 +28,9 @@ type Args struct {
 	Config      string   `arg:"--config" help:"path to the config file"`
 	Debug       bool     `arg:"--debug" help:"logs output to log file"`
 	Register    bool     `arg:"--register" help:"register the NZBLNK protocol"`
+	// date cache builder (turbo): no search, only fills the date cache of the -g groups
+	BuildDateCache bool `arg:"--build-date-cache" help:"fill the date cache of the groups given with -g (no search); Ctrl+C stops, a later run resumes"`
+	CacheDays      int  `arg:"--cache-days" default:"365" help:"with --build-date-cache: how many days back to cover"`
 }
 
 // version information
@@ -79,6 +82,17 @@ func checkArguments() {
 		Log.Info("Registering the 'nzblnk' URL protocol ...")
 		registerProtocol()
 		exit(0)
+	}
+
+	if args.BuildDateCache {
+		if len(args.Groups) == 0 {
+			Log.Error("--build-date-cache needs the groups with -g")
+			exit(1)
+		}
+		for i, group := range args.Groups {
+			args.Groups[i] = strings.Replace(group, "a.b.", "alt.binaries.", 1)
+		}
+		return
 	}
 
 	if args.Header == "" && args.Nzblnk == "" {

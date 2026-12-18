@@ -90,6 +90,9 @@ func main() {
 	checkForConfig()
 	checkArguments()
 	loadConfig()
+	if args.BuildDateCache {
+		os.Exit(buildDateCacheCmd())
+	}
 
 	fmt.Println()
 	Log.Info("Arguments provided:")
