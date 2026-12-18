@@ -20,6 +20,18 @@ first complete post. Probes on a grid around the start point find large posts th
 away, and slow requests are re-sent on idle connections. The NZB is built by the upstream
 code, so the result is the same.
 
+Measured on one large provider (40 connections), same search window, identical NZBs:
+
+| Post | Upstream | Turbo |
+|---|---|---|
+| ~80 MB, 3 groups, posted the day before | 119 s, ~721 MB | **23 s**, ~2 MB |
+| ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **31 s**, ~3 MB |
+| ~8 GB, 4 groups | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
+| ~90 GB, 2 groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
+
+\* upstream measured at night, turbo at midday, when the provider answered about half as
+fast. Details: [docs/turbo.md#results](docs/turbo.md#results).
+
 - How it works, configuration, results: [docs/turbo.md](docs/turbo.md)
 - Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
 - Back to the classic scanner: `fast_scan = false` in `[DIRECTSEARCH]`

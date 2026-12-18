@@ -28,7 +28,23 @@ as soon as it has the complete post.
 
 ## Results
 
-Measured in December 2026 on one large provider, 40 connections, 100 Mbit/s line:
+Measured on 18 December 2026 on one large provider, 40 connections, 100 Mbit/s line. Upstream
+and turbo searched the **same window** (12 h before and after the date in the link, the
+upstream default) and built identical NZBs (same segments):
+
+| Post | Upstream | Turbo |
+|---|---|---|
+| ~80 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **23 s**, ~2 MB |
+| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **31 s**, ~3 MB |
+| ~8 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
+| ~90 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
+
+\* Upstream was measured at night, turbo around midday. At midday the same provider
+answered about half as fast (the ~80 MB post took upstream 60 s at night, 119 s at midday),
+so these two rows understate the difference. MB are received bytes of the whole machine,
+approximate. Turbo's time includes the date lookup (9–21 s), which is now its largest part.
+
+Earlier measurements (5 December 2026, earlier turbo version):
 
 | Case | Upstream | Turbo |
 |---|---|---|
@@ -88,9 +104,17 @@ numbers with few round trips:
 
 - **Round 1:** galloping probes at geometric distances from the newest article (1k, 4k,
   16k, … back). This gives a bracket per date without knowing the group's posting rate.
-- **Round 2 and later:** evenly spaced probes inside each bracket, each round narrowing it.
+- **Round 2 and later:** dates that share a bracket share its probes. Most probes go to
+  the position each date is expected at (linear interpolation of the posting rate), a few
+  are spread evenly as a safeguard against gaps and bursts.
+- A bracket of one scan chunk (5,000 articles) counts as found; more precision buys
+  nothing, and in old groups scattered dates would keep it open for many more rounds.
 - Probes run in parallel on separate connections. Each probe reads 20 `Date` headers and
-  takes the median, because poster clocks scatter.
+  takes the median, because poster clocks scatter. A round waits for its slowest probe, so a
+  probe without an answer after 1.5 s is sent again on another connection (up to three
+  copies); ranges the server has not cached can take several seconds.
+- With several groups in the link, all groups are planned at the same time and share all
+  connections.
 
 The scanner then reads 5,000-article chunks **ordered by distance to that article**. A post
 near the date in the link is found within seconds instead of after the whole window.
@@ -146,7 +170,10 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
 ### 9. Search planning and prompts
 
 - **Groups:** with several groups in the link, the smallest group (fewest articles in the
-  window) is searched first.
+  window) is searched first. If the post found there is incomplete, the further groups are
+  searched only around its time span (±1 h) instead of the whole window.
+- **Failing ranges:** a chunk the server keeps refusing is skipped with a warning instead of
+  aborting the group (the search only fails if more than half of the chunks fail).
 - **Default window:** 72 h back and 72 h forward. Forum dates are often days after the
   upload, and the early stop makes a wide window cheap when the post is near the date.
 - **No date in the link:** upstream skips the direct search. Turbo asks for an
@@ -182,6 +209,10 @@ Environment overrides for testing:
 | `NZB_MONKEY_PROBE_CONNS=<n>` | overrides `probe_connections` |
 | `NZB_MONKEY_PROBE_DELAY=<s>` | overrides `probe_delay` |
 | `NZB_MONKEY_LOG=<file>` | log file for this run |
+| `NZB_MONKEY_CHUNK=<n>` | articles per `XHDR` request (default 5,000) |
+| `NZB_MONKEY_DEPTH=<n>` | requests pipelined per connection |
+| `NZB_MONKEY_HEDGE_MS=<ms>` | re-request a chunk after this time |
+| `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
 
 Mind your provider's connection limit: `connections` should not exceed your plan, and two
 searches must not run at the same time.
