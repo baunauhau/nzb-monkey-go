@@ -113,6 +113,10 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if conf.Directsearch.Connections == 0 {
 		conf.Directsearch.Connections = 20
 	}
+	// NZB_MONKEY_CONNS=<n> lowers the number of connections (throughput tests; never above the config)
+	if v := envInt("NZB_MONKEY_CONNS", 0); v > 0 && v < conf.Directsearch.Connections {
+		conf.Directsearch.Connections = v
+	}
 	if conf.Directsearch.Hours == 0 {
 		conf.Directsearch.Hours = 12
 	}
@@ -598,10 +602,14 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 			nntpDirectSearch.FastScanOptions{
 				Center:           center,
 				StopWhenComplete: conf.Directsearch.StopWhenComplete,
-				ProbeSpacing:     probeSpacing(lastMessageID - firstMessageID + 1),
-				OnEvent:          func(e string) { fmt.Println(); Log.Info("%s", e) },
-				ProbeConns:       envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
-				ProbeDelay:       time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
+				// test overrides for throughput experiments (0 = library defaults)
+				ChunkSize:    uint(envInt("NZB_MONKEY_CHUNK", 0)),
+				Depth:        envInt("NZB_MONKEY_DEPTH", 0),
+				HedgeAfter:   time.Duration(envInt("NZB_MONKEY_HEDGE_MS", 0)) * time.Millisecond,
+				ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
+				OnEvent:      func(e string) { fmt.Println(); Log.Info("%s", e) },
+				ProbeConns:   envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
+				ProbeDelay:   time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
 				Stats: func(s nntpDirectSearch.FastScanStats) {
 					Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
 						s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),
