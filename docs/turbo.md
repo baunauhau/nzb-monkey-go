@@ -221,6 +221,13 @@ automatically.
 - **Safe:** cached points only decide where to probe; every point used is read from the
   server again. A wrong or stale entry costs a round, never a wrong result.
 - `date_cache = false` switches it off; `NZB_MONKEY_NO_DATE_CACHE=1` for one run.
+- **Fill it on request:** `nzb-monkey-go --build-date-cache -g <groups> [--cache-days 365]`
+  probes a coarse grid first, then the widest gaps first, until there is a point for every
+  day. Each round is saved at once; Ctrl+C stops, a later run goes on (and costs one probe
+  per group when nothing is missing). One year took 12–56 s per group (370–900 probes).
+  It saves little: the 16 GB post planned in 7–8 s afterwards, 6–12 s before (its groups
+  already had points near the date from earlier searches). It helps most for the first
+  search in a group or month never searched before.
 
 ### 11. What you see while it runs
 
@@ -400,18 +407,31 @@ early (the 10 GB post: 2.1 M subjects read instead of 1.0 M). So 5,000 stays the
 | A chunk counts as hanging from its last received line, not from when it was sent | test suite, large chunks streaming slowly | aborted after 20 s in 1 of 5 runs | never (6 of 6 runs) |
 | Idle connections take over stragglers after 1 s | test suite, chunks that fail / hang / are cut off | 3.5 / 2.2–2.6 / 3.0 s | 1.6 / 1.6 / 2.3 s |
 | Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
+| Date cache on request (`--build-date-cache`, one year) | ~16 GB post, 4 groups | planning 6–12 s | 7–8 s (little gain, see 10) |
 
 Total times include a fixed 3 s countdown at the end of the program.
 
 **Ideas, not done yet**
 - **Continue after a cut-off answer** from the last complete line instead of reading the
   whole chunk again (as `XOVER` already does).
-- **Build the date cache in the background** on request: a coarse grid first (one point per
-  day for some years), finer later; few connections, paused while a search runs.
+- **Share the date cache:** a year of one group is ~370 lines (~8 KB), so a ready-made file
+  per server and group could be downloaded. Article numbers differ per server, so it would
+  only help users of that server; and downloading files at start is a decision of its own.
 - **Activity plot:** the date cache already gives articles per day per group.
 - **Header index:** remember for every post header the article range where it was seen, so a
-  range scanned once can answer later searches without the server. Storage needs per group
-  and day are being measured; it would need user limits (space, groups, time span).
+  range scanned once can answer later searches without the server. Measured on three
+  groups (subjects of a whole day each, 18 December 2026):
+
+  | Group | Articles/day | Posts/day | Index of posts (hash → range) | Index of files | Full subjects compressed |
+  |---|---|---|---|---|---|
+  | with readable names | 4.6 M | ~1,500 | 0.03 MB/day, 10 MB/year | 0.4 MB/day | 35 MB/day |
+  | obfuscated, busy | 16.4 M | 2.4 M | 46 MB/day, 17 GB/year | 310 MB/day | 533 MB/day |
+  | obfuscated, busiest | 27.2 M | 4.2 M | 122 MB/day, 45 GB/year | 409 MB/day | 741 MB/day |
+
+  In obfuscated groups almost every article has its own random subject, so an index is as
+  large as the data. Reading a whole day of subjects from the server takes about a minute
+  anyway. **Verdict:** worth it only for readable groups or a short, chosen span (e.g. the
+  last 30 days of a few preferred groups, with a size limit); not as a default.
 
 ## Ideas that could be adopted separately
 

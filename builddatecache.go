@@ -36,10 +36,13 @@ func buildDateCacheCmd() int {
 		return 1
 	}
 	if err := ds.SetConfig(nntpDirectSearch.DirectSearchConfig{
-		Connections:     uint(conf.Directsearch.Connections),
-		Step:            uint(conf.Directsearch.Step),
-		OverviewRetries: uint(conf.Directsearch.OverviewRetries),
-		OverviewTimeout: uint(conf.Directsearch.OverviewTimeout),
+		Connections:                uint(conf.Directsearch.Connections),
+		Step:                       uint(conf.Directsearch.Step),
+		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
+		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
+		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
+		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
+		FastBoundariesMinSpan:      5000,
 	}); err != nil {
 		Log.Error("%v", err)
 		return 1
@@ -76,7 +79,11 @@ func buildDateCacheCmd() int {
 			Log.Error("%s: %v", g, err)
 			code = 1
 		default:
-			Log.Info("%s: done, %d probes in %s (widest gap left %s)", g, probed, time.Since(start).Round(time.Second), formatGap(last))
+			if last == 0 {
+				Log.Info("%s: complete, %d probes in %s", g, probed, time.Since(start).Round(time.Second))
+			} else {
+				Log.Info("%s: done, %d probes in %s (a gap of %s could not be split further)", g, probed, time.Since(start).Round(time.Second), formatGap(last))
+			}
 		}
 	}
 	return code

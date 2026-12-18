@@ -12,7 +12,7 @@ type DateCacheBuildOptions struct {
 	Step     time.Duration // wanted spacing of the points (default 24 h, the cache keeps one per day)
 	Conns    int           // connections to use (default: all)
 	// OnRound, if set, is called after every round with the points known in the span and
-	// the largest gap between two of them that is still open.
+	// the largest gap between two of them that is still open (0 = none left).
 	OnRound func(points int, widestGap time.Duration)
 }
 
@@ -124,8 +124,11 @@ func cacheGaps(known map[uint]time.Time, tried map[uint]bool, opts DateCacheBuil
 	for i := 1; i < len(nums); i++ {
 		a, b := nums[i-1], nums[i]
 		da, db := known[a], known[b]
-		if !db.After(da) || db.Sub(da) <= opts.Step || b-a <= 2*fastProbeWindow {
-			continue // done, dates out of order (noise), or no room for another probe
+		// done when the points fall into neighbouring Step slots (the file cache keeps one
+		// point per day, so two kept points can be up to two days apart), dates out of order
+		// (noise), or no room for another probe
+		if !db.After(da) || db.UnixNano()/int64(opts.Step)-da.UnixNano()/int64(opts.Step) <= 1 || b-a <= 2*fastProbeWindow {
+			continue
 		}
 		if !db.After(opts.From) || !da.Before(opts.To) {
 			continue // outside the span

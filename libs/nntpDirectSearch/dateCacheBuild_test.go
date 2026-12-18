@@ -30,8 +30,8 @@ func TestBuildDateCache(t *testing.T) {
 			widest = max(widest, pts[i].Date.Sub(pts[i-1].Date))
 		}
 	}
-	// 160,000 s span / 3,600 s = 45 pieces at least
-	if widest > time.Hour || probed > 200 {
+	// neighbouring points at most in neighbouring hours
+	if widest > 2*time.Hour || probed > 200 {
 		t.Fatalf("widest gap %s, %d probes in %d rounds", widest, probed, rounds)
 	}
 	t.Logf("%d probes, %d rounds, %d points, widest gap %s", probed, rounds, len(pts), widest)
