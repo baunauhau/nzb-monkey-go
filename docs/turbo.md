@@ -31,19 +31,24 @@ as soon as it has the complete post.
 
 Measured on 18 December 2026 on one large provider, 40 connections, 100 Mbit/s line. Upstream
 and turbo searched the **same window** (12 h before and after the date in the link, the
-upstream default) and built identical NZBs (same segments):
+upstream default) and built identical NZBs (same segments). Turbo: the current version with
+all improvements, date cache filled by an earlier search (ranges are what alternating runs
+gave):
 
-| Post | Upstream | Turbo |
-|---|---|---|
-| ~80 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **23 s**, ~2 MB |
-| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **31 s**, ~3 MB |
-| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
-| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
+| Post | Upstream | **Turbo now** | Faster |
+|---|---|---|---|
+| ~107 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
+| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
+| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
+| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **112–134 s**, ~49 MB | 7–8× |
+| ~2.6 GB from 2019, 3 crossposted groups | not measured | **14 s** | |
+| ~10 GB from 2020, 1 group | not measured | **34–40 s** | |
 
-\* Upstream was measured at night, turbo around midday. At midday the same provider
-answered about half as fast (the ~80 MB post took upstream 60 s at night, 119 s at midday),
-so these two rows understate the difference. MB are received bytes of the whole machine,
-approximate. Turbo's time includes the date lookup (9–21 s), which is now its largest part.
+\* Upstream was measured at night, turbo in the afternoon. In the afternoon the same provider
+answered about half as fast (the ~107 MB post took upstream 60 s at night, 119 s at midday),
+so these rows understate the difference. MB are received bytes of the whole machine,
+approximate. All times include a fixed 3 s countdown at the end. For the ~100 GB post most of
+the time is now downloading the 252,321 overviews for the NZB (62–66 s), not the search.
 
 Earlier measurements (5 December 2026, earlier turbo version):
 

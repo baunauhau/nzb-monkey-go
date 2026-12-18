@@ -22,15 +22,30 @@ code, so the result is the same.
 
 Measured on one large provider (40 connections), same search window, identical NZBs:
 
-| Post | Upstream | Turbo |
-|---|---|---|
-| ~80 MB, 3 groups, posted the day before | 119 s, ~721 MB | **23 s**, ~2 MB |
-| ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **31 s**, ~3 MB |
-| ~16 GB, 4 groups | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
-| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
+| Post | Upstream | Turbo | Faster |
+|---|---|---|---|
+| ~107 MB, 3 groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
+| ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
+| ~16 GB, 4 groups | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
+| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **112–134 s**, ~49 MB | 7–8× |
 
-\* upstream measured at night, turbo at midday, when the provider answered about half as
-fast. Details: [docs/turbo.md#results](docs/turbo.md#results).
+\* upstream measured at night, turbo in the afternoon, when the provider answers more
+slowly. Turbo with its date cache filled by an earlier search (the first search takes
+2–10 s longer). Details: [docs/turbo.md#results](docs/turbo.md#results).
+
+The main tricks:
+
+1. **Read only the subjects, compressed**, instead of the full overview of every article:
+   about 1/100 of the data.
+2. **Start where the post is:** look up the article number of the date in the link (from a
+   small local date cache when possible), scan outward from there and **stop** at the first
+   complete post.
+3. **Probe first:** all connections sample a coarse grid around the start, so a large post
+   far away is hit within seconds.
+4. **Keep every connection busy:** pipelined requests on all connections; a slow or stuck
+   request is sent again on an idle connection, in parts, and never waited for forever.
+5. **Crossposts:** plan all groups at once, search the smallest first, the others only
+   around a post that is still incomplete.
 
 - How it works, configuration, results: [docs/turbo.md](docs/turbo.md)
 - Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
