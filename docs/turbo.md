@@ -273,7 +273,7 @@ Environment overrides for testing:
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
 | `NZB_MONKEY_INNER_CHUNK=<n>`, `NZB_MONKEY_OUTER_CHUNK=<n>` | two lanes: chunk size near the date / further out (tests only) |
 | `NZB_MONKEY_NO_DATE_CACHE=1` | ignore the date cache for this run |
-| `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics) |
+| `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics); stops at `NZB_MONKEY_DUMP_MAX_MB` (default 500) or a write error |
 
 Mind your provider's connection limit: `connections` should not exceed your plan, and two
 searches must not run at the same time.

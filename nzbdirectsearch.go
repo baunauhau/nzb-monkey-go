@@ -738,24 +738,49 @@ func subjectDump() func(uint, []byte) {
 	if path == "" {
 		return nil
 	}
+	// never fill the disk: stop at NZB_MONKEY_DUMP_MAX_MB (default 500) or at the first
+	// write error (a whole day of a busy group is several GB of subjects)
+	limit := int64(envInt("NZB_MONKEY_DUMP_MAX_MB", 500)) << 20
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		Log.Warn("NZB_MONKEY_DUMP_SUBJECTS: %v", err)
 		return nil
 	}
 	var mu sync.Mutex
+	var written int64
+	stopped := false
 	w := bufio.NewWriterSize(f, 1<<20)
+	stop := func(why string) { // caller holds mu
+		stopped = true
+		w.Flush()
+		f.Close()
+		Log.Warn("NZB_MONKEY_DUMP_SUBJECTS: %s - the dump stops here (%d MB written)", why, written>>20)
+	}
 	go func() { // flush now and then; the program exits without closing
 		for range time.Tick(time.Second) {
 			mu.Lock()
-			w.Flush()
+			if !stopped {
+				if err := w.Flush(); err != nil {
+					stop(err.Error())
+				}
+			}
 			mu.Unlock()
 		}
 	}()
 	return func(n uint, v []byte) {
 		mu.Lock()
-		fmt.Fprintf(w, "%d\t%s\n", n, v)
-		mu.Unlock()
+		defer mu.Unlock()
+		if stopped {
+			return
+		}
+		k, err := fmt.Fprintf(w, "%d\t%s\n", n, v)
+		written += int64(k)
+		switch {
+		case err != nil:
+			stop(err.Error())
+		case written >= limit:
+			stop(fmt.Sprintf("limit of %d MB reached (NZB_MONKEY_DUMP_MAX_MB)", limit>>20))
+		}
 	}
 }
 
