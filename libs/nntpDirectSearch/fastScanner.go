@@ -19,10 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Tensai75/nntpPool"
@@ -71,13 +73,17 @@ type FastScanOptions struct {
 // FastScanStats summarizes a FastMessageScanner run.
 type FastScanStats struct {
 	ChunksTotal, ChunksScanned, ChunksHedged int
-	SubjectsRead                             uint64
-	Hits                                     int
-	StoppedEarly                             bool
-	Phase1, Phase2                           time.Duration
-	Probes                                   int           // probe requests sent
-	ProbeHit                                 uint          // article of the first probe hit (0 = none)
-	ProbeHitAfter                            time.Duration // time from scan start to the probe hit
+	// ChunksFailed: chunks given up after OverviewRetries failures; the scan goes on without
+	// them (the result may then be incomplete). FailedArticles: articles in those chunks.
+	ChunksFailed   int
+	FailedArticles uint
+	SubjectsRead   uint64
+	Hits           int
+	StoppedEarly   bool
+	Phase1, Phase2 time.Duration
+	Probes         int           // probe requests sent
+	ProbeHit       uint          // article of the first probe hit (0 = none)
+	ProbeHitAfter  time.Duration // time from scan start to the probe hit
 }
 
 type fastChunk struct {
@@ -88,6 +94,14 @@ type fastChunk struct {
 	connFaults  uint // errors caused by dead connections (not counted as fails up to a limit)
 	done        bool
 	conns       []*nntpPool.NNTPConn
+}
+
+// isConnFault: the error comes from a connection the server closed or reset, not from the
+// requested range; such errors are retried on another connection without counting as a
+// failure of the chunk (up to a limit).
+func isConnFault(err error) bool {
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // completeness tracks whether the hits already form a complete post.
@@ -308,7 +322,19 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			}
 		}
 		var batch []*fastChunk
-		for len(batch) < opts.Depth && len(retry) > 0 {
+		if len(retry) > 0 && retry[0].fails > 0 {
+			// a chunk that failed is retried alone: in a pipelined batch, the failure of one
+			// request fails all of them, and a range the server cannot deliver would keep
+			// taking its neighbours down with it
+			c := retry[0]
+			retry = retry[1:]
+			if c.copies == 0 {
+				c.started = time.Now()
+			}
+			c.copies++
+			return []*fastChunk{c}, true
+		}
+		for len(batch) < opts.Depth && len(retry) > 0 && retry[0].fails == 0 {
 			batch = append(batch, retry[0])
 			retry = retry[1:]
 		}
@@ -330,7 +356,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 
 	// release gives the batch's chunks back after a failure (caller holds mu)
 	release := func(batch []*fastChunk, err error) {
-		connFault := errors.Is(err, net.ErrClosed) // a dead connection, not a problem of the chunk
+		connFault := isConnFault(err) // a dead connection, not a problem of the chunk
 		for _, c := range batch {
 			c.copies--
 			if c.done || stopped {
@@ -343,11 +369,21 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				c.fails++
 			}
 			if c.fails > ds.config.OverviewRetries {
-				if fatalErr == nil {
-					fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
+				// give this chunk up and go on: one bad range must not cost the whole group;
+				// only when most of the scan fails is the server considered unusable
+				c.done = true
+				doneN++
+				stats.ChunksFailed++
+				stats.FailedArticles += c.last - c.first + 1
+				ds.log(fmt.Sprintf("Fast scan: giving up articles %d-%d after %d failures: %v", c.first, c.last, c.fails, err))
+				if stats.ChunksFailed*2 > len(chunks) {
+					if fatalErr == nil {
+						fatalErr = ErrRetrievingMessageOverview(c.first, c.last, err)
+					}
+					stopAll()
+					return
 				}
-				stopAll()
-				return
+				continue
 			}
 			if c.copies == 0 {
 				retry = append(retry, c)

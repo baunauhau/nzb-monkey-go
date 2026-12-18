@@ -618,6 +618,10 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 					if s.StoppedEarly {
 						fastScanStoppedEarly = true
 					}
+					if s.ChunksFailed > 0 {
+						Log.Warn("%d parts of the range (%s articles) could not be read from the server; the result may be incomplete",
+							s.ChunksFailed, FormatNumberWithApostrophe(s.FailedArticles))
+					}
 				},
 			}, iterationFunc)
 	} else {
