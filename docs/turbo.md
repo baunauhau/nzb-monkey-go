@@ -22,7 +22,8 @@ as soon as it has the complete post.
 3. [Configuration](#configuration)
 4. [Building and testing](#building-and-testing)
 5. [Findings for upstream](#findings-for-upstream)
-6. [Ideas that could be adopted separately](#ideas-that-could-be-adopted-separately)
+6. [Tuning: what we measured, what is next](#tuning-what-we-measured-what-is-next)
+7. [Ideas that could be adopted separately](#ideas-that-could-be-adopted-separately)
 
 ---
 
@@ -36,8 +37,8 @@ upstream default) and built identical NZBs (same segments):
 |---|---|---|
 | ~80 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **23 s**, ~2 MB |
 | ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **31 s**, ~3 MB |
-| ~8 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
-| ~90 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
+| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **86 s**, ~161 MB |
+| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **127 s**, ~270 MB |
 
 \* Upstream was measured at night, turbo around midday. At midday the same provider
 answered about half as fast (the ~80 MB post took upstream 60 s at night, 119 s at midday),
@@ -142,11 +143,26 @@ start point:
 A large post far from the start point is then hit after a few seconds. A small post that
 the probes can't hit is found only about one coarse grid (~8 s) later than without probing.
 
-### 6. Hedging
+### 6. Hedging and stuck requests
 
 A chunk the server hasn't answered for more than 4 s is requested again on an idle
 connection, before any new chunk. The first answer wins, and the slower request is
 cancelled with `Conn.Abort()`, which closes only the network connection, safely.
+
+Some answers never come at all (see [FIXME.md](../FIXME.md) #3: for certain exact ranges
+the server stops in the middle of its compressed answer and keeps the connection open).
+Sending the same request again does not help, the server cuts it off at the same byte.
+So:
+
+- **Copies ask in parts.** The second copy of a chunk asks for it in two parts, the third
+  in three, and so on (up to four copies). Other bounds give other compressed bytes, and
+  the server answers them.
+- **Idle connections help sooner.** When there is no new chunk left to hand out, an idle
+  connection takes over a chunk without an answer after 1 s instead of 4 s. At the end of
+  a scan, 39 connections would otherwise wait for one straggler.
+- **Nothing waits forever.** When every copy of a chunk has hung for 20 s, they are aborted
+  and the chunk is given up with a warning. Date and subject probes are aborted after the
+  same time.
 
 ### 7. Header normalisation (`NormalizeHeader`)
 
@@ -183,6 +199,41 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
 - **Logs:** the extraction password from the NZBLNK is masked in logs. `NZB_MONKEY_LOG`
   sets a per-run log file.
 
+### 10. Date cache (`datecache.go`)
+
+Every date lookup learns "article number → date" points as a side effect. They are kept
+in the user's cache directory, **one point per day, per server and group**
+(`~/.cache/nzb-monkey-go/dates/<server>/<group>.txt` on Linux, a few KB per group).
+Article numbers never change on a server, so a point stays valid; nothing is deleted
+automatically.
+
+- **Next search:** the first round of the date lookup probes the cached points next to
+  the date in the link (and positions interpolated between them) instead of galloping in
+  from the newest article. Typically 1–3 rounds instead of 4–8.
+- **Search order without the server:** if the cache can estimate the window of every group,
+  the groups are ordered at once (smallest first) and each is planned only when it is
+  searched.
+- **Safe:** cached points only decide where to probe; every point used is read from the
+  server again. A wrong or stale entry costs a round, never a wrong result.
+- `date_cache = false` switches it off; `NZB_MONKEY_NO_DATE_CACHE=1` for one run.
+
+### 11. What you see while it runs
+
+```
+Step 1/3: finding the search window in 3 groups at the same time (29.01.2026 12:00 to 31.01.2026 12:00) ...
+  alt.binaries.third: from cache -> too early -> fits (3'440'201 articles, 3.9s)
+  alt.binaries.second: from server -> too late -> too late -> too early -> fits (704'026 articles, 8.2s)
+Step 2/3: searching for the header in 'alt.binaries.second' ...
+   Searching (35 probes: miss) ...  [progress bar]
+Hit! Found the header - collecting the whole post (its start and end) ...
+   Collecting: 9/14 files ...       [progress bar]
+Found the complete post: 14/14 files
+Step 3/3: downloading the full headers of 359 articles ...
+```
+
+"too early / too late" is the probe closest to the date in that round; "from cache" means
+the lookup started from the date cache.
+
 ---
 
 ## Configuration
@@ -201,6 +252,8 @@ hours = 72                  # window backwards from the date (upstream default: 
 forward_hours = 72          # window forwards from the date (upstream default: 12)
 ```
 
+`date_cache = true` (see 10) is a further key.
+
 Environment overrides for testing:
 
 | Variable | Effect |
@@ -213,6 +266,8 @@ Environment overrides for testing:
 | `NZB_MONKEY_DEPTH=<n>` | requests pipelined per connection |
 | `NZB_MONKEY_HEDGE_MS=<ms>` | re-request a chunk after this time |
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
+| `NZB_MONKEY_NO_DATE_CACHE=1` | ignore the date cache for this run |
+| `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics) |
 
 Mind your provider's connection limit: `connections` should not exceed your plan, and two
 searches must not run at the same time.
@@ -250,6 +305,65 @@ and fix:
 
 ---
 
+## Tuning: what we measured, what is next
+
+Short notes so the decisions can be followed later. Measured on one provider, 40
+connections, 100 Mbit/s line.
+
+**What limits the speed**
+- **Not the CPU:** at most 74 % of one core, usually 10–30 %.
+- **Not the line:** it is full only in short peaks (13 MB/s with large chunks on recently
+  read ranges). Compressed subjects are small (15–50 bytes each), so few MB/s can still
+  mean 50,000+ subjects/s.
+- **The server's waiting time per request:** often seconds, almost independent of the
+  request size. Old ranges the server has not cached are slower (1–3 MB/s whatever the
+  settings), and everything is about half as fast around midday as at night.
+- **After the speed-ups, the date lookup was the largest part** (9–40 s of a 20–60 s
+  search). Hence the faster lookup (shared, interpolated, hedged probes) and the date cache.
+
+**Chunk size (articles per `XHDR`), 50 s bursts on a recent range**
+
+| Chunk / pipelined per connection | Subjects/s | MB/s average / peak |
+|---|---|---|
+| 5,000 / 2 (default) | 27,800 | 1.3 / 3.8 |
+| 20,000 / 4 | 52,600–88,300 | 3.0–4.4 / 11.5–13.3 |
+| 50,000 / 2 | 100,000 | 5.0 / 13.2 |
+
+Larger chunks spread the server's waiting time over more articles, but the early stop then
+throws away more work, and on old ranges the gain disappears. The default stays 5,000
+until this is confirmed with real searches.
+
+**Done (December 2026), with the measurement that motivated or confirmed it**
+
+| Change | Measured on | Before | After |
+|---|---|---|---|
+| Plan crossposted groups in parallel | ~100 GB post, 2 groups | date lookup 41 s | 13.6 s |
+| Further groups only around an incomplete post (±1 h) | ~16 GB post, 4 groups, one file never posted | 576 s | 61 s |
+| Date lookup: shared + interpolated probes, stop at one chunk, hedged probes | ~140 MB post, 3 groups, 11 months old | date lookup 39 s, total 52 s | 21 s, total 31 s |
+| Date cache (2nd search vs. the same search without cache, server equally warm) | ~107 MB, 3 groups | date lookup 7–9 s, total 15.9 s | 4–6 s, total 9.6 s |
+| | ~140 MB, 3 groups | 11–17 s, total 25.5 s | 4–5 s, total 16.2 s |
+| | ~16 GB, 4 groups | 10 s | 4 s |
+| | ~100 GB, 2 groups | 11 s | 6 s |
+| | ~10 GB post from 2020, 1 group (first run fills the cache) | 14 s | 6 s |
+| | ~2.6 GB post from 2019, 3 groups (first run fills the cache) | 23 s | 8 s |
+| Stuck chunk: copies in parts, abort after 20 s | ~16 GB post, the server cut off one chunk | hung for over 10 minutes | completes (cut-off chunk read in parts) |
+| Idle connections take over stragglers after 1 s | test suite, chunks that fail / hang / are cut off | 3.5 / 2.2–2.6 / 3.0 s | 1.6 / 1.6 / 2.3 s |
+| Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
+
+Total times include a fixed 3 s countdown at the end of the program.
+
+**Ideas, not done yet**
+- **Two lanes:** a few connections with small chunks near the start point and for probes
+  (fast first hit), the rest with large chunks further out (throughput).
+- **Continue after a cut-off answer** from the last complete line instead of reading the
+  whole chunk again (as `XOVER` already does).
+- **Build the date cache in the background** on request: a coarse grid first (one point per
+  day for some years), finer later; few connections, paused while a search runs.
+- **Activity plot:** the date cache already gives articles per day per group.
+- **Header index:** remember for every post header the article range where it was seen, so a
+  range scanned once can answer later searches without the server. Storage needs per group
+  and day are being measured; it would need user limits (space, groups, time span).
+
 ## Ideas that could be adopted separately
 
 The changes build on each other, but several are useful on their own and small enough for
@@ -263,3 +377,5 @@ a focused pull request:
 | `XHDR Subject` + outward scan + early stop | large | the main speed-up |
 | Battleship probing + hedging | medium | large or far-away posts |
 | `NormalizeHeader` | small | finds posts with mangled umlauts and dashes |
+| Date lookup with interpolation + date cache | medium | search window in 1–3 round trips |
+| Re-request a stuck chunk in parts, abort after a timeout | small | no endless wait on the test provider's cut-off answers |
