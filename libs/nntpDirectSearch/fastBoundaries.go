@@ -150,8 +150,15 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 		return lo, hi
 	}
 
+	minSpan := max(uint(fastProbeWindow), ds.config.FastBoundariesMinSpan)
 	for round := 0; round < fastMaxRounds; round++ {
-		var pending []int
+		// open brackets; targets sharing a bracket share its probes
+		type open struct {
+			lo, hi  uint
+			targets []time.Time
+		}
+		var brackets []*open
+		byRange := map[[2]uint]*open{}
 		for i, t := range targets {
 			if st[i].done {
 				continue
@@ -160,24 +167,32 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 			st[i].lo, st[i].hi = lo, hi
 			dlo, okLo := known[lo]
 			dhi, okHi := known[hi]
-			if hi-lo <= fastProbeWindow || (okLo && okHi && dhi.Sub(dlo) <= tolerance) ||
+			if hi-lo <= minSpan || (okLo && okHi && dhi.Sub(dlo) <= tolerance) ||
 				(lo == first && okLo && !dlo.Before(t)) || (hi == last && okHi && dhi.Before(t)) {
 				st[i].done = true
 				continue
 			}
-			pending = append(pending, i)
+			b := byRange[[2]uint{lo, hi}]
+			if b == nil {
+				b = &open{lo: lo, hi: hi}
+				byRange[[2]uint{lo, hi}] = b
+				brackets = append(brackets, b)
+			}
+			b.targets = append(b.targets, t)
 		}
-		if len(pending) == 0 {
+		if len(brackets) == 0 {
 			break
 		}
-		k := max(2, min(16, conns/len(pending)))
+		var desc []string
+		for _, b := range brackets {
+			desc = append(desc, fmt.Sprintf("%d targets in %d articles/%s", len(b.targets), b.hi-b.lo, known[b.hi].Sub(known[b.lo]).Round(time.Second)))
+		}
+		ds.log(fmt.Sprintf("FastBoundaries %s round %d: %v", sc.name, round, desc))
+
+		k := max(3, min(24, conns/len(brackets)))
 		var next []uint
-		for _, i := range pending {
-			lo, hi := st[i].lo, st[i].hi
-			step := float64(hi-lo) / float64(k+1)
-			for j := 1; j <= k; j++ {
-				next = append(next, lo+uint(step*float64(j)))
-			}
+		for _, b := range brackets {
+			next = append(next, bracketProbes(b.lo, b.hi, known[b.lo], known[b.hi], b.targets, k, minSpan)...)
 		}
 		if err := probe(next); err != nil && len(known) == 0 {
 			return nil, err
@@ -194,6 +209,52 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 		}
 	}
 	return out, nil
+}
+
+// bracketProbes places k probes inside lo..hi. Where both ends have a date, the position of
+// each target is estimated by linear interpolation (posting rates change slowly) and most
+// probes are clustered around the estimates; the rest are spread evenly so a bad estimate
+// (a gap, a burst of posts) still narrows the bracket at least (u+1)-fold.
+func bracketProbes(lo, hi uint, dlo, dhi time.Time, targets []time.Time, k int, minSpan uint) []uint {
+	span := hi - lo
+	seen := map[uint]bool{}
+	var out []uint
+	add := func(n uint) {
+		if n > lo && n < hi && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	interpolate := !dlo.IsZero() && !dhi.IsZero() && dhi.After(dlo)
+	u := k
+	if interpolate {
+		u = max(2, k/3)
+	}
+	step := float64(span) / float64(u+1)
+	for j := 1; j <= u; j++ {
+		add(lo + uint(step*float64(j)))
+	}
+	if !interpolate {
+		return out
+	}
+	per := max(1, (k-u)/len(targets))
+	// cluster width: an eighth of the bracket, but probes at least minSpan/2 apart
+	gap := max(float64(minSpan)/2, float64(span)/8/float64(per))
+	for _, t := range targets {
+		f := float64(t.Sub(dlo)) / float64(dhi.Sub(dlo))
+		f = min(1, max(0, f))
+		g := float64(lo) + f*float64(span)
+		for j := range per {
+			off := (float64(j) - float64(per-1)/2) * gap
+			if per == 1 {
+				off = 0
+			}
+			if p := g + off; p > float64(lo) && p < float64(hi) {
+				add(uint(p))
+			}
+		}
+	}
+	return out
 }
 
 // probeDates returns the median Date of fastProbeWindow articles around each number,
@@ -214,7 +275,7 @@ func (ds *DirectSearch) probeDates(sc groupScope, nums []uint, conns int) ([]pro
 	for range min(len(nums), max(1, conns)) {
 		wg.Go(func() {
 			for n := range work {
-				r, err := ds.probeDate(sc, n)
+				r, err := ds.probeDateHedged(sc, n)
 				mu.Lock()
 				if err != nil {
 					errs = append(errs, err)
@@ -230,6 +291,49 @@ func (ds *DirectSearch) probeDates(sc groupScope, nums []uint, conns int) ([]pro
 		return nil, errors.Join(errs...)
 	}
 	return out, nil
+}
+
+// fastProbeHedge: a date probe that has not answered after this time is sent again on a
+// further connection (again after each interval, up to fastProbeCopies) and the first
+// answer wins. A round waits for its slowest probe, and a
+// probe into a range the server has not cached can take several seconds.
+var fastProbeHedge = 1500 * time.Millisecond
+
+const fastProbeCopies = 3 // at most this many requests for one probe at a time
+
+func (ds *DirectSearch) probeDateHedged(sc groupScope, n uint) (probeResult, error) {
+	type answer struct {
+		r   probeResult
+		err error
+	}
+	ch := make(chan answer, fastProbeCopies)
+	run := func() {
+		r, err := ds.probeDate(sc, n)
+		ch <- answer{r, err}
+	}
+	go run()
+	timer := time.NewTimer(fastProbeHedge)
+	defer timer.Stop()
+	pending, started := 1, 1
+	var last answer
+	for pending > 0 {
+		select {
+		case a := <-ch:
+			pending--
+			if a.err == nil {
+				return a.r, nil
+			}
+			last = a
+		case <-timer.C:
+			if fastProbeHedge > 0 && started < fastProbeCopies {
+				started++
+				pending++
+				go run()
+				timer.Reset(fastProbeHedge)
+			}
+		}
+	}
+	return last.r, last.err
 }
 
 func (ds *DirectSearch) probeDate(sc groupScope, n uint) (probeResult, error) {

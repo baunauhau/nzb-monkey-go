@@ -177,6 +177,8 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
 		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
+		// window edges and the scan start need no more precision than one scan chunk
+		FastBoundariesMinSpan: 5000,
 	}
 	err := directSearch.SetConfig(directSearchConfig)
 	if err != nil {
@@ -321,7 +323,9 @@ func (p *groupPlan) size() uint {
 func planGroupsParallel(groups []string) []*groupPlan {
 	Log.Info("Determining the search range in %d groups in parallel (%s to %s) ...", len(groups),
 		time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
-	conns := max(4, int(conf.Directsearch.Connections)/len(groups))
+	// every group may use all connections: the pool shares them, and a group that is done
+	// early leaves its connections to the others
+	conns := int(conf.Directsearch.Connections)
 	targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}
 	plans := make([]*groupPlan, len(groups))
 	t0 := time.Now()

@@ -38,6 +38,7 @@ type DirectSearchConfig struct {
 	OverviewRetries            uint // Number of retries for overview requests.
 	BoundariesScannerStep      uint // Step size for boundaries scanner.
 	BoundariesScannerTolerance uint // Tolerance in seconds for boundaries scanner to consider a date close enough to target.
+	FastBoundariesMinSpan      uint // FastBoundaries: a bracket of at most this many articles counts as found (0 = tolerance only).
 }
 
 var (
