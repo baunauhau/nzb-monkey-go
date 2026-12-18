@@ -108,6 +108,10 @@ type FastScanStatus struct {
 
 const fastMaxCopies = 4 // requests for one chunk at the same time (hedging)
 
+// fastIdleHedge: with no new chunk left, a chunk without an answer after this time is
+// taken over (in parts) by an idle connection
+const fastIdleHedge = time.Second
+
 type fastChunk struct {
 	first, last   uint
 	started       time.Time
@@ -379,6 +383,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		// ordered by distance to the center, so a straggler near it (possibly holding the
 		// missing segment of the post) would otherwise let the scan run far outward
 		now := time.Now()
+		idle := next == len(chunks) && len(retry) == 0 // no new chunk left for this connection
 		for _, x := range chunks[:next] {
 			if x.done || x.copies == 0 {
 				continue
@@ -401,8 +406,14 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				}
 				continue
 			}
-			// another copy, at growing intervals (HedgeAfter, then 2x, 3x ...)
-			if x.copies < fastMaxCopies && !x.stalled && now.Sub(last) > opts.HedgeAfter*time.Duration(x.copies) {
+			// another copy, at growing intervals (HedgeAfter, then 2x, 3x ...); when there is
+			// nothing new to hand out, an idle connection takes it over much sooner: at the end
+			// of a scan many connections would otherwise wait for one straggler
+			hedge := opts.HedgeAfter
+			if idle {
+				hedge = min(hedge, fastIdleHedge)
+			}
+			if x.copies < fastMaxCopies && !x.stalled && now.Sub(last) > hedge*time.Duration(x.copies) {
 				x.copies++
 				x.hedgedAt = now
 				stats.ChunksHedged++

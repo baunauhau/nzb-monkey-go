@@ -23,8 +23,8 @@ type fakeNNTP struct {
 	hits      map[int]string
 	hangChunk int // first article of the chunk that hangs on its first request
 	hung      atomic.Bool
-	badChunk  int // first article of a subject chunk the server always fails (0 = none)
-	deadChunk int // first article of a subject chunk the server never answers (0 = none)
+	badChunk  int    // first article of a subject chunk the server always fails (0 = none)
+	deadChunk int    // first article of a subject chunk the server never answers (0 = none)
 	cutRange  [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
 	xhdrCalls atomic.Int64
 	xhdrArts  atomic.Int64
