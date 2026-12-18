@@ -27,6 +27,7 @@ type DirectSearch struct {
 	messageScanner                 *messageScanner
 	boundariesScannerRunning       atomic.Bool
 	messageScannerRunning          atomic.Bool
+	dateCache                      DateCache // optional, see SetDateCache
 }
 
 // DirectSearchConfig holds tunable settings for scanning behavior and retry

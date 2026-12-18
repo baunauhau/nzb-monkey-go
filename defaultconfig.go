@@ -199,5 +199,9 @@ probing = true
 probe_connections = 0
 # Seconds without a hit before probing starts (default = 0 = probe at once, in parallel)
 probe_delay = 0
+# Fast scan: remember article number -> date (one point per day and group) in the user's
+# cache directory, so later searches find the search range in fewer round trips. Entries are
+# checked again before use and never deleted automatically (default = true)
+date_cache = true
 `, "\n")
 }

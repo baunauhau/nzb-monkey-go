@@ -114,6 +114,7 @@ type DirectSearch struct {
 	Probing                    bool   `ini:"probing"`
 	ProbeConnections           int    `ini:"probe_connections"`
 	ProbeDelay                 int    `ini:"probe_delay"`
+	DateCache                  bool   `ini:"date_cache"`
 }
 
 // configuration structure
@@ -157,6 +158,7 @@ func loadConfig() {
 			StopWhenComplete:           true,
 			NoDateHours:                72,
 			Probing:                    true,
+			DateCache:                  true,
 		},
 	}
 

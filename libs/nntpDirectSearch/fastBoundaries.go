@@ -99,8 +99,10 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 
 	probe := func(nums []uint) error {
 		var todo []uint
+		seen := map[uint]bool{}
 		for _, n := range nums {
-			if _, ok := known[n]; !ok {
+			if _, ok := known[n]; !ok && !seen[n] {
+				seen[n] = true
 				todo = append(todo, n)
 			}
 		}
@@ -116,16 +118,63 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 		return err
 	}
 
-	// round 1: galloping from the newest end, plus both ends of the group
+	minSpan := max(uint(fastProbeWindow), ds.config.FastBoundariesMinSpan)
+
+	// round 1: both ends of the group, plus
+	//   - with a date cache: the cached points next to each target (checked again here)
+	//     and probes interpolated between them, so the first round already narrows to
+	//     about the spacing of the cache
+	//   - for targets without cached points on both sides: galloping from the newest end
 	nums := []uint{first, last - min(last-first, fastProbeWindow)}
-	for d := uint(1000); d < last-first; d *= 4 {
-		nums = append(nums, last-d)
-		if d > (^uint(0))/8 {
-			break
+	gallop := true
+	if ds.dateCache != nil {
+		cLo, cHi := cachedNeighbours(ds.dateCache.Points(sc.name), first, last, targets)
+		gallop = false
+		byRange := map[[2]uint][]time.Time{}
+		ends := map[[2]uint][2]DatePoint{}
+		for i, t := range targets {
+			if cLo[i].Article == 0 || cHi[i].Article == 0 {
+				gallop = true
+				continue
+			}
+			key := [2]uint{cLo[i].Article, cHi[i].Article}
+			byRange[key] = append(byRange[key], t)
+			ends[key] = [2]DatePoint{cLo[i], cHi[i]}
+		}
+		ds.log(fmt.Sprintf("FastBoundaries %s: date cache brackets %d of %d targets", sc.name, func() (n int) {
+			for _, ts := range byRange {
+				n += len(ts)
+			}
+			return
+		}(), len(targets)))
+		if len(byRange) > 0 {
+			k := max(3, min(24, conns/len(byRange)))
+			for key, ts := range byRange {
+				e := ends[key]
+				nums = append(nums, e[0].Article, e[1].Article)
+				nums = append(nums, bracketProbes(e[0].Article, e[1].Article, e[0].Date, e[1].Date, ts, k, minSpan)...)
+			}
+		}
+	}
+	if gallop {
+		for d := uint(1000); d < last-first; d *= 4 {
+			nums = append(nums, last-d)
+			if d > (^uint(0))/8 {
+				break
+			}
 		}
 	}
 	if err := probe(nums); err != nil && len(known) == 0 {
 		return nil, err
+	}
+	if ds.dateCache != nil {
+		defer func() {
+			pts := make([]DatePoint, 0, len(known))
+			for n, d := range known {
+				pts = append(pts, DatePoint{Article: n, Date: d})
+			}
+			ds.dateCache.Add(sc.name, pts)
+		}()
 	}
 
 	type state struct {
@@ -150,7 +199,6 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 		return lo, hi
 	}
 
-	minSpan := max(uint(fastProbeWindow), ds.config.FastBoundariesMinSpan)
 	for round := 0; round < fastMaxRounds; round++ {
 		// open brackets; targets sharing a bracket share its probes
 		type open struct {
