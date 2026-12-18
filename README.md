@@ -24,13 +24,13 @@ Measured on one large provider (40 connections), same search window, identical N
 
 | Post | Upstream | Turbo | Faster |
 |---|---|---|---|
-| ~107 MB, 3 groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
-| ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
-| ~16 GB, 4 groups | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
-| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **43–67 s**, ~49 MB | 13–20× |
+| ~107 MB, 3 groups, posted the day before | 119 s, ~721 MB | **9–12 s**, ~2–3 MB | 10–13× |
+| ~140 MB, 3 groups, 11 months old | 102 s, ~977 MB | **14–25 s**, ~3–8 MB | 4–8× |
+| ~16 GB, 4 groups | 451 s\*, ~5.2 GB | **77–122 s**, ~76–80 MB | 4–6× |
+| ~100 GB, 2 groups | 884 s\*, ~9.2 GB | **46–63 s**, ~49 MB | 14–19× |
 
-\* upstream measured at night, turbo in the afternoon, when the provider answers more
-slowly. Turbo with its date cache filled by an earlier search (the first search takes
+\* upstream measured at night, turbo in the evening, when the provider answers about half
+as fast. Turbo with its date cache filled by an earlier search (the first search takes
 2–10 s longer). Details: [docs/turbo.md#results](docs/turbo.md#results).
 
 The main tricks:

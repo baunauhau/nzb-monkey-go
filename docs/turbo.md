@@ -32,20 +32,21 @@ as soon as it has the complete post.
 Measured on 18 December 2026 on one large provider, 40 connections, 100 Mbit/s line. Upstream
 and turbo searched the **same window** (12 h before and after the date in the link, the
 upstream default) and built identical NZBs (same segments). Turbo: the current version with
-all improvements, date cache filled by an earlier search (ranges are what alternating runs
-gave):
+all improvements (two runs each, 18 December evening, date cache filled by earlier searches;
+ranges are the two runs):
 
 | Post | Upstream | **Turbo now** | Faster |
 |---|---|---|---|
-| ~107 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **10 s**, ~2 MB | 12× |
-| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **16 s**, ~3 MB | 6× |
-| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **59–70 s**, ~75 MB | 6–8× |
-| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **43–67 s**, ~49 MB | 13–20× |
-| ~2.6 GB from 2019, 3 crossposted groups | not measured | **14 s** | |
-| ~10 GB from 2020, 1 group | not measured | **34–40 s** | |
+| ~107 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **9–12 s**, ~2–3 MB | 10–13× |
+| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **14–25 s**, ~3–8 MB | 4–8× |
+| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **77–122 s**, ~76–80 MB | 4–6× |
+| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **46–63 s**, ~49 MB | 14–19× |
+| ~2.6 GB from 2019, 3 crossposted groups | not measured | **26–31 s**, ~7 MB | |
+| ~10 GB from 2020, 1 group | not measured | **23–31 s**, ~33 MB | |
+| ~137 MB, 3 crossposted groups, posted 38.5 h before the date in the link | not in its ±12 h window | **15–31 s** (±72 h), ~3–11 MB | |
 
-\* Upstream was measured at night, turbo in the afternoon. In the afternoon the same provider
-answered about half as fast (the ~107 MB post took upstream 60 s at night, 119 s at midday),
+\* Upstream was measured at night, turbo in the evening. In the afternoon and evening the same
+provider answers about half as fast (the ~107 MB post took upstream 60 s at night, 119 s at midday),
 so these rows understate the difference. MB are received bytes of the whole machine,
 approximate. All times include a fixed 3 s countdown at the end.
 
@@ -100,11 +101,25 @@ Subject for 20,000 articles takes 0.64 s compressed instead of 7.85 s.
 ### 2. Subjects only (`XHDR Subject`)
 
 Matching a post only needs the subject (~80 bytes per article), not the whole overview line
-(~270 bytes). Full overview lines are fetched in phase 2, and only for the hits, in ranges
-of at most 2,000 articles on all connections. `XOVER` answers in ascending order, so a range
-that has received nothing for 1 s while a connection is idle is taken over from its last
-line (up to three copies, every line delivered once); copies that receive nothing for 20 s
-are aborted and retried.
+(~270 bytes). Full overview lines are fetched in phase 2, and only for the hits.
+
+**How the overviews are fetched (phase 2).** The NZB needs the full overview line of every
+segment found (message ID, size, date), e.g. 252,321 lines for a ~100 GB post. They are
+requested in ranges on all connections at once. The phase is only as fast as its slowest
+range: in one measurement 127 of 128 ranges were done after about 2 s each, and one range
+of 5,000 articles took 39 s, so the whole download waited 39 s for it. Two changes:
+
+- **Smaller ranges** (at most 2,000 articles): more, shorter requests spread the work more
+  evenly over the connections, and small requests stall less often.
+- **Stragglers are taken over from where they stopped.** When no range is left to start
+  and a running range has received nothing for 1 s, an idle connection asks for the rest
+  of it, starting after the last line that arrived (the server sends `XOVER` lines in
+  ascending order, so everything before it is complete). Whichever copy finishes first
+  wins, the other is cancelled; a line that arrives twice is used once. Up to three copies
+  per range; copies that receive nothing for 20 s are aborted and retried.
+
+Result on the ~100 GB post: overviews 39–66 s → 12–22 s, the whole search 100–134 s →
+43–67 s, same NZB. The takeovers cost 1–2 % extra lines.
 
 ### 3. Start at the date, scan outward
 
@@ -427,15 +442,17 @@ Total times include a fixed 3 s countdown at the end of the program.
   one article number per name (8-byte hash + 4 bytes), and **skip names seen only once**.
   Measured on 2-hour samples of three groups (18 December 2026):
 
-  | Group | Articles/day | Names with only one article | Index per day / year |
+  | Group | Articles/day | Articles whose name occurs only once | Index per day / year |
   |---|---|---|---|
-  | readable names | 4.6 M | 1 % | 0.18 MB / 60 MB |
-  | obfuscated, busy | 16.4 M | **100 %** of the articles | 0 |
-  | obfuscated, busiest | 27.2 M | 78 % of the articles | 0.23 MB / 80 MB |
+  | readable names | 4.6 M | 0 % | 0.18 MB / 60 MB |
+  | obfuscated, busy | 16.4 M | **100 %** in the sample | ~0 in the sample |
+  | obfuscated, busiest | 27.2 M | 78 % | 0.23 MB / 80 MB |
 
-  In obfuscated groups most articles carry their own random subject. Such posts can't be
-  found by a header at all (not by upstream, turbo or an index), so they need no entry.
-  What remains is small: **60–80 MB per group and year**. Feasible as an option, e.g. filled
+  In obfuscated groups most articles carry their own random subject (in the busy group's
+  2-hour sample: all but a handful). No header search can find those, so they need no
+  entry. Readable posts still occur there, just rarely (one test post of 353 articles in
+  that group was found complete after 13.4 M subjects); they have many articles per name
+  and are indexed. What remains is small: **60–80 MB per group and year**. Feasible as an option, e.g. filled
   from every range a search has scanned anyway, with a size limit. (A first estimate that
   counted every distinct subject came to 17–45 GB per year: wrong key.)
 
