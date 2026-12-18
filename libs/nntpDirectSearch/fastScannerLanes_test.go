@@ -14,7 +14,7 @@ func TestFastScanLanesCutChunk(t *testing.T) {
 	defer done()
 	var stats FastScanStats
 	_, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
-		Center: 75000, HedgeAfter: 100 * time.Millisecond, StallTimeout: 400 * time.Millisecond,
+		Center: 75000, InnerChunk: 2500, OuterChunk: 10000, HedgeAfter: 100 * time.Millisecond, StallTimeout: 400 * time.Millisecond,
 		Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil || stats.ChunksFailed != 0 || stats.SubjectsRead != uint64(f.total) {

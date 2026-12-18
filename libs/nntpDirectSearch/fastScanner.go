@@ -43,14 +43,16 @@ type FastScanOptions struct {
 	// HedgeAfter: a chunk outstanding longer than this is requested again, before any new
 	// chunk (default 4 s).
 	HedgeAfter time.Duration
-	// ChunkSize: articles per XHDR request for every chunk (0 = two lanes, see InnerChunk).
+	// ChunkSize: articles per XHDR request for every chunk (default 5000).
 	ChunkSize uint
-	// Two lanes (when ChunkSize is 0): chunks within InnerRadius articles of the center have
-	// InnerChunk articles (default 2500), the rest OuterChunk (default 10000). Measured on
-	// The test provider: requests of 1000-2500 subjects almost never stall (0.1-0.6 %), 5000-10000 stall
-	// in ~4 %, 20000 in 13 %; larger requests carry more subjects per round trip. So the scan
-	// starts reliable and fast near the date (first hit) and goes on with throughput further
-	// out. InnerRadius default: two rounds of all connections on each side.
+	// Two lanes (when ChunkSize is 0 and InnerChunk or OuterChunk is set): chunks within
+	// InnerRadius articles of the center have InnerChunk articles, the rest OuterChunk (both
+	// default 5000). InnerRadius default: two rounds of all connections on each side.
+	// Measured on the test provider (December 2026), both variants were slower than 5000 everywhere:
+	// 2500 inside / 10000 outside by 1.2-2x, 5000 / 20000 by 15-50 % in the subject scan.
+	// Small requests stall less often (1000-2500 subjects: 0.1-0.6 %, 5000: 4 %), but each
+	// costs a server round trip, and hedging catches the stalls anyway; large ones waste
+	// more work when the scan stops early. Kept as options for further tests.
 	InnerChunk, OuterChunk, InnerRadius uint
 	// Depth: XHDR requests pipelined per connection (default 2).
 	Depth int
@@ -237,10 +239,10 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		opts.InnerChunk, opts.OuterChunk = opts.ChunkSize, opts.ChunkSize
 	}
 	if opts.InnerChunk == 0 {
-		opts.InnerChunk = 2500
+		opts.InnerChunk = 5000
 	}
 	if opts.OuterChunk == 0 {
-		opts.OuterChunk = 10000
+		opts.OuterChunk = 5000
 	}
 	if opts.InnerRadius == 0 {
 		opts.InnerRadius = opts.InnerChunk * uint(max(1, int(ds.config.Connections))*opts.Depth)

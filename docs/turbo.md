@@ -266,6 +266,7 @@ Environment overrides for testing:
 | `NZB_MONKEY_DEPTH=<n>` | requests pipelined per connection |
 | `NZB_MONKEY_HEDGE_MS=<ms>` | re-request a chunk after this time |
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
+| `NZB_MONKEY_INNER_CHUNK=<n>`, `NZB_MONKEY_OUTER_CHUNK=<n>` | two lanes: chunk size near the date / further out (tests only) |
 | `NZB_MONKEY_NO_DATE_CACHE=1` | ignore the date cache for this run |
 | `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics) |
 
@@ -357,8 +358,25 @@ until this is confirmed with real searches.
 | 10,000 | 200 | 4.5 % |
 | 20,000 | 100 | 13 % |
 
-  Small requests are reliable, large ones carry more subjects per round trip. That is the
-  case for the "two lanes" idea below.
+  Small requests are reliable, large ones carry more subjects per round trip.
+
+**Two lanes, tried and dropped.** The idea was small chunks near the date (reliable, fast
+first hit) and large ones further out (throughput). Live, alternating runs on five posts,
+same results and no stalls in any run:
+
+| Post | 5,000 everywhere (default) | 2,500 inside / 10,000 outside | 5,000 inside / 20,000 outside |
+|---|---|---|---|
+| ~107 MB, 3 groups | subjects 1.2 s, total 9.9 s | 3.0 s, 11.8 s | – |
+| ~140 MB, 3 groups | 7.1 s, 16.1 s | 13.7 s, 23.4 s | – |
+| ~2.6 GB from 2019, 3 groups | 3.3 s, 13.7 s | 7.8 s, 18.8 s | – |
+| ~10 GB from 2020, 1 group | 9.8–10.7 s, 33.8–40.4 s | 17.4 s, 38.3 s | 15.1 s, 32.8 s |
+| ~16 GB, 4 groups | 34.9–51.0 s, 59.3–70.0 s | 59.8 s, 83.6 s | 39.8 s, 60.5 s |
+
+Small requests each cost a server round trip (median 0.5 s whatever the size), and the
+copies already catch the rare stalls; large requests waste more work when the scan stops
+early (the 10 GB post: 2.1 M subjects read instead of 1.0 M). So 5,000 stays the default;
+`NZB_MONKEY_INNER_CHUNK` / `NZB_MONKEY_OUTER_CHUNK` keep the lanes for further tests.
+(Totals vary with the server load and the overview download; compare the subject times.)
 
 **Done (December 2026), with the measurement that motivated or confirmed it**
 
@@ -374,14 +392,13 @@ until this is confirmed with real searches.
 | | ~10 GB post from 2020, 1 group (first run fills the cache) | 14 s | 6 s |
 | | ~2.6 GB post from 2019, 3 groups (first run fills the cache) | 23 s | 8 s |
 | Stuck chunk: copies in parts, abort after 20 s | ~16 GB post, the server cut off one chunk | hung for over 10 minutes | 73–93 s, nothing given up |
+| A chunk counts as hanging from its last received line, not from when it was sent | test suite, large chunks streaming slowly | aborted after 20 s in 1 of 5 runs | never (6 of 6 runs) |
 | Idle connections take over stragglers after 1 s | test suite, chunks that fail / hang / are cut off | 3.5 / 2.2–2.6 / 3.0 s | 1.6 / 1.6 / 2.3 s |
 | Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
 
 Total times include a fixed 3 s countdown at the end of the program.
 
 **Ideas, not done yet**
-- **Two lanes:** a few connections with small chunks near the start point and for probes
-  (fast first hit), the rest with large chunks further out (throughput).
 - **Continue after a cut-off answer** from the last complete line instead of reading the
   whole chunk again (as `XOVER` already does).
 - **Build the date cache in the background** on request: a coarse grid first (one point per
