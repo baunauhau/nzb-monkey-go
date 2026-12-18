@@ -65,6 +65,15 @@ type FastScanOptions struct {
 	// OnEvent, if set, is called with short human-readable progress events (probing
 	// started, probe hit, coarse grid done).
 	OnEvent func(string)
+	// OnStatus, if set, is called whenever the scan state changes (probe sent, hits, files
+	// complete, phase). It runs under the scanner's lock: keep it short.
+	OnStatus func(FastScanStatus)
+	// StallTimeout: a chunk or probe without an answer for this long (after its last copy
+	// was sent) is aborted and counts as a failure (default 60 s).
+	StallTimeout time.Duration
+	// SubjectSink, if set, receives every subject the scan reads (from several goroutines;
+	// hedged chunks may deliver an article twice). For analysis only.
+	SubjectSink func(num uint, subject []byte)
 	// ProbeDelay: probing starts only if there is no hit after this time (0 = at once);
 	// until then the probe connections scan, so posts near the center lose nothing.
 	ProbeDelay time.Duration
@@ -86,12 +95,26 @@ type FastScanStats struct {
 	ProbeHitAfter  time.Duration // time from scan start to the probe hit
 }
 
+// FastScanStatus: the state of a running FastMessageScanner, for progress output.
+type FastScanStatus struct {
+	Phase      string // "searching", "collecting" (hits found), "complete", "overviews", "done"
+	Probes     int    // probe requests sent
+	ProbeHit   bool
+	Hits       int // matching articles so far
+	Files      int // complete files of the most complete post found so far
+	TotalFiles int // files of that post according to its subjects (0 = unknown)
+}
+
+const fastMaxCopies = 4 // requests for one chunk at the same time (hedging)
+
 type fastChunk struct {
 	first, last uint
 	started     time.Time
 	copies      int
 	fails       uint
-	connFaults  uint // errors caused by dead connections (not counted as fails up to a limit)
+	connFaults  uint      // errors caused by dead connections (not counted as fails up to a limit)
+	hedgedAt    time.Time // when the last extra copy was sent
+	stalled     bool      // its copies were aborted for hanging too long: counts as a failure
 	done        bool
 	conns       []*nntpPool.NNTPConn
 }
@@ -139,6 +162,22 @@ func (c *completeness) add(subject string) {
 	f.segs[s.Segment] = struct{}{}
 }
 
+// progress returns the complete files and the total files of the most complete post.
+func (c *completeness) progress() (files, total int) {
+	for _, p := range c.posts {
+		n := 0
+		for _, f := range p.files {
+			if len(f.segs) >= f.total {
+				n++
+			}
+		}
+		if total == 0 || n*total > files*p.totalFiles || (n*total == files*p.totalFiles && p.totalFiles > total) {
+			files, total = n, p.totalFiles
+		}
+	}
+	return files, total
+}
+
 func (c *completeness) complete() bool {
 	for _, p := range c.posts {
 		if len(p.files) < p.totalFiles {
@@ -183,6 +222,9 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	if opts.Depth <= 0 {
 		opts.Depth = 2
 	}
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = 60 * time.Second
+	}
 
 	ctx, cancel := context.WithCancel(ds.ctx)
 	defer cancel()
@@ -218,6 +260,9 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	}
 
 	// ---- phase 2: full overview lines for the hits only ----
+	if opts.OnStatus != nil {
+		opts.OnStatus(FastScanStatus{Phase: "overviews", Hits: len(hits), Probes: stats.Probes, ProbeHit: stats.ProbeHit != 0})
+	}
 	t1 := time.Now()
 	for range 5 {
 		ms.linesScannerWG.Go(func() { ds.lineScanner() })
@@ -227,6 +272,9 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	ms.linesScannerWG.Wait()
 	ms.iterationNotifier.Stop()
 	stats.Phase2 = time.Since(t1)
+	if opts.OnStatus != nil {
+		opts.OnStatus(FastScanStatus{Phase: "done", Hits: len(hits), Probes: stats.Probes, ProbeHit: stats.ProbeHit != 0})
+	}
 	if opts.Stats != nil {
 		opts.Stats(stats)
 	}
@@ -291,6 +339,21 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		seen     = &completeness{posts: map[string]*postFiles{}}
 	)
 
+	status := func() { // caller holds mu
+		if opts.OnStatus == nil {
+			return
+		}
+		st := FastScanStatus{Phase: "searching", Probes: stats.Probes, ProbeHit: stats.ProbeHit != 0, Hits: len(hits)}
+		st.Files, st.TotalFiles = seen.progress()
+		if len(hits) > 0 {
+			st.Phase = "collecting"
+			if seen.complete() {
+				st.Phase = "complete"
+			}
+		}
+		opts.OnStatus(st)
+	}
+
 	stopAll := func() { // caller holds mu
 		stopped = true
 		for _, c := range chunks {
@@ -315,8 +378,28 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		// missing segment of the post) would otherwise let the scan run far outward
 		now := time.Now()
 		for _, x := range chunks[:next] {
-			if !x.done && x.copies == 1 && now.Sub(x.started) > opts.HedgeAfter {
+			if x.done || x.copies == 0 {
+				continue
+			}
+			last := x.started
+			if x.hedgedAt.After(last) {
+				last = x.hedgedAt
+			}
+			// every copy hangs: abort them all (the reads fail, the chunk is retried or, after
+			// OverviewRetries, given up); without this a server that never answers two
+			// copies would stall the whole scan
+			if now.Sub(last) > opts.StallTimeout && !x.stalled {
+				x.stalled = true
+				ds.log(fmt.Sprintf("Fast scan: articles %d-%d hang on %d connections for %s - aborting them", x.first, x.last, x.copies, now.Sub(last).Round(time.Second)))
+				for _, conn := range x.conns {
+					conn.Abort()
+				}
+				continue
+			}
+			// another copy, at growing intervals (HedgeAfter, then 2x, 3x ...)
+			if x.copies < fastMaxCopies && !x.stalled && now.Sub(last) > opts.HedgeAfter*time.Duration(x.copies) {
 				x.copies++
+				x.hedgedAt = now
 				stats.ChunksHedged++
 				return []*fastChunk{x}, true
 			}
@@ -362,11 +445,18 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			if c.done || stopped {
 				continue
 			}
-			if connFault {
-				c.connFaults++
-			}
-			if !connFault || c.connFaults > 10 {
-				c.fails++
+			if c.stalled { // aborted for hanging: a failure of the chunk, not of the connection
+				if c.copies == 0 {
+					c.stalled = false
+					c.fails++
+				}
+			} else {
+				if connFault {
+					c.connFaults++
+				}
+				if !connFault || c.connFaults > 10 {
+					c.fails++
+				}
 			}
 			if c.fails > ds.config.OverviewRetries {
 				// give this chunk up and go on: one bad range must not cost the whole group;
@@ -451,6 +541,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				p := &parts[i]
 				p.lines++
 				p.bytes += uint64(len(v))
+				if opts.SubjectSink != nil {
+					opts.SubjectSink(uint(num), v)
+				}
 				if matcher.match(v) {
 					p.hits = append(p.hits, uint(num))
 					p.subjects = append(p.subjects, string(v))
@@ -492,6 +585,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 					for _, other := range c.conns { // a slower copy is still running: cancel it
 						other.Abort()
 					}
+				}
+				if len(parts) > 0 {
+					status()
 				}
 				if opts.StopWhenComplete && len(hits) > 0 && seen.complete() && !stopped {
 					stats.StoppedEarly = doneN < len(chunks)
@@ -579,6 +675,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				continue // the scan is already there
 			}
 			stats.Probes++
+			status()
 			mu.Unlock()
 
 			conn, err := ds.getConn(ctx)
@@ -590,12 +687,14 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			}
 			var hit uint
 			matcher := newHeaderMatcher(ms.header)
+			stall := time.AfterFunc(opts.StallTimeout, conn.Abort) // a probe must not hang forever either
 			err = conn.HeaderLines("Subject", int(p), int(min(p+opts.ProbeWindow-1, last)), func(num int, v []byte) error {
 				if hit == 0 && matcher.match(v) {
 					hit = uint(num)
 				}
 				return nil
 			})
+			stall.Stop()
 			if err != nil || conn.Aborted() {
 				conn.Close()
 			}

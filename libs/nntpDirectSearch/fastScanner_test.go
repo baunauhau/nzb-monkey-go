@@ -24,6 +24,7 @@ type fakeNNTP struct {
 	hangChunk int // first article of the chunk that hangs on its first request
 	hung      atomic.Bool
 	badChunk  int // first article of a subject chunk the server always fails (0 = none)
+	deadChunk int // first article of a subject chunk the server never answers (0 = none)
 	xhdrCalls atomic.Int64
 	xhdrArts  atomic.Int64
 }
@@ -126,6 +127,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				fmt.Fprint(w, "503 internal error\r\n")
 				w.Flush()
 				continue
+			}
+			if f.deadChunk != 0 && a == f.deadChunk && !strings.EqualFold(cmd[1], "Date") {
+				w.Flush()
+				time.Sleep(time.Hour) // until the client gives up and closes the connection
+				return
 			}
 			if a == f.hangChunk && f.hung.CompareAndSwap(false, true) {
 				w.Flush()
@@ -394,4 +400,29 @@ func TestFastScanSkipsFailingChunk(t *testing.T) {
 	if stats.ChunksFailed != 1 || stats.FailedArticles != 5000 {
 		t.Fatalf("want 1 failed chunk of 5000 articles, stats %+v", stats)
 	}
+}
+
+// a range the server never answers, on any connection, must not stall the scan: its copies
+// are aborted after StallTimeout and the chunk is given up after the retries
+func TestFastScanAbortsDeadChunk(t *testing.T) {
+	f := newFakeNNTP()
+	f.deadChunk = 100001
+	ds, done := newTestSearch(t, f)
+	defer done()
+	var stats FastScanStats
+	t0 := time.Now()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond,
+		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+		t.Fatalf("want 1 nzb with 3 files, got %d nzbs", len(nzbs))
+	}
+	if stats.ChunksFailed != 1 {
+		t.Fatalf("want the dead chunk given up, stats %+v", stats)
+	}
+	t.Logf("done after %s, stats %+v", time.Since(t0).Round(time.Millisecond), stats)
 }
