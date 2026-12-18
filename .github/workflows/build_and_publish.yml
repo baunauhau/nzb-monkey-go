@@ -88,7 +88,12 @@ jobs:
           # Makeing deb packages for linux and darwin
           if [ "${{ matrix.os-arch.os }}" == "linux"  ] || [ "${{ matrix.os-arch.os }}" == "darwin"  ]; then
             mkdir -p builds/${{ matrix.os-arch.name }}/DEBIAN
-            VERSION=$(echo "${{ github.ref_name }}" | sed 's/^v//')
+            if [ "$GITHUB_EVENT_NAME" == "release" ]; then
+              VERSION=$(echo "${{ github.ref_name }}" | sed 's/^v//')
+            else
+              # manual runs: the ref is a branch name, but a deb version must start with a digit
+              VERSION="0.0.0~${{ env.REF_NAME }}"
+            fi
             if [ "${{ matrix.os-arch.os }}" == "darwin" ]; then
               ARCH=${{ matrix.os-arch.os }}-${{ matrix.os-arch.arch }}
             else
