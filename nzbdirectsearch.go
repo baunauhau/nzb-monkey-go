@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -253,7 +254,7 @@ func searchGroups(name string) (found bool) {
 			Log.Info("Skipping other groups based on config settings.")
 			return found
 		}
-		Log.Info("Searching in group '%s' ...", group)
+		Log.Info("Step 2/3: searching for the header in '%s' ...", group)
 		searchInGroupError = nil
 		if postSpan != nil {
 			narrowPlan(plan, postSpan)
@@ -327,7 +328,7 @@ func (p *groupPlan) size() uint {
 // connections are shared between the groups. Each group is selected again before it is
 // scanned (searchInGroup).
 func planGroupsParallel(groups []string) []*groupPlan {
-	Log.Info("Determining the search range in %d groups in parallel (%s to %s) ...", len(groups),
+	Log.Info("Step 1/3: finding the search window in %d groups at the same time (%s to %s) ...", len(groups),
 		time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
 	// every group may use all connections: the pool shares them, and a group that is done
 	// early leaves its connections to the others
@@ -351,9 +352,10 @@ func planGroupsParallel(groups []string) []*groupPlan {
 				p.boundaries.LastMessage.Date = time.Now()
 			}
 			p.center = res[2].Low.MessageID
-			Log.Info("Range in '%s': %s to %s (%s articles) after %s", group,
-				FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID),
+			Log.Info("  %s: %s (%s articles, %s)", group, describeBoundary(res[2]),
 				FormatNumberWithApostrophe(p.size()), time.Since(t0).Round(100*time.Millisecond))
+			Log.Debug("Range in '%s': %s to %s", group,
+				FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID))
 		})
 	}
 	wg.Wait()
@@ -392,6 +394,23 @@ func nzbDateSpan(nzbs []*nzbparser.Nzb) []int64 {
 		return nil
 	}
 	return []int64{lo, hi}
+}
+
+// describeBoundary tells how the article at the date was found, for users following the
+// search: "from cache: too early -> fits" or "from server: too early -> too late -> fits".
+func describeBoundary(b nntpDirectSearch.FastBoundary) string {
+	words := []string{"from server"}
+	if b.FromCache {
+		words[0] = "from cache"
+	}
+	for _, v := range b.Steps {
+		if v < 0 {
+			words = append(words, "too early")
+		} else {
+			words = append(words, "too late")
+		}
+	}
+	return strings.Join(words, " -> ") + " -> fits"
 }
 
 // narrowPlan limits the search in a further group to the time span of the post found
@@ -557,6 +576,7 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 		boundaries.FirstMessage = res[0].Low
 		boundaries.LastMessage = res[1].High
 		fastCenter = res[2].Low.MessageID
+		Log.Info("Step 1/3: search window %s", describeBoundary(res[2]))
 		if boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
 			boundaries.LastMessage.Date = time.Now()
 		}
@@ -618,6 +638,8 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 				HedgeAfter:   time.Duration(envInt("NZB_MONKEY_HEDGE_MS", 0)) * time.Millisecond,
 				ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
 				OnEvent:      func(e string) { fmt.Println(); Log.Info("%s", e) },
+				OnStatus:     scanStatusPrinter(bar),
+				SubjectSink:  subjectDump(),
 				ProbeConns:   envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
 				ProbeDelay:   time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
 				Stats: func(s nntpDirectSearch.FastScanStats) {
@@ -653,6 +675,82 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 	}
 
 	return nzbFiles, nil
+}
+
+// subjectDump: NZB_MONKEY_DUMP_SUBJECTS=<file> appends "article<TAB>subject" for every
+// subject read (analysis of header statistics; nil when unset).
+func subjectDump() func(uint, []byte) {
+	path := os.Getenv("NZB_MONKEY_DUMP_SUBJECTS")
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		Log.Warn("NZB_MONKEY_DUMP_SUBJECTS: %v", err)
+		return nil
+	}
+	var mu sync.Mutex
+	w := bufio.NewWriterSize(f, 1<<20)
+	go func() { // flush now and then; the program exits without closing
+		for range time.Tick(time.Second) {
+			mu.Lock()
+			w.Flush()
+			mu.Unlock()
+		}
+	}()
+	return func(n uint, v []byte) {
+		mu.Lock()
+		fmt.Fprintf(w, "%d\t%s\n", n, v)
+		mu.Unlock()
+	}
+}
+
+// scanStatusPrinter shows the phase of the scan in the progress bar's description and
+// prints a line when the phase changes: probes missing, hit, collecting the post, complete,
+// fetching the full headers.
+func scanStatusPrinter(bar *progressbar.ProgressBar) func(nntpDirectSearch.FastScanStatus) {
+	phase := ""
+	lastDesc := ""
+	return func(st nntpDirectSearch.FastScanStatus) {
+		if st.Phase != phase {
+			switch st.Phase {
+			case "collecting":
+				fmt.Println()
+				Log.Info("Hit! Found the header - collecting the whole post (its start and end) ...")
+			case "complete":
+				fmt.Println()
+				Log.Info("Found the complete post: %d/%d files", st.Files, st.TotalFiles)
+			case "overviews":
+				fmt.Println()
+				Log.Info("Step 3/3: downloading the full headers of %s articles ...", FormatNumberWithApostrophe(uint(st.Hits)))
+			}
+			phase = st.Phase
+		}
+		var desc string
+		switch st.Phase {
+		case "searching":
+			desc = "   Searching ... "
+			if st.Probes > 0 && !st.ProbeHit {
+				desc = fmt.Sprintf("   Searching (%d probes: miss) ... ", st.Probes)
+			}
+		case "collecting":
+			if st.TotalFiles > 0 {
+				desc = fmt.Sprintf("   Collecting: %d/%d files ... ", st.Files, st.TotalFiles)
+			} else {
+				desc = "   Collecting ... "
+			}
+		case "complete":
+			desc = fmt.Sprintf("   Complete: %d/%d files ", st.Files, st.TotalFiles)
+		case "overviews":
+			desc = "   Downloading headers ... "
+		default:
+			return
+		}
+		if desc != lastDesc {
+			bar.Describe(desc)
+			lastDesc = desc
+		}
+	}
 }
 
 func measurePeakRates(ctx context.Context, ticker *time.Ticker, peakMessagesPerSecond *uint64, peakBytesPerSecond *uint64) {

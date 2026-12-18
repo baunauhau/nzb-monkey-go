@@ -31,6 +31,10 @@ import (
 type FastBoundary struct {
 	Target    time.Time
 	Low, High BoundariesScannerResultMessage
+	// for progress output: whether the first round started from cached points, and per
+	// probe round whether the probe closest to the target was too early (-1) or too late (+1)
+	FromCache bool
+	Steps     []int8
 }
 
 const (
@@ -97,6 +101,39 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 	first, last := sc.first, sc.last
 	known := map[uint]time.Time{} // article -> median date of its probe window
 
+	steps := make([][]int8, len(targets))
+	fromCache := make([]bool, len(targets))
+	verdicts := func(nums []uint, which []int) {
+		for _, i := range which {
+			t := targets[i]
+			var best time.Duration = -1
+			var v int8
+			for _, n := range nums {
+				d, ok := known[n]
+				if !ok {
+					continue
+				}
+				diff := d.Sub(t)
+				if diff < 0 {
+					diff = -diff
+				}
+				if best < 0 || diff < best {
+					best, v = diff, 1
+					if d.Before(t) {
+						v = -1
+					}
+				}
+			}
+			if best >= 0 {
+				steps[i] = append(steps[i], v)
+			}
+		}
+	}
+	all := make([]int, len(targets))
+	for i := range all {
+		all[i] = i
+	}
+
 	probe := func(nums []uint) error {
 		var todo []uint
 		seen := map[uint]bool{}
@@ -137,6 +174,7 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 				gallop = true
 				continue
 			}
+			fromCache[i] = true
 			key := [2]uint{cLo[i].Article, cHi[i].Article}
 			byRange[key] = append(byRange[key], t)
 			ends[key] = [2]DatePoint{cLo[i], cHi[i]}
@@ -167,6 +205,7 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 	if err := probe(nums); err != nil && len(known) == 0 {
 		return nil, err
 	}
+	verdicts(nums, all)
 	if ds.dateCache != nil {
 		defer func() {
 			pts := make([]DatePoint, 0, len(known))
@@ -245,15 +284,24 @@ func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, toler
 		if err := probe(next); err != nil && len(known) == 0 {
 			return nil, err
 		}
+		var stillOpen []int
+		for i := range targets {
+			if !st[i].done {
+				stillOpen = append(stillOpen, i)
+			}
+		}
+		verdicts(next, stillOpen)
 	}
 
 	out := make([]FastBoundary, len(targets))
 	for i, t := range targets {
 		lo, hi := bracket(t)
 		out[i] = FastBoundary{
-			Target: t,
-			Low:    BoundariesScannerResultMessage{MessageID: lo, Date: known[lo]},
-			High:   BoundariesScannerResultMessage{MessageID: hi, Date: known[hi]},
+			Target:    t,
+			Low:       BoundariesScannerResultMessage{MessageID: lo, Date: known[lo]},
+			High:      BoundariesScannerResultMessage{MessageID: hi, Date: known[hi]},
+			FromCache: fromCache[i],
+			Steps:     steps[i],
 		}
 	}
 	return out, nil
