@@ -201,9 +201,10 @@ func lookupFile(path string, h uint32) []uint {
 	return out
 }
 
-// Add stores hash -> article entries, merged into the block files (an entry already there
-// for the same hash and block is kept). Returns how many were new; nothing is written once
-// the index has reached its size limit.
+// Add stores hash -> article entries, merged into the block files (a newer observation of
+// the same name in the same block replaces the older one: it may have seen more of the
+// post). Returns how many names were new; nothing is written once the index has reached its
+// size limit.
 func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, full bool, err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -229,14 +230,18 @@ func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, ful
 		for i := 0; i+indexRecord <= len(old); i += indexRecord {
 			recs[binary.LittleEndian.Uint32(old[i:])] = binary.LittleEndian.Uint16(old[i+4:])
 		}
-		n := 0
+		n, changed := 0, false
 		for h, a := range add {
-			if _, ok := recs[h]; !ok {
-				recs[h] = a
+			old, ok := recs[h]
+			if !ok {
 				n++
 			}
+			if !ok || old != a {
+				recs[h] = a
+				changed = true
+			}
 		}
-		if n == 0 {
+		if !changed {
 			continue
 		}
 		keys := make([]uint32, 0, len(recs))
@@ -273,7 +278,9 @@ func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, ful
 }
 
 // indexCollector gathers the names of the subjects a scan reads and stores those seen at
-// least twice (with the lowest article number) when flushed. It flushes on its own when
+// least twice when flushed, at the middle of the articles they were seen in: a later scan
+// starting there reaches both ends of the post soonest (the first article would leave half
+// of a scan outward from it in front of the post). It flushes on its own when
 // it holds too many names, to bound the memory.
 type indexCollector struct {
 	ix    *headerIndex
@@ -286,8 +293,8 @@ type indexCollector struct {
 }
 
 type indexEntry struct {
-	article uint
-	count   uint32
+	lo, hi uint
+	count  uint32
 }
 
 func newIndexCollector(ix *headerIndex, group string) *indexCollector {
@@ -301,8 +308,11 @@ func (c *indexCollector) Sink(num uint, subject []byte) {
 	for _, k := range keys {
 		h := keyHash(k)
 		e := c.seen[h]
-		if e.count == 0 || num < e.article {
-			e.article = num
+		if e.count == 0 || num < e.lo {
+			e.lo = num
+		}
+		if num > e.hi {
+			e.hi = num
 		}
 		e.count++
 		c.seen[h] = e
@@ -323,7 +333,7 @@ func (c *indexCollector) flushLocked() error {
 	entries := map[uint64]uint{}
 	for h, e := range c.seen {
 		if e.count >= 2 {
-			entries[h] = e.article
+			entries[h] = e.lo + (e.hi-e.lo)/2
 		}
 	}
 	c.seen = map[uint64]indexEntry{}

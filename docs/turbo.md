@@ -269,7 +269,8 @@ search for one of those posts can start right at the right place.
 
 - **What is stored:** for every **base name** (the file name without `.part01.rar`,
   `.7z.001`, `.vol03+04.par2` …, and the post's own text before the file name) one article
-  position, per server and group: **6 bytes per name**, in files sorted for a binary search
+  position (the middle of the articles it was seen in, so a scan from there reaches both
+  ends of the post soonest; a newer observation replaces it), per server and group: **6 bytes per name**, in files sorted for a binary search
   (4 bytes of the name's hash, 2 bytes for the position in steps of 256 articles inside a
   file of 10 M article numbers). A wrong hit from a hash collision (about 0.4 % of the
   lookups for a year of a busy group) only costs a normal search.
@@ -292,6 +293,7 @@ Measured (20 December 2026):
 |---|---|---|
 | ~137 MB post, the date in the link 38.5 h off, window ±12 h | **not found** after 169 s | **found in 4–5 s** |
 | ~107 MB post, date in the link right | 5–9 s | 4–11 s (saves the date lookup; the scan depends on the server) |
+| Two posts from the same day and group (~20,000 and ~11,000 segments); the second was already in the index after searching the first | 25–28 s and 15 s | **6.8 s and 6.1 s** |
 | Filling one day of a group with 3.8 M articles/day | – | 37–43 s, ~45,000–51,000 names, 0.27 MB |
 
 So the index pays off when the same groups are searched again in the same period, and

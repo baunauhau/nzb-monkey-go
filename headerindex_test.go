@@ -50,10 +50,11 @@ func TestHeaderIndex(t *testing.T) {
 	near := func(got []uint, want uint) bool {
 		return len(got) == 1 && absDiffUint(got[0], want) <= indexStep
 	}
-	if got := ix.Lookup("alt.binaries.test", headerKeys("SecretName123")); !near(got, 5_000_100) {
+	// stored at the middle of the articles the name was seen in (5_000_100..5_000_102)
+	if got := ix.Lookup("alt.binaries.test", headerKeys("SecretName123")); !near(got, 5_000_101) {
 		t.Fatalf("lookup: %v", got)
 	}
-	if got := ix.Lookup("alt.binaries.test", headerKeys("OtherPost999")); !near(got, 19_999_999) {
+	if got := ix.Lookup("alt.binaries.test", headerKeys("OtherPost999")); !near(got, 20_000_000) {
 		t.Fatalf("lookup across blocks: %v", got)
 	}
 	if got := ix.Lookup("alt.binaries.test", headerKeys("random00000001")); len(got) != 0 {
@@ -68,6 +69,14 @@ func TestHeaderIndex(t *testing.T) {
 	c2.Sink(5_000_101, []byte(`[2/3] "SecretName123.part2.rar" yEnc (1/5)`))
 	if added, _, _ := c2.Flush(); added != 0 {
 		t.Fatalf("stored twice: %d", added)
+	}
+	// a newer observation replaces the position
+	c4 := newIndexCollector(ix, "alt.binaries.test")
+	c4.Sink(5_400_000, []byte(`[1/3] "SecretName123.part1.rar" yEnc (1/5)`))
+	c4.Sink(5_600_000, []byte(`[3/3] "SecretName123.part3.rar" yEnc (1/5)`))
+	c4.Flush()
+	if got := ix.Lookup("alt.binaries.test", headerKeys("SecretName123")); !near(got, 5_500_000) {
+		t.Fatalf("not replaced: %v", got)
 	}
 
 	// limit: a full index stores nothing more
