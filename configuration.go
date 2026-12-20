@@ -115,6 +115,8 @@ type DirectSearch struct {
 	ProbeConnections           int    `ini:"probe_connections"`
 	ProbeDelay                 int    `ini:"probe_delay"`
 	DateCache                  bool   `ini:"date_cache"`
+	HeaderIndex                bool   `ini:"header_index"`
+	HeaderIndexMaxMB           int    `ini:"header_index_max_mb"`
 }
 
 // configuration structure
@@ -159,6 +161,8 @@ func loadConfig() {
 			NoDateHours:                72,
 			Probing:                    true,
 			DateCache:                  true,
+			HeaderIndex:                true,
+			HeaderIndexMaxMB:           500,
 		},
 	}
 

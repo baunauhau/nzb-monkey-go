@@ -93,6 +93,9 @@ func main() {
 	if args.BuildDateCache {
 		os.Exit(buildDateCacheCmd())
 	}
+	if args.BuildHeaderIndex {
+		os.Exit(buildHeaderIndexCmd())
+	}
 
 	fmt.Println()
 	Log.Info("Arguments provided:")

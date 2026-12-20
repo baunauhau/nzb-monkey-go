@@ -262,6 +262,40 @@ the lookup started from the date cache.
 
 ---
 
+### 12. Header index (`headerindex.go`)
+
+Every search reads subjects anyway. The header index remembers what it saw, so the next
+search for one of those posts can start right at the right place.
+
+- **What is stored:** for every **base name** (the file name without `.part01.rar`,
+  `.7z.001`, `.vol03+04.par2` …, and the post's own text before the file name) one article
+  number, per server and group: 16 bytes per name (a hash of the name and the number).
+  Names seen only once are skipped: in obfuscated groups most articles carry a random
+  subject of their own, which no header search can find anyway.
+- **How it is used:** before the date lookup the header from the link is looked up. On a
+  hit the scan starts at the remembered article (±3 M articles), without the date lookup.
+  If the post is not there, the group is searched normally. The result is always checked
+  like any other, so a wrong entry costs a few seconds, never a wrong NZB.
+- **How it is filled:** by every search (the ranges it reads), and on request for a chosen
+  span: `nzb-monkey-go --build-header-index -g <groups> --from DD.MM.YYYY [--to DD.MM.YYYY]`.
+  It reads the span in blocks of 2 M articles; Ctrl+C stops, a later run goes on with the
+  blocks not read yet. Use it for a span other indexers don't cover.
+- **Limit:** `header_index_max_mb` (default 500); when reached, nothing new is stored.
+  `header_index = false` switches it off, `NZB_MONKEY_NO_HEADER_INDEX=1` for one run.
+
+Measured (20 December 2026):
+
+| Case | Without index | With index |
+|---|---|---|
+| ~137 MB post, the date in the link 38.5 h off, window ±12 h | **not found** after 169 s | **found in 4–5 s** |
+| ~107 MB post, date in the link right | 5–9 s | 4–11 s (saves the date lookup; the scan depends on the server) |
+| Filling one day of a group with 3.8 M articles/day | – | 43 s, ~51,000 names, ~0.8–1 MB |
+
+So the index pays off when the same groups are searched again in the same period, and
+above all when the date in a link is wrong or missing. Size: about 0.8–1 MB per day for a
+busy readable group (~300–370 MB per year), more than the first estimate of 60–80 MB
+because two names per post are stored and files of 16 bytes per entry.
+
 ## Configuration
 
 New keys in `[DIRECTSEARCH]` (all optional; defaults shown):
@@ -278,7 +312,8 @@ hours = 72                  # window backwards from the date (upstream default: 
 forward_hours = 72          # window forwards from the date (upstream default: 12)
 ```
 
-`date_cache = true` (see 10) is a further key.
+`date_cache = true` (see 10), `header_index = true` and `header_index_max_mb = 500` (see 12)
+are further keys.
 
 Environment overrides for testing:
 
@@ -294,6 +329,7 @@ Environment overrides for testing:
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
 | `NZB_MONKEY_INNER_CHUNK=<n>`, `NZB_MONKEY_OUTER_CHUNK=<n>` | two lanes: chunk size near the date / further out (tests only) |
 | `NZB_MONKEY_NO_DATE_CACHE=1` | ignore the date cache for this run |
+| `NZB_MONKEY_NO_HEADER_INDEX=1` | ignore the header index for this run |
 | `NZB_MONKEY_OV_CHUNK=<n>` | articles per `XOVER` request for the hits (default 2,000) |
 | `NZB_MONKEY_DUMP_SUBJECTS=<file>` | write every subject read (for statistics); stops at `NZB_MONKEY_DUMP_MAX_MB` (default 500) or a write error |
 
@@ -424,6 +460,7 @@ early (the 10 GB post: 2.1 M subjects read instead of 1.0 M). So 5,000 stays the
 | Overviews: ranges of 2,000, an idle connection takes over a straggler from its last line after 1 s | ~100 GB post, 252,321 overviews | overviews 39–66 s (one range of 5,000 took 39 s alone), total 100–134 s | overviews 12–22 s, total 43–67 s |
 | Progress output per phase | – | technical numbers only | steps 1–3 in plain words |
 | Date cache on request (`--build-date-cache`, one year) | ~16 GB post, 4 groups | planning 6–12 s | 7–8 s (little gain, see 10) |
+| Header index (see 12) | ~137 MB post, link date 38.5 h off, ±12 h | not found after 169 s | found in 4–5 s |
 
 Total times include a fixed 3 s countdown at the end of the program.
 
@@ -432,25 +469,8 @@ Total times include a fixed 3 s countdown at the end of the program.
   per server and group could be downloaded. Article numbers differ per server, so it would
   only help users of that server; and downloading files at start is a decision of its own.
 - **Activity plot:** the date cache already gives articles per day per group.
-- **Header index:** remember for every post where it was seen, so a range scanned once can
-  answer later searches without the server. Key it by the **base name** (the file name
-  without `.part01.rar`, `.7z.001`, `.vol03+04.par2` ...; or the subject without counters),
-  one article number per name (8-byte hash + 4 bytes), and **skip names seen only once**.
-  Measured on 2-hour samples of three groups (18 December 2026):
-
-  | Group | Articles/day | Articles whose name occurs only once | Index per day / year |
-  |---|---|---|---|
-  | readable names | 4.6 M | 0 % | 0.18 MB / 60 MB |
-  | obfuscated, busy | 16.4 M | **100 %** in the sample | ~0 in the sample |
-  | obfuscated, busiest | 27.2 M | 78 % | 0.23 MB / 80 MB |
-
-  In obfuscated groups most articles carry their own random subject (in the busy group's
-  2-hour sample: all but a handful). No header search can find those, so they need no
-  entry. Readable posts still occur there, just rarely (one test post of 353 articles in
-  that group was found complete after 13.4 M subjects); they have many articles per name
-  and are indexed. What remains is small: **60–80 MB per group and year**. Feasible as an option, e.g. filled
-  from every range a search has scanned anyway, with a size limit. (A first estimate that
-  counted every distinct subject came to 17–45 GB per year: wrong key.)
+- **Header index:** built (see 12). Open: which span to fill (e.g. the years before other
+  indexers' coverage), and whether to store only the file base name (half the size).
 
 ## Ideas that could be adopted separately
 

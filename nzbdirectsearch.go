@@ -28,7 +28,18 @@ var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
 var dateCache *fileDateCache // nil when disabled
-var noDateWindow bool        // no date in the link: window = the last no_date_hours
+
+// header index (fast scan): nil when disabled; indexSink collects the names of the group
+// being scanned
+var (
+	headerIdx *headerIndex
+	indexSink *indexCollector
+)
+
+// indexWindow: articles searched on each side of a position from the header index
+const indexWindow = 3_000_000
+
+var noDateWindow bool // no date in the link: window = the last no_date_hours
 
 // probeSpacing: grid spacing for battleship probing, ~5 minutes of the group's volume
 // (large posts span at least that). 0 = no probing (disabled, or the range is small enough
@@ -210,6 +221,9 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 			Log.Debug("Date cache: %s", c.dir)
 		}
 	}
+	if conf.Directsearch.FastScan && conf.Directsearch.HeaderIndex && os.Getenv("NZB_MONKEY_NO_HEADER_INDEX") == "" {
+		headerIdx = newHeaderIndex(conf.Directsearch.Host, conf.Directsearch.HeaderIndexMaxMB)
+	}
 
 	// start debug log listener
 	go func() {
@@ -244,7 +258,15 @@ func searchGroups(name string) (found bool) {
 	// group with the fewest articles first; crossposts are the same articles, so a
 	// complete post ends the search
 	var plans []*groupPlan
-	if est := orderFromDateCache(args.Groups); est != nil {
+	// header index: groups where the header was seen before are searched first, right at
+	// that position; the groups are then planned only when needed (if the post isn't at the
+	// remembered position or is incomplete), so a hit needs no date lookup at all
+	idx := indexPlans(args.Groups)
+	if len(idx) > 0 {
+		for _, group := range args.Groups {
+			plans = append(plans, &groupPlan{group: group, lazy: true})
+		}
+	} else if est := orderFromDateCache(args.Groups); est != nil {
 		// every window can be estimated from the date cache: the order is known without
 		// asking the server; each group is planned exactly only when it is searched, so the
 		// scan starts after one group's date lookup instead of the slowest one's
@@ -270,9 +292,15 @@ func searchGroups(name string) (found bool) {
 		}
 	}
 
+	plans = append(idx, plans...)
+
 	// iterate over groups
 	var postSpan []int64 // earliest and latest file date of a post found incomplete: narrows the next groups
+	searched := map[string]bool{}
 	for i, plan := range plans {
+		if !plan.fromIndex && searched[plan.group] {
+			continue // already found complete or partly via the header index
+		}
 		group := plan.group
 		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {
 			Log.Info("Skipping other groups based on config settings.")
@@ -285,6 +313,11 @@ func searchGroups(name string) (found bool) {
 		}
 
 		nzbFiles, searchInGroupError := searchInGroup(plan)
+		if plan.fromIndex && (searchInGroupError != nil || len(nzbFiles) == 0) {
+			Log.Info("Header index: the post is not at the remembered position in '%s' - searching normally", group)
+			continue // the group's normal plan follows
+		}
+		searched[group] = true
 		if searchInGroupError != nil {
 			Log.Error(searchInGroupError.Error())
 			continue
@@ -318,6 +351,43 @@ func searchGroups(name string) (found bool) {
 	return found
 }
 
+// indexPlans returns a plan for every group whose header index knows the header: a window
+// of indexWindow articles on each side of the remembered position, no date lookup.
+func indexPlans(groups []string) []*groupPlan {
+	if headerIdx == nil {
+		return nil
+	}
+	keys := headerKeys(args.Header)
+	if len(keys) == 0 {
+		return nil
+	}
+	var plans []*groupPlan
+	for _, g := range groups {
+		arts := headerIdx.Lookup(g, keys)
+		if len(arts) == 0 {
+			continue
+		}
+		// several posts of that name: the one nearest the date in the link, else the newest
+		art := arts[len(arts)-1]
+		if dateCache != nil {
+			if est, ok := estimateArticle(dateCache.Points(g), time.Unix(scanCenterUnix(), 0)); ok {
+				for _, a := range arts {
+					if absDiffUint(a, est) < absDiffUint(art, est) {
+						art = a
+					}
+				}
+			}
+		}
+		Log.Info("Step 1/3: header index: '%s' was seen in '%s' at article %s - searching there first",
+			args.Header, g, FormatNumberWithApostrophe(art))
+		p := &groupPlan{group: g, center: art, fromIndex: true}
+		p.boundaries.FirstMessage.MessageID = art - min(art, indexWindow)
+		p.boundaries.LastMessage.MessageID = art + indexWindow
+		plans = append(plans, p)
+	}
+	return plans
+}
+
 // setSearchWindow derives start and end date of the search from the date and the
 // configured hours (or no_date_hours when the link has no date).
 func setSearchWindow() {
@@ -339,6 +409,7 @@ type groupPlan struct {
 	center     uint
 	err        error
 	lazy       bool // not planned yet (single group or classic scan): plan right before scanning
+	fromIndex  bool // window around a position from the header index (no date lookup)
 }
 
 func (p *groupPlan) size() uint {
@@ -566,6 +637,23 @@ func searchInGroup(plan *groupPlan) ([]*nzbparser.Nzb, error) {
 		measurePeakRates(peakRatesCtx, ticker, &peakMessagesPerSecond, &peakBytesPerSecond)
 	})
 
+	// remember the names this scan reads in the header index
+	if headerIdx != nil {
+		indexSink = newIndexCollector(headerIdx, plan.group)
+		defer func() {
+			added, full, err := indexSink.Flush()
+			switch {
+			case err != nil:
+				Log.Warn("Header index: %v", err)
+			case full:
+				Log.Debug("Header index: %d names added, size limit reached (header_index_max_mb)", added)
+			default:
+				Log.Debug("Header index: %d names added for '%s'", added, plan.group)
+			}
+			indexSink = nil
+		}()
+	}
+
 	// scan messages for header
 	Log.Info("Scanning messages %v to %v (%v messages in total)", FormatNumberWithApostrophe(boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(boundaries.LastMessage.MessageID), FormatNumberWithApostrophe(totalSearchRange))
 	startTime := time.Now()
@@ -710,7 +798,7 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 				ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
 				OnEvent:      func(e string) { fmt.Println(); Log.Info("%s", e) },
 				OnStatus:     scanStatusPrinter(bar),
-				SubjectSink:  subjectDump(),
+				SubjectSink:  subjectSinks(subjectDump(), indexSink),
 				ProbeConns:   envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
 				ProbeDelay:   time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
 				Stats: func(s nntpDirectSearch.FastScanStats) {
@@ -798,6 +886,20 @@ func subjectDump() func(uint, []byte) {
 		case written >= limit:
 			stop(fmt.Sprintf("limit of %d MB reached (NZB_MONKEY_DUMP_MAX_MB)", limit>>20))
 		}
+	}
+}
+
+// subjectSinks combines the subject dump and the header index collector (either may be nil).
+func subjectSinks(dump func(uint, []byte), c *indexCollector) func(uint, []byte) {
+	switch {
+	case c == nil:
+		return dump
+	case dump == nil:
+		return c.Sink
+	}
+	return func(n uint, v []byte) {
+		dump(n, v)
+		c.Sink(n, v)
 	}
 }
 

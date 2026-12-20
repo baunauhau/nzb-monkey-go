@@ -203,5 +203,11 @@ probe_delay = 0
 # cache directory, so later searches find the search range in fewer round trips. Entries are
 # checked again before use and never deleted automatically (default = true)
 date_cache = true
+# Fast scan: remember the base names of the posts seen while scanning (names seen at least
+# twice, one article number each) in the user's cache directory; a later search for such a
+# header starts right there. Fill a chosen time span with --build-header-index (default = true)
+header_index = true
+# Size limit of the header index in MB; when reached, nothing new is stored (default = 500)
+header_index_max_mb = 500
 `, "\n")
 }

@@ -31,6 +31,10 @@ type Args struct {
 	// date cache builder (turbo): no search, only fills the date cache of the -g groups
 	BuildDateCache bool `arg:"--build-date-cache" help:"fill the date cache of the groups given with -g (no search); Ctrl+C stops, a later run resumes"`
 	CacheDays      int  `arg:"--cache-days" default:"365" help:"with --build-date-cache: how many days back to cover"`
+	// header index builder (turbo): no search, reads the subjects of a time span of the -g groups
+	BuildHeaderIndex bool   `arg:"--build-header-index" help:"fill the header index of the groups given with -g for --from to --to (no search); Ctrl+C stops, a later run resumes"`
+	From             string `arg:"--from" help:"with --build-header-index: first day (DD.MM.YYYY)"`
+	To               string `arg:"--to" help:"with --build-header-index: last day (DD.MM.YYYY, default: today)"`
 }
 
 // version information
@@ -84,9 +88,9 @@ func checkArguments() {
 		exit(0)
 	}
 
-	if args.BuildDateCache {
+	if args.BuildDateCache || args.BuildHeaderIndex {
 		if len(args.Groups) == 0 {
-			Log.Error("--build-date-cache needs the groups with -g")
+			Log.Error("--build-date-cache and --build-header-index need the groups with -g")
 			exit(1)
 		}
 		for i, group := range args.Groups {

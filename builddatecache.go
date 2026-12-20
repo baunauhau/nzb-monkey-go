@@ -23,36 +23,13 @@ func buildDateCacheCmd() int {
 		Log.Error("The date cache directory could not be created")
 		return 1
 	}
-	if err := initNntpPool(); err != nil {
-		Log.Error("%v", err)
-		return 1
-	}
-	defer pool.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	ds, err := nntpDirectSearch.New(pool, ctx)
+	ds, ctx, done, err := toolSearch()
 	if err != nil {
 		Log.Error("%v", err)
 		return 1
 	}
-	if err := ds.SetConfig(nntpDirectSearch.DirectSearchConfig{
-		Connections:                uint(conf.Directsearch.Connections),
-		Step:                       uint(conf.Directsearch.Step),
-		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
-		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
-		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
-		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
-		FastBoundariesMinSpan:      5000,
-	}); err != nil {
-		Log.Error("%v", err)
-		return 1
-	}
+	defer done()
 	ds.SetDateCache(cache)
-	go func() {
-		for m := range ds.Log {
-			Log.Debug("NNTPDirectSearch: %s", m)
-		}
-	}()
 
 	to := time.Now()
 	from := to.AddDate(0, 0, -max(1, args.CacheDays))
@@ -94,4 +71,40 @@ func formatGap(d time.Duration) string {
 		return fmt.Sprintf("%d days", int(d.Hours()/24))
 	}
 	return d.Round(time.Minute).String()
+}
+
+// toolSearch sets up the connection pool and a DirectSearch for the builder commands; Ctrl+C
+// cancels its context. done closes everything.
+func toolSearch() (*nntpDirectSearch.DirectSearch, context.Context, func(), error) {
+	if err := initNntpPool(); err != nil {
+		return nil, nil, nil, err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	done := func() {
+		stop()
+		pool.Close()
+	}
+	ds, err := nntpDirectSearch.New(pool, ctx)
+	if err != nil {
+		done()
+		return nil, nil, nil, err
+	}
+	if err := ds.SetConfig(nntpDirectSearch.DirectSearchConfig{
+		Connections:                uint(conf.Directsearch.Connections),
+		Step:                       uint(conf.Directsearch.Step),
+		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
+		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
+		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
+		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
+		FastBoundariesMinSpan:      5000,
+	}); err != nil {
+		done()
+		return nil, nil, nil, err
+	}
+	go func() {
+		for m := range ds.Log {
+			Log.Debug("NNTPDirectSearch: %s", m)
+		}
+	}()
+	return ds, ctx, done, nil
 }
