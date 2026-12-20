@@ -76,6 +76,21 @@ Use `Abort()` wherever a connection has to be cancelled from another goroutine.
 
 ---
 
+**Seen crashing (20 December 2026).** The same pattern is in
+`nntpDirectSearch/boundariesScanner.go` `boundariesScannerOverview`: when all overview
+requests for a range time out, it calls `Close()` on connections whose goroutines are still
+reading (and reads the `conns` slice while they write it). Upstream crashed on two old posts
+(2019, 2020) about 35 s into the boundary scan, in both runs:
+
+```
+panic: runtime error: slice bounds out of range [:6417] with capacity 4096
+bufio.(*Reader).ReadSlice … nntp.(*Conn).readStrings … nntp.(*Conn).Overview
+nntpDirectSearch.(*DirectSearch).boundariesScannerOverview.func1 (boundariesScanner.go:496)
+```
+
+Fix in the fork: the timeout path calls `Abort()` under a mutex, and each reader goroutine
+closes its own connection after an error.
+
 ## 3. A provider truncates some compressed XHDR/XOVER answers (server bug)
 
 **Not a bug in the current upstream code:** upstream never enables compression. This is

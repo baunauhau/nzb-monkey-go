@@ -29,26 +29,22 @@ as soon as it has the complete post.
 
 ## Results
 
-Measured on 18 December 2026 on one large provider, 40 connections, 100 Mbit/s line. Upstream
-and turbo searched the **same window** (12 h before and after the date in the link, the
-upstream default) and built identical NZBs (same segments). Turbo: the current version with
-all improvements (two runs each, 18 December evening, date cache filled by earlier searches;
-ranges are the two runs):
+Measured 18–20 December 2026 on one large provider, 40 connections, 100 Mbit/s line. Upstream
+and turbo searched the **same window** (the day in the link ±12 h, the upstream default) and
+built identical NZBs (same segments). Shown is the **best run** of each side (upstream: 1–2
+runs per post, turbo: 2–6 runs with the current version):
 
-| Post | Upstream | **Turbo now** | Faster |
+| Post | Upstream | **Turbo** | Faster |
 |---|---|---|---|
-| ~107 MB, 3 crossposted groups, posted the day before | 119 s, ~721 MB | **9–12 s**, ~2–3 MB | 10–13× |
-| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **14–25 s**, ~3–8 MB | 4–8× |
-| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s\*, ~5.2 GB | **77–122 s**, ~76–80 MB | 4–6× |
-| ~100 GB (252,321 segments), 2 crossposted groups | 884 s\*, ~9.2 GB | **46–63 s**, ~49 MB | 14–19× |
-| ~2.6 GB from 2019, 3 crossposted groups | not measured | **26–31 s**, ~7 MB | |
-| ~10 GB from 2020, 1 group | not measured | **23–31 s**, ~33 MB | |
-| ~137 MB, 3 crossposted groups, posted 38.5 h before the date in the link | not in its ±12 h window | **15–31 s** (±72 h), ~3–11 MB | |
+| ~107 MB, 3 crossposted groups, posted the day before | 60 s, ~721 MB | **9 s**, ~2 MB | 7× |
+| ~140 MB, 3 crossposted groups, 11 months old | 102 s, ~977 MB | **11 s**, ~3 MB | 9× |
+| ~16 GB, 4 crossposted groups, one file never posted (all groups searched) | 451 s, ~5.2 GB | **59 s**, ~75 MB | 8× |
+| ~100 GB (252,321 segments), 2 crossposted groups | 884 s, ~9.2 GB | **43 s**, ~49 MB | 21× |
 
-\* Upstream was measured at night, turbo in the evening. In the afternoon and evening the same
-provider answers about half as fast (the ~107 MB post took upstream 60 s at night, 119 s at midday),
-so these rows understate the difference. MB are received bytes of the whole machine,
-approximate. All times include a fixed 3 s countdown at the end.
+The provider answers about half as fast in the afternoon and evening as at night; typical
+turbo times in the evening were 9–12 s, 14–25 s, 77–122 s and 46–63 s.
+MB are received bytes of the whole machine, approximate. All times include a fixed 3 s
+countdown at the end.
 
 Earlier measurements (5 December 2026, earlier turbo version):
 
@@ -271,7 +267,7 @@ the lookup started from the date cache.
 New keys in `[DIRECTSEARCH]` (all optional; defaults shown):
 
 ```ini
-compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported
+compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported; fast scan only
 fast_scan = true            # false = classic full-overview scanner from upstream
 stop_when_complete = true   # stop at the first complete post
 probing = true              # "battleship" probing

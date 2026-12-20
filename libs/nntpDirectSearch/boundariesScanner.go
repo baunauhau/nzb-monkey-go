@@ -472,12 +472,16 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	messagesChannel := make(chan []nntp.MessageOverview, 1)
 	overviews := sync.WaitGroup{}
 	var lastError atomic.Value
+	// conns is read by the timeout path below while the readers set it: guarded by connsMu
+	var connsMu sync.Mutex
 	conns := make([]*nntpPool.NNTPConn, ds.config.OverviewRetries)
 	for i := range ds.config.OverviewRetries {
 		idx := i
 		overviews.Go(func() {
-			var err error
-			conns[idx], err = ds.getConn(ctx)
+			conn, err := ds.getConn(ctx)
+			connsMu.Lock()
+			conns[idx] = conn
+			connsMu.Unlock()
 			if err != nil {
 				select {
 				case <-ctx.Done():
@@ -487,14 +491,16 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 					return
 				}
 			}
-			defer ds.pool.Put(conns[idx])
+			defer ds.pool.Put(conn)
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			messages, err := conns[idx].Overview(int(begin), int(end))
+			messages, err := conn.Overview(int(begin), int(end))
 			if err != nil {
+				// a broken or aborted connection is closed by its owner, this goroutine
+				conn.Close()
 				select {
 				case <-ctx.Done():
 					return
@@ -532,11 +538,17 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 		return messageOverview, nil
 	case <-time.After(time.Duration(ds.config.OverviewTimeout) * time.Second):
 		cancel()
-		for i := range ds.config.OverviewRetries {
-			if conns[i] != nil {
-				conns[i].Close()
+		// Abort only closes the network connection, which ends the blocked reads safely.
+		// Close (QUIT) here read the connection's bufio.Reader concurrently with the
+		// reader goroutine; upstream crashed with "slice bounds out of range" in bufio
+		// on old, slow ranges (see FIXME.md #2)
+		connsMu.Lock()
+		for _, c := range conns {
+			if c != nil {
+				c.Abort()
 			}
 		}
+		connsMu.Unlock()
 		ds.log(fmt.Sprintf("All overview requests timed out for range %d - %d", begin, end))
 		return nil, ErrAllRequestsTimedOut
 	}

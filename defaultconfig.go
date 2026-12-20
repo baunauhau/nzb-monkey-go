@@ -178,7 +178,7 @@ show_counter = true
 # (prevents too many connection errors if more than one search is started at the same time)
 one_instance_only = true
 # Ask the server to compress header data (XFEATURE COMPRESS GZIP, e.g. Giganews);
-# ignored if the server does not support it (default = true)
+# ignored if the server does not support it; used by the fast scan only (default = true)
 compression = true
 # Fast scan: read only the subjects (XHDR), search outward from the provided date and
 # fetch full headers only for matches (default = true; false = classic full overview scan)

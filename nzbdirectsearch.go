@@ -138,6 +138,20 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		conf.Directsearch.BoundariesScannerTolerance = 30
 	}
 
+	// NZB_MONKEY_FAST_SCAN=0 uses the classic scanner for this run (comparisons)
+	if os.Getenv("NZB_MONKEY_FAST_SCAN") == "0" {
+		Log.Info("Classic scanner from NZB_MONKEY_FAST_SCAN=0")
+		conf.Directsearch.FastScan = false
+	}
+
+	// the classic scanner reads like upstream, uncompressed: it gives the whole search up on
+	// the first range that fails, and the server cuts off some compressed answers (FIXME.md
+	// #3), which only the fast scan works around
+	if !conf.Directsearch.FastScan && conf.Directsearch.Compression {
+		Log.Debug("Classic scanner: compression off")
+		conf.Directsearch.Compression = false
+	}
+
 	// NZB_MONKEY_HOURS=<n> overrides hours and forward_hours (testing wider windows
 	// without editing the config)
 	if v, err := strconv.Atoi(os.Getenv("NZB_MONKEY_HOURS")); err == nil && v > 0 {
