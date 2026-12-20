@@ -864,12 +864,12 @@ func (ds *DirectSearch) fastFetchOverviews(ctx context.Context, ms *messageScann
 				len(hits), len(ranges), span, lines.Load(), takeovers, time.Since(start).Round(100*time.Millisecond), q(.5), q(.9), q(1)))
 		}
 	}()
-	wake := make(chan struct{}, 1)
-	signal := func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
+	// changed is closed (and replaced) whenever a range finishes or fails: every waiting
+	// worker wakes at once (a range done may mean all are done, or a straggler to take over)
+	changed := make(chan struct{})
+	signal := func() { // caller holds mu
+		close(changed)
+		changed = make(chan struct{})
 	}
 	// pick returns the range and first article for the next request (caller holds mu)
 	pick := func() (*ovRange, uint, bool) {
@@ -914,9 +914,10 @@ func (ds *DirectSearch) fastFetchOverviews(ctx context.Context, ms *messageScann
 			}
 			r, from, ok := pick()
 			if !ok {
+				wait := changed
 				mu.Unlock()
 				select { // nothing to do now: wait for a change or the next idle check
-				case <-wake:
+				case <-wait:
 				case <-time.After(200 * time.Millisecond):
 				case <-ctx.Done():
 				}
@@ -1011,8 +1012,8 @@ func (ds *DirectSearch) fastFetchOverviews(ctx context.Context, ms *messageScann
 					r.lastData = time.Time{} // to be taken over at once
 				}
 			}
-			mu.Unlock()
 			signal()
+			mu.Unlock()
 		}
 	}
 	var wg sync.WaitGroup

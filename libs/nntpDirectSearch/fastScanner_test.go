@@ -283,6 +283,7 @@ func TestFastMessageScanner(t *testing.T) {
 			if stats.StoppedEarly != tc.wantStopped {
 				t.Fatalf("stopped early = %v, want %v (stats %+v)", stats.StoppedEarly, tc.wantStopped, stats)
 			}
+			t.Logf("XHDR articles %d, phase1 %s, phase2 %s", f.xhdrArts.Load(), stats.Phase1, stats.Phase2)
 			if a := f.xhdrArts.Load(); a > tc.wantMaxArts {
 				t.Fatalf("read %d articles via XHDR, want <= %d (stats %+v)", a, tc.wantMaxArts, stats)
 			}
