@@ -46,10 +46,14 @@ func TestHeaderIndex(t *testing.T) {
 	if err != nil || full || added != 2 {
 		t.Fatalf("added %d, full %v, err %v; want 2 names", added, full, err)
 	}
-	if got := ix.Lookup("alt.binaries.test", headerKeys("SecretName123")); !reflect.DeepEqual(got, []uint{5_000_100}) {
+	// positions are stored in steps of indexStep articles
+	near := func(got []uint, want uint) bool {
+		return len(got) == 1 && absDiffUint(got[0], want) <= indexStep
+	}
+	if got := ix.Lookup("alt.binaries.test", headerKeys("SecretName123")); !near(got, 5_000_100) {
 		t.Fatalf("lookup: %v", got)
 	}
-	if got := ix.Lookup("alt.binaries.test", headerKeys("OtherPost999")); !reflect.DeepEqual(got, []uint{19_999_999}) {
+	if got := ix.Lookup("alt.binaries.test", headerKeys("OtherPost999")); !near(got, 19_999_999) {
 		t.Fatalf("lookup across blocks: %v", got)
 	}
 	if got := ix.Lookup("alt.binaries.test", headerKeys("random00000001")); len(got) != 0 {
@@ -68,7 +72,7 @@ func TestHeaderIndex(t *testing.T) {
 
 	// limit: a full index stores nothing more
 	small := newHeaderIndex("news.example.com:563", 1)
-	small.maxBytes = 32 // two records
+	small.maxBytes = 2 * indexRecord // two records
 	c3 := newIndexCollector(small, "alt.binaries.test")
 	for i := uint(0); i < 10; i++ {
 		name := fmt.Sprintf(`"Name%04d.rar" (1/2)`, i)

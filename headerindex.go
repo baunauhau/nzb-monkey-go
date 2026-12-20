@@ -7,9 +7,12 @@ package main
 // obfuscated groups most articles carry a random subject of their own, which no header
 // search can find anyway (measured: 60-80 MB per group and year instead of tens of GB).
 //
-// Storage: <cache>/nzb-monkey-go/headers/<server>/<group>/<block>.idx, one file per 10 M
-// article numbers, records of 16 bytes (FNV-64a hash of the name, article number) sorted
-// by hash, so a lookup is a binary search per file.
+// Storage: <cache>/nzb-monkey-go/headers/<server>/<group>/<block>.ix2, one file per 10 M
+// article numbers, records of 6 bytes sorted by hash, so a lookup is a binary search per
+// file: 4 bytes of the name's FNV-64a hash and 2 bytes for the position inside the block in
+// steps of 256 articles. Both are enough: a wrong hit (another name with the same 32 bits,
+// about 0.4 % of the lookups for a year of a busy group) only costs a normal search, and the
+// scan searches millions of articles around the position anyway.
 
 import (
 	"bytes"
@@ -29,8 +32,12 @@ import (
 
 const (
 	indexBlock  = 10_000_000 // article numbers per index file
-	indexRecord = 16
+	indexRecord = 6
+	indexStep   = 256 // precision of the stored position
+	indexExt    = ".ix2"
 )
+
+func recKey(h uint64) uint32 { return uint32(h >> 32) }
 
 var (
 	quotedName  = regexp.MustCompile(`"([^"]+)"`)
@@ -142,19 +149,26 @@ func (x *headerIndex) sizeLocked() int64 {
 
 // Lookup returns every article number stored for one of the keys in the group.
 func (x *headerIndex) Lookup(group string, keys []string) []uint {
-	files, _ := filepath.Glob(filepath.Join(x.groupDir(group), "*.idx"))
+	files, _ := filepath.Glob(filepath.Join(x.groupDir(group), "*"+indexExt))
 	var out []uint
 	for _, k := range keys {
-		h := keyHash(k)
+		h := recKey(keyHash(k))
 		for _, f := range files {
-			out = append(out, lookupFile(f, h)...)
+			block, err := strconv.ParseUint(strings.TrimSuffix(filepath.Base(f), indexExt), 10, 64)
+			if err != nil {
+				continue
+			}
+			for _, off := range lookupFile(f, h) {
+				out = append(out, uint(block*indexBlock)+off*indexStep+indexStep/2)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
 
-func lookupFile(path string, h uint64) []uint {
+// lookupFile returns the stored positions (in indexStep units) of hash h.
+func lookupFile(path string, h uint32) []uint {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -166,11 +180,11 @@ func lookupFile(path string, h uint64) []uint {
 	}
 	n := int(fi.Size() / indexRecord)
 	var rec [indexRecord]byte
-	at := func(i int) (uint64, uint64, bool) {
+	at := func(i int) (uint32, uint, bool) {
 		if _, err := f.ReadAt(rec[:], int64(i)*indexRecord); err != nil {
 			return 0, 0, false
 		}
-		return binary.LittleEndian.Uint64(rec[:8]), binary.LittleEndian.Uint64(rec[8:]), true
+		return binary.LittleEndian.Uint32(rec[:4]), uint(binary.LittleEndian.Uint16(rec[4:])), true
 	}
 	i := sort.Search(n, func(i int) bool {
 		k, _, ok := at(i)
@@ -182,7 +196,7 @@ func lookupFile(path string, h uint64) []uint {
 		if !ok || k != h {
 			break
 		}
-		out = append(out, uint(a))
+		out = append(out, a)
 	}
 	return out
 }
@@ -193,13 +207,13 @@ func lookupFile(path string, h uint64) []uint {
 func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, full bool, err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	blocks := map[uint64]map[uint64]uint{}
+	blocks := map[uint64]map[uint32]uint16{}
 	for h, a := range entries {
 		b := uint64(a) / indexBlock
 		if blocks[b] == nil {
-			blocks[b] = map[uint64]uint{}
+			blocks[b] = map[uint32]uint16{}
 		}
-		blocks[b][h] = a
+		blocks[b][recKey(h)] = uint16((uint64(a) % indexBlock) / indexStep)
 	}
 	dir := x.groupDir(group)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -209,11 +223,11 @@ func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, ful
 		if x.maxBytes > 0 && x.sizeLocked() >= x.maxBytes {
 			return added, true, nil
 		}
-		path := filepath.Join(dir, strconv.FormatUint(b, 10)+".idx")
+		path := filepath.Join(dir, strconv.FormatUint(b, 10)+indexExt)
 		old, _ := os.ReadFile(path)
-		recs := map[uint64]uint{}
+		recs := map[uint32]uint16{}
 		for i := 0; i+indexRecord <= len(old); i += indexRecord {
-			recs[binary.LittleEndian.Uint64(old[i:])] = uint(binary.LittleEndian.Uint64(old[i+8:]))
+			recs[binary.LittleEndian.Uint32(old[i:])] = binary.LittleEndian.Uint16(old[i+4:])
 		}
 		n := 0
 		for h, a := range add {
@@ -225,7 +239,7 @@ func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, ful
 		if n == 0 {
 			continue
 		}
-		keys := make([]uint64, 0, len(recs))
+		keys := make([]uint32, 0, len(recs))
 		for h := range recs {
 			keys = append(keys, h)
 		}
@@ -234,8 +248,8 @@ func (x *headerIndex) Add(group string, entries map[uint64]uint) (added int, ful
 		buf.Grow(len(keys) * indexRecord)
 		var rec [indexRecord]byte
 		for _, h := range keys {
-			binary.LittleEndian.PutUint64(rec[:8], h)
-			binary.LittleEndian.PutUint64(rec[8:], uint64(recs[h]))
+			binary.LittleEndian.PutUint32(rec[:4], h)
+			binary.LittleEndian.PutUint16(rec[4:], recs[h])
 			buf.Write(rec[:])
 		}
 		tmp, err := os.CreateTemp(dir, ".tmp-*")

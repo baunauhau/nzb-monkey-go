@@ -269,7 +269,10 @@ search for one of those posts can start right at the right place.
 
 - **What is stored:** for every **base name** (the file name without `.part01.rar`,
   `.7z.001`, `.vol03+04.par2` …, and the post's own text before the file name) one article
-  number, per server and group: 16 bytes per name (a hash of the name and the number).
+  position, per server and group: **6 bytes per name**, in files sorted for a binary search
+  (4 bytes of the name's hash, 2 bytes for the position in steps of 256 articles inside a
+  file of 10 M article numbers). A wrong hit from a hash collision (about 0.4 % of the
+  lookups for a year of a busy group) only costs a normal search.
   Names seen only once are skipped: in obfuscated groups most articles carry a random
   subject of their own, which no header search can find anyway.
 - **How it is used:** before the date lookup the header from the link is looked up. On a
@@ -289,12 +292,14 @@ Measured (20 December 2026):
 |---|---|---|
 | ~137 MB post, the date in the link 38.5 h off, window ±12 h | **not found** after 169 s | **found in 4–5 s** |
 | ~107 MB post, date in the link right | 5–9 s | 4–11 s (saves the date lookup; the scan depends on the server) |
-| Filling one day of a group with 3.8 M articles/day | – | 43 s, ~51,000 names, ~0.8–1 MB |
+| Filling one day of a group with 3.8 M articles/day | – | 37–43 s, ~45,000–51,000 names, 0.27 MB |
 
 So the index pays off when the same groups are searched again in the same period, and
-above all when the date in a link is wrong or missing. Size: about 0.8–1 MB per day for a
-busy readable group (~300–370 MB per year), more than the first estimate of 60–80 MB
-because two names per post are stored and files of 16 bytes per entry.
+above all when the date in a link is wrong or missing. Size: about 0.27 MB per day for a
+busy readable group, **~100 MB per year** (a first format with 16 bytes per entry took
+~370 MB). gzip saves only 5 % more (hashes are random), delta coding of the sorted hashes
+~20–28 % at the price of the binary search; storing only the file name, without the
+post's own text, would halve it.
 
 ## Configuration
 
