@@ -155,6 +155,35 @@ in sync afterwards.
 
 Worth reporting to the provider as well: a compressed answer must contain the complete stream.
 
+**Cause found (21 December 2026): the bytes handed to the compressor are an exact multiple
+of 4,096.** The server compresses the answer in blocks of 4 KiB and finishes the stream only
+after a short last block. When the answer is an exact multiple of 4,096 bytes, the stream
+is never finished and the compressed output of the last block is lost. The server then
+considers the answer done: the next command is answered at once, the connection stays usable.
+
+- With `TERMINATOR` the compressed bytes are the lines **including** the final `.\r\n`;
+  without it, the lines **without** it (the plain `.\r\n` follows the unfinished stream).
+- The two known ranges: quiet group, `TERMINATOR`: 458,752 bytes = 112 × 4,096; busy group, plain GZIP:
+  372,739 − 3 = 372,736 = 91 × 4,096.
+- Predicted and checked: **37 of 37** ranges behave as the rule says (XHDR and XOVER, with
+  and without `TERMINATOR`, 4 KiB to 448 KiB). Ranges one article shorter or longer come
+  back complete. Uncompressed answers are never affected.
+- Smallest reproducer: 45 articles whose `XHDR Subject` answer is exactly 4,096 bytes. The
+  server sends only the 2-byte zlib header `78 01`, then nothing; a following `DATE` is
+  answered normally.
+- About 1 in 4,096 compressed answers is affected, which matches "2 of 940 chunks".
+
+**Workaround (to do in a new client):** pipeline a `DATE` after every compressed request
+also in `TERMINATOR` mode. A `111 ` line arriving while the stream is unfinished is this
+bug, recognised at once instead of after a stall timeout. Then request the missing rest.
+If nothing was decoded (the whole answer was one block), the same range would fail again:
+split it in two halves instead. The current continuation stops in that case ("no progress").
+
+**Suggested fix for the server:** after the last input block, always finish the stream
+(`deflate(..., Z_FINISH)`, or the equivalent flush and end of the gzip/zlib writer),
+whatever the size of that last block; do not make finishing depend on a block being shorter
+than the buffer.
+
 ---
 
 ## 4. `TestBasics` fails on a clean checkout (test bug)
