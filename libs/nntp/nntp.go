@@ -57,6 +57,10 @@ type Conn struct {
 	// set by Quit, possibly from another goroutine while a read is in progress: atomic
 	// (Go 1.16: no atomic.Bool)
 	closed int32
+
+	compress bool   // XFEATURE COMPRESS GZIP TERMINATOR accepted (lines.go)
+	noOver   bool   // the server rejected OVER: use XOVER directly
+	group    string // group selected by the last successful Group call
 }
 
 type deadlineConn interface {
@@ -200,7 +204,7 @@ func maybeId(cmd, id string) string {
 func newConn(c net.Conn) (res *Conn, err error) {
 	res = &Conn{
 		conn: c,
-		r:    bufio.NewReaderSize(c, 4096),
+		r:    bufio.NewReaderSize(c, 256*1024), // header scans read MBs per request
 	}
 
 	if _, err = res.r.ReadString('\n'); err != nil {
@@ -591,6 +595,7 @@ func (c *Conn) Group(group string) (number, low, high int, err error) {
 		n[i] = c
 	}
 	number, low, high = n[0], n[1], n[2]
+	c.group = group
 	return
 }
 
