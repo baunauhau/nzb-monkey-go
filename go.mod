@@ -33,3 +33,10 @@ require (
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )
+
+replace (
+	github.com/Tensai75/nntp => ./libs/nntp
+	github.com/Tensai75/nntpDirectSearch => ./libs/nntpDirectSearch
+	github.com/Tensai75/nntpPool => ./libs/nntpPool
+	github.com/Tensai75/subjectparser => ./libs/subjectparser
+)
