@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tensai75/fslock"
@@ -258,6 +259,7 @@ func searchGroups(name string) (found bool) {
 	// group with the fewest articles first; crossposts are the same articles, so a
 	// complete post ends the search
 	var plans []*groupPlan
+	var live *livePlanner
 	// header index: groups where the header was seen before are searched first, right at
 	// that position; the groups are then planned only when needed (if the post isn't at the
 	// remembered position or is incomplete), so a hit needs no date lookup at all
@@ -272,20 +274,18 @@ func searchGroups(name string) (found bool) {
 		// scan starts after one group's date lookup instead of the slowest one's
 		plans = est
 	} else if conf.Directsearch.FastScan && len(args.Groups) > 1 {
-		plans = planGroupsParallel(args.Groups)
-		sort.SliceStable(plans, func(i, j int) bool {
-			if (plans[i].err == nil) != (plans[j].err == nil) {
-				return plans[i].err == nil
-			}
-			return plans[i].size() < plans[j].size()
+		// all groups are looked up at the same time; the search starts in a group as soon
+		// as its window is known to be the smallest
+		Log.Info("Step 1/3: finding the search window in %d groups at the same time (%s to %s) ...", len(args.Groups),
+			time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
+		targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}
+		t0 := time.Now()
+		// every group may use all connections: the pool shares them, and a group that is
+		// done early leaves its connections to the others
+		conns := int(conf.Directsearch.Connections)
+		live = startLivePlanner(args.Groups, conns, func(group string, hooks nntpDirectSearch.BoundaryHooks) *groupPlan {
+			return lookupGroup(group, targets, conns, hooks, t0)
 		})
-		var order []string
-		for _, p := range plans {
-			if p.err == nil {
-				order = append(order, fmt.Sprintf("%s (%s articles)", p.group, FormatNumberWithApostrophe(p.size())))
-			}
-		}
-		Log.Info("Search order (smallest first): %s", strings.Join(order, ", "))
 	} else {
 		for _, group := range args.Groups {
 			plans = append(plans, &groupPlan{group: group, lazy: true})
@@ -293,11 +293,30 @@ func searchGroups(name string) (found bool) {
 	}
 
 	plans = append(idx, plans...)
+	if live != nil {
+		defer live.stop()
+	}
+	next := func(i int) *groupPlan {
+		if i < len(plans) {
+			return plans[i]
+		}
+		if live != nil {
+			return live.next()
+		}
+		return nil
+	}
+	more := func(i int) bool { // anything left after plan i
+		return i < len(plans)-1 || (live != nil && live.left() > 0)
+	}
 
 	// iterate over groups
 	var postSpan []int64 // earliest and latest file date of a post found incomplete: narrows the next groups
 	searched := map[string]bool{}
-	for i, plan := range plans {
+	for i := 0; ; i++ {
+		plan := next(i)
+		if plan == nil {
+			break
+		}
 		if !plan.fromIndex && searched[plan.group] {
 			continue // already found complete or partly via the header index
 		}
@@ -312,7 +331,13 @@ func searchGroups(name string) (found bool) {
 			narrowPlan(plan, postSpan)
 		}
 
+		if live != nil {
+			live.yield()
+		}
 		nzbFiles, searchInGroupError := searchInGroup(plan)
+		if live != nil {
+			live.unyield()
+		}
 		if plan.fromIndex && (searchInGroupError != nil || len(nzbFiles) == 0) {
 			Log.Info("Header index: the post is not at the remembered position in '%s' - searching normally", group)
 			continue // the group's normal plan follows
@@ -340,11 +365,11 @@ func searchGroups(name string) (found bool) {
 				complete = true
 			}
 		}
-		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && i < len(plans)-1 {
+		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && more(i) {
 			Log.Info("Complete post found in '%s': skipping the remaining groups (stop_when_complete)", group)
 			return true
 		}
-		if !complete && postSpan == nil && conf.Directsearch.FastScan && i < len(plans)-1 {
+		if !complete && postSpan == nil && conf.Directsearch.FastScan && more(i) {
 			postSpan = nzbDateSpan(nzbFiles)
 		}
 	}
@@ -419,42 +444,154 @@ func (p *groupPlan) size() uint {
 	return p.boundaries.LastMessage.MessageID - p.boundaries.FirstMessage.MessageID + 1
 }
 
-// planGroupsParallel determines the search ranges of all groups at the same time; the
-// connections are shared between the groups. Each group is selected again before it is
+// livePlanner determines the search ranges of all groups at the same time (the
+// connections are shared between the groups) and hands out the group to search next as
+// soon as its window is known to be the smallest: every group still being looked up has
+// a lower bound for its window above that size. Each group is selected again before it is
 // scanned (searchInGroup).
-func planGroupsParallel(groups []string) []*groupPlan {
-	Log.Info("Step 1/3: finding the search window in %d groups at the same time (%s to %s) ...", len(groups),
-		time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
-	// every group may use all connections: the pool shares them, and a group that is done
-	// early leaves its connections to the others
-	conns := int(conf.Directsearch.Connections)
-	targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}
-	plans := make([]*groupPlan, len(groups))
-	t0 := time.Now()
-	var wg sync.WaitGroup
-	for i, group := range groups {
-		wg.Go(func() {
-			p := &groupPlan{group: group}
-			plans[i] = p
-			res, _, _, err := directSearch.FastBoundariesInGroup(group, targets, boundaryTolerance(), conns, nil)
-			if err != nil {
-				p.err = fmt.Errorf("failed to determine the search range in group '%s': %v", group, err)
-				return
-			}
-			p.boundaries.FirstMessage = res[0].Low
-			p.boundaries.LastMessage = res[1].High
-			if p.boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
-				p.boundaries.LastMessage.Date = time.Now()
-			}
-			p.center = res[2].Low.MessageID
-			Log.Info("  %s: %s (%s articles, %s)", group, describeBoundary(res[2]),
-				FormatNumberWithApostrophe(p.size()), time.Since(t0).Round(100*time.Millisecond))
-			Log.Debug("Range in '%s': %s to %s", group,
-				FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID))
-		})
+type livePlanner struct {
+	mu      sync.Mutex
+	pending map[string]bool
+	lower   map[string]uint // lower bound of the window of a group still being looked up
+	ready   []*groupPlan
+	changed chan struct{}
+	cap     atomic.Int32 // connections per lookup while a search runs (0 = all)
+	conns   int
+	done    chan struct{}
+}
+
+// startLivePlanner starts lookup for every group.
+func startLivePlanner(groups []string, conns int, lookup func(group string, hooks nntpDirectSearch.BoundaryHooks) *groupPlan) *livePlanner {
+	lp := &livePlanner{pending: map[string]bool{}, lower: map[string]uint{}, changed: make(chan struct{}, 1),
+		conns: conns, done: make(chan struct{})}
+	for _, g := range groups {
+		lp.pending[g] = true
 	}
-	wg.Wait()
-	return plans
+	for _, group := range groups {
+		go func() {
+			hooks := nntpDirectSearch.BoundaryHooks{Cap: &lp.cap, Window: func(min, _ uint) {
+				lp.mu.Lock()
+				lp.lower[group] = min
+				lp.mu.Unlock()
+				lp.signal()
+			}}
+			p := lookup(group, hooks)
+			lp.mu.Lock()
+			delete(lp.pending, group)
+			lp.ready = append(lp.ready, p)
+			lp.mu.Unlock()
+			lp.signal()
+		}()
+	}
+	return lp
+}
+
+func (lp *livePlanner) signal() {
+	select {
+	case lp.changed <- struct{}{}:
+	default:
+	}
+}
+
+// next returns the group to search next (nil when all are done): the ready group with the
+// smallest window once every group still being looked up is known to be larger; groups
+// whose lookup failed come last.
+func (lp *livePlanner) next() *groupPlan {
+	for {
+		lp.mu.Lock()
+		if len(lp.ready) == 0 && len(lp.pending) == 0 {
+			lp.mu.Unlock()
+			return nil
+		}
+		bi := -1
+		for i, r := range lp.ready {
+			if r.err == nil && (bi < 0 || r.size() < lp.ready[bi].size()) {
+				bi = i
+			}
+		}
+		if bi < 0 && len(lp.pending) == 0 {
+			bi = 0 // only failed lookups are left: report them
+		}
+		if bi >= 0 {
+			best := lp.ready[bi]
+			ok := true
+			for g := range lp.pending {
+				if lp.lower[g] <= best.size() {
+					ok = false
+				}
+			}
+			if ok || best.err != nil {
+				lp.ready = append(lp.ready[:bi], lp.ready[bi+1:]...)
+				pending := len(lp.pending)
+				lp.mu.Unlock()
+				if best.err == nil {
+					if pending > 0 {
+						Log.Info("Search order: '%s' next (%s articles); %d more still being looked up, all larger",
+							best.group, FormatNumberWithApostrophe(best.size()), pending)
+					} else {
+						Log.Info("Search order: '%s' next (%s articles)", best.group, FormatNumberWithApostrophe(best.size()))
+					}
+				}
+				return best
+			}
+		}
+		lp.mu.Unlock()
+		select {
+		case <-lp.changed:
+		case <-lp.done:
+			return nil
+		}
+	}
+}
+
+// left counts the groups not handed out yet.
+func (lp *livePlanner) left() int {
+	lp.mu.Lock()
+	defer lp.mu.Unlock()
+	return len(lp.ready) + len(lp.pending)
+}
+
+// yield: while a group is searched, the lookups still running use fewer connections (at
+// least 4 each); unyield gives them all again.
+func (lp *livePlanner) yield() {
+	lp.mu.Lock()
+	pending := len(lp.pending)
+	lp.mu.Unlock()
+	if pending > 0 {
+		lp.cap.Store(int32(max(4, lp.conns/4/pending)))
+	}
+}
+
+func (lp *livePlanner) unyield() { lp.cap.Store(0) }
+
+// stop ends waiting in next (the lookups still running finish on their own).
+func (lp *livePlanner) stop() {
+	select {
+	case <-lp.done:
+	default:
+		close(lp.done)
+	}
+}
+
+// lookupGroup looks up the search range of one group.
+func lookupGroup(group string, targets []time.Time, conns int, hooks nntpDirectSearch.BoundaryHooks, t0 time.Time) *groupPlan {
+	p := &groupPlan{group: group}
+	res, _, _, err := directSearch.FastBoundariesInGroupWith(group, targets, boundaryTolerance(), conns, hooks)
+	if err != nil {
+		p.err = fmt.Errorf("failed to determine the search range in group '%s': %v", group, err)
+		return p
+	}
+	p.boundaries.FirstMessage = res[0].Low
+	p.boundaries.LastMessage = res[1].High
+	if p.boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
+		p.boundaries.LastMessage.Date = time.Now()
+	}
+	p.center = res[2].Low.MessageID
+	Log.Info("  %s: %s (%s articles, %s)", group, describeBoundary(res[2]),
+		FormatNumberWithApostrophe(p.size()), time.Since(t0).Round(100*time.Millisecond))
+	Log.Debug("Range in '%s': %s to %s", group,
+		FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID))
+	return p
 }
 
 // narrowSpanMargin: crossposts carry the same articles at the same time; searching the other
