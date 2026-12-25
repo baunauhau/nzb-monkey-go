@@ -13,6 +13,7 @@ All measurements: a large European provider, 40 connections, December 2026.
 | 4 | nntp `nntp_test.go` | `TestBasics` fails | test bug |
 | 5 | nntp / nntpPool / nntpDirectSearch | 3 extra round trips per overview request | performance |
 | 6 | nntpDirectSearch `MessageScanner` | full XOVER, no compression, no early stop | performance |
+| 7 | nzb-monkey-go `http.go` | 30 s for a whole NZB download | bug |
 
 ---
 
@@ -90,6 +91,23 @@ nntpDirectSearch.(*DirectSearch).boundariesScannerOverview.func1 (boundariesScan
 
 Fix in the fork: the timeout path calls `Abort()` under a mutex, and each reader goroutine
 closes its own connection after an error.
+
+**Seen crashing again (25 December 2026), in `Quit` itself.** Upstream crashed on a 16 GB
+post after 203 s, while switching to the second group:
+
+```
+panic: runtime error: slice bounds out of range [:4453] with capacity 4096
+bufio.(*Reader).ReadSlice … bufio.(*Reader).ReadString
+nntp.(*Conn).cmd … nntp.(*Conn).Quit (nntp.go:711)
+created by nntpPool.(*NNTPConn).Close (nntpPool.go:452)
+```
+
+`Quit` runs in its own goroutine (`go c.Conn.Quit()`) and reads the QUIT answer with the
+connection's `bufio.Reader`, while another goroutine may still read on it. Fix in the fork
+(`a4a3ce6`): `Quit` never reads. It marks the connection closed (atomic flag, so later
+commands fail), writes `QUIT` with a 2 s write deadline and closes the socket, which ends
+any read still in progress with an error. A test runs `Quit` during a blocked read under
+the race detector (`quit_test.go`); the old `Quit` fails it with `DATA RACE`.
 
 ## 3. A provider truncates some compressed XHDR/XOVER answers (server bug)
 
@@ -193,8 +211,8 @@ than the buffer.
 nntp_test.go:178: Quit shouldn't error: EOF
 ```
 The test's fake connection ends before the QUIT answer, so `Quit` returns `EOF`. Either the
-fake should answer `205`, or the test should accept `io.EOF` from `Quit`. Not fixed in the
-fork; the test still fails the same way.
+fake should answer `205`, or the test should accept `io.EOF` from `Quit`. In the fork the
+test passes since `Quit` no longer waits for the answer (see 2).
 
 ---
 
@@ -233,9 +251,11 @@ untouched and selectable via `fast_scan = false`. Same search as the baseline
 How:
 - `XHDR Subject` instead of `XOVER` (~80 instead of ~270 bytes per article),
   gzip-compressed (with the workaround from 3);
-- start at the article of the provided date (found by `FastBoundaries`: parallel `XHDR
-  Date` probes on separate connections, galloping from the newest article, median of 20
-  dates per probe) and scan outward;
+- start at the article of the provided date (found by `FastBoundaries`: `XHDR Date`
+  probes of one article each on separate connections, without rounds: each answer places
+  the next probe at once, galloping from the newest article first, then interpolating;
+  the ends of every bracket are checked with the median of 5 dates; a probe slower than
+  1.5 s gets a second copy) and scan outward;
 - stop once the hits form a complete post (`[f/F]`, `(p/P)` via subjectparser);
 - 5,000-article chunks, 2 pipelined requests per connection; a chunk that hangs on the
   server for more than 4 s is requested again before any new chunk, and the first answer
@@ -244,3 +264,19 @@ How:
   `lineScanner`.
 
 Config (`[DIRECTSEARCH]`, all default on): `compression`, `fast_scan`, `stop_when_complete`.
+
+---
+
+## 7. A whole NZB download gets 30 s (bug)
+
+**File:** `http.go`, `defaultClient = &http.Client{Timeout: 30 * time.Second}`.
+
+**Symptom:** a search engine finds the post, but downloading its NZB fails with
+`context deadline exceeded (Client.Timeout exceeded while awaiting headers)` or `... while
+reading body` on a slow or busy line, and the (much slower) direct search runs instead.
+`http.Client.Timeout` covers the whole request including reading the body, and a large
+NZB (tens of MB for a 100 GB post) can take longer than 30 s although data keeps arriving.
+
+**Fix in the fork** (`057873e`): no limit on the whole request but on silence: 30 s until
+the answer starts, 30 s without data while it arrives (the timer restarts with every read),
+10 minutes in total. Requests to targets with their own configured timeout keep it.
