@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,7 +54,6 @@ type Conn struct {
 	conn  io.WriteCloser
 	r     *bufio.Reader
 	br    *bodyReader
-	close bool
 	fast  *fastState // compression / XOVER fallback state (fastread.go)
 	// set by Abort from another goroutine; read with atomic (Go 1.16: no atomic.Bool)
 	aborted int32
@@ -287,9 +287,6 @@ func (c *Conn) Authenticate(username, password string) error {
 // response line must match it. 1 digit expectCodes only check the first
 // digit of the status code, etc.
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
-	if c.close {
-		return 0, "", ProtocolError("connection closed")
-	}
 	if c.Aborted() {
 		return 0, "", ProtocolError("connection aborted")
 	}
@@ -747,16 +744,30 @@ func (c *Conn) IHave(a *Article) error {
 }
 
 // Quit sends the QUIT command and closes the connection to the server.
+//
+// It may run while another goroutine is still reading an answer on this connection (the
+// pool closes connections in the background, and a hedged request may be abandoned in
+// the middle of an answer). So it never reads from the connection and touches no state
+// but the atomic aborted flag: it writes QUIT without waiting for the answer and closes
+// the socket, which ends any read still in progress with an error. Reading the answer
+// here used the same buffered reader as that read and could crash the program with
+// "slice bounds out of range".
 func (c *Conn) Quit() error {
-	c.r.Discard(c.r.Buffered())
-	if c.fast != nil {
-		c.fast.sentinels = 0 // their answers may just have been discarded
+	if !atomic.CompareAndSwapInt32(&c.aborted, 0, 1) {
+		return nil // already aborted or closed
 	}
-	_, _, err := c.cmd(0, "QUIT")
-	c.conn.Close()
-	c.close = true
+	if d, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		d.SetWriteDeadline(time.Now().Add(quitWriteTimeout))
+	}
+	_, err := io.WriteString(c.conn, "QUIT\r\n")
+	if cerr := c.conn.Close(); err == nil {
+		err = cerr
+	}
 	return err
 }
+
+// quitWriteTimeout bounds how long Quit may block on a connection whose send buffer is full.
+const quitWriteTimeout = 2 * time.Second
 
 // Functions after this point are mostly copy-pasted from http
 // (though with some modifications). They should be factored out to

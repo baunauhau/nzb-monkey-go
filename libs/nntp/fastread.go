@@ -491,8 +491,8 @@ func (c *Conn) readStatus() (code uint, line string, err error) {
 // A server error for one range is returned after all answers have been read, so the
 // connection stays in sync.
 func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rangeIndex, number int, value []byte) error) error {
-	if c.close {
-		return ProtocolError("connection closed")
+	if c.Aborted() {
+		return ProtocolError("connection aborted")
 	}
 	if c.br != nil {
 		if err := c.br.discard(); err != nil {
