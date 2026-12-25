@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,11 +22,8 @@ import (
 )
 
 var directSearch *nntpDirectSearch.DirectSearch
-var err error
 var startDate int64
 var endDate int64
-var totalPeakMessagesPerSecond uint64
-var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
 var dateCache *fileDateCache // nil when disabled
 
@@ -172,6 +170,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	// initialize direct search
 	directSearchCtx, directSearchCtxCancel := context.WithCancel(context.Background())
 	defer directSearchCtxCancel()
+	var err error
 	directSearch, err = nntpDirectSearch.New(pool, directSearchCtx)
 	if err != nil {
 		return err
@@ -184,7 +183,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		// window edges and the scan start need no more precision than one scan chunk
 		FastBoundariesMinSpan: 5000,
 	}
-	err := directSearch.SetConfig(directSearchConfig)
+	err = directSearch.SetConfig(directSearchConfig)
 	if err != nil {
 		return fmt.Errorf("failed to set direct search config: %v", err)
 	}
@@ -797,11 +796,14 @@ func searchInGroup(plan *groupPlan) ([]*nzbparser.Nzb, error) {
 	// get lines read
 	linesRead := directSearch.GetLinesRead()
 	formattedLinesRead := FormatNumberWithApostrophe(uint(linesRead))
-	// calculate average messages per second
-	averageMessagesPerSecond := uint64((float64(linesRead) / float64(duration.Milliseconds()) * 1000))
+	// calculate average rates (none for a scan shorter than 1 ms)
+	var averageMessagesPerSecond, averageBytesPerSecond uint64
+	if ms := duration.Milliseconds(); ms > 0 {
+		averageMessagesPerSecond = uint64(float64(linesRead) / float64(ms) * 1000)
+		averageBytesPerSecond = uint64(float64(directSearch.GetBytesRead()) / float64(ms) * 1000)
+	}
 	formattedAverageMessagesPerSecond := FormatNumberWithApostrophe(uint(averageMessagesPerSecond))
 	// calculate average Mbit/s
-	averageBytesPerSecond := uint64((float64(directSearch.GetBytesRead()) / float64(duration.Milliseconds())) * 1000)
 	averageMbitPerSecond := float64(averageBytesPerSecond) * 8 / 1000000
 	// calculate peake messages per second
 	var formatedPeakMessagesPerSecond string
@@ -885,6 +887,7 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 
 	// scan for header
 	var nzbFiles []*nzbparser.Nzb
+	var err error
 	// the provided date lies between start and end date: interpolate its article number
 	// and scan outward from there
 	center := fastCenter
@@ -1073,15 +1076,9 @@ func measurePeakRates(ctx context.Context, ticker *time.Ticker, peakMessagesPerS
 			bytesThisSecond := currentBytes - lastBytes
 			if messagesThisSecond > *peakMessagesPerSecond {
 				*peakMessagesPerSecond = messagesThisSecond
-				if totalPeakMessagesPerSecond < *peakMessagesPerSecond {
-					totalPeakMessagesPerSecond = *peakMessagesPerSecond
-				}
 			}
 			if bytesThisSecond > *peakBytesPerSecond {
 				*peakBytesPerSecond = bytesThisSecond
-				if totalPeakBytesPerSecond < *peakBytesPerSecond {
-					totalPeakBytesPerSecond = *peakBytesPerSecond
-				}
 			}
 			lastMessages = currentMessages
 			lastBytes = currentBytes
@@ -1089,8 +1086,17 @@ func measurePeakRates(ctx context.Context, ticker *time.Ticker, peakMessagesPerS
 	}
 }
 
+// lockFileName contains the user id: in a temp dir shared by all users (Linux /tmp) a
+// lock file made by one user can be neither locked nor removed by another.
+func lockFileName() string {
+	if u, err := user.Current(); err == nil && u.Uid != "" {
+		return fmt.Sprintf("directSearch-%s.lock", u.Uid)
+	}
+	return "directSearch.lock"
+}
+
 func acquireLock() (*fslock.Lock, error) {
-	lockFilePath := filepath.Join(tempPath, "directSearch.lock")
+	lockFilePath := filepath.Join(tempPath, lockFileName())
 	lock := fslock.New(lockFilePath)
 	err := lock.TryLock()
 	if err == nil {
