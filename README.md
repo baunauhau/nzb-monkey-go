@@ -50,6 +50,11 @@ The main tricks:
   [docs/ideas.md](docs/ideas.md)
 - Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
 
+Branches: this one is the full turbo search. `turbo-minimal` carries only the core
+speed-ups as a small series of commits on current upstream, for merging into other forks
+(about 1,500 instead of 4,900 lines; see `docs/turbo-minimal.md` there). `turbo-history`
+keeps the way here, with the classic scanners side by side.
+
 Ideas and code from this fork are free to be taken over upstream or into other forks.
 Feedback via issues is welcome.
 
