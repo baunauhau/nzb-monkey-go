@@ -24,7 +24,6 @@ var directSearch *nntpDirectSearch.DirectSearch
 var err error
 var startDate int64
 var endDate int64
-var searchInGroupError error
 var totalPeakMessagesPerSecond uint64
 var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
@@ -289,6 +288,7 @@ func searchGroups(name string) (found bool) {
 	// iterate over groups
 	var postSpan []int64 // earliest and latest file date of a post found incomplete: narrows the next groups
 	searched := map[string]bool{}
+	groupSearched := false // a group was searched without an error (first_group_only)
 	for i := 0; ; i++ {
 		plan := next(i)
 		if plan == nil {
@@ -298,12 +298,13 @@ func searchGroups(name string) (found bool) {
 			continue // already found complete or partly via the header index
 		}
 		group := plan.group
-		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {
+		// first_group_only: stop after the first group that was searched without an error
+		// (a miss at the remembered index position does not count, its normal plan follows)
+		if conf.Directsearch.FirstGroupOnly && groupSearched {
 			Log.Info("Skipping other groups based on config settings.")
 			return found
 		}
 		Log.Info("Step 2/3: searching for the header in '%s' ...", group)
-		searchInGroupError = nil
 		if postSpan != nil {
 			narrowPlan(plan, postSpan)
 		}
@@ -320,6 +321,9 @@ func searchGroups(name string) (found bool) {
 			continue // the group's normal plan follows
 		}
 		searched[group] = true
+		if searchInGroupError == nil {
+			groupSearched = true
+		}
 		if searchInGroupError != nil {
 			Log.Error(searchInGroupError.Error())
 			continue
