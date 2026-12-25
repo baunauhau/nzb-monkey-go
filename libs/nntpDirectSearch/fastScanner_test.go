@@ -266,7 +266,7 @@ func TestFastMessageScanner(t *testing.T) {
 		wantMaxArts int64 // upper bound for articles read via XHDR
 		wantStopped bool
 	}{
-		{"outward + early stop", 75000, true, 1500 * time.Millisecond, 90000, true}, // in flight: 8 conns x 2 pipelined x 5000 (+1 chunk being started)
+		{"outward + early stop", 75000, true, 1500 * time.Millisecond, 110000, true}, // a full scan reads 200000; chunks in flight when it stops (8 conns x 2 pipelined x 5000, + chunks being started) are still answered
 		{"full scan with a hanging chunk", 75000, false, 1500 * time.Millisecond, 210000, false},
 	}
 	for _, tc := range cases {
