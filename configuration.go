@@ -108,7 +108,6 @@ type DirectSearch struct {
 	Compression                bool   `ini:"compression"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
 	NoDateHours                int    `ini:"no_date_hours"`
-	Probing                    bool   `ini:"probing"`
 	ProbeConnections           int    `ini:"probe_connections"`
 	ProbeDelay                 int    `ini:"probe_delay"`
 	DateCache                  bool   `ini:"date_cache"`
@@ -153,7 +152,6 @@ func loadConfig() {
 			Compression:                true,
 			StopWhenComplete:           true,
 			NoDateHours:                72,
-			Probing:                    true,
 			DateCache:                  true,
 			HeaderIndex:                true,
 			HeaderIndexMaxMB:           500,

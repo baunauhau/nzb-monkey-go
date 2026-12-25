@@ -43,10 +43,12 @@ const indexWindow = 3_000_000
 var noDateWindow bool // no date in the link: window = the last no_date_hours
 
 // probeSpacing: grid spacing for battleship probing, ~5 minutes of the group's volume
-// (large posts span at least that). 0 = no probing (disabled, or the range is small enough
-// that the regular scan is faster).
+// (large posts span at least that): some connections read small samples on that grid
+// around the provided date while the others scan, so large posts are hit early and the
+// scan jumps there. 0 = no probing (the range is small enough that the regular scan is
+// faster).
 func probeSpacing(rangeSize uint) uint {
-	if !conf.Directsearch.Probing || groupRate <= 0 || rangeSize < 250000 {
+	if groupRate <= 0 || rangeSize < 250000 {
 		return 0
 	}
 	return max(uint(groupRate*300), 20000)

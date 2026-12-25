@@ -185,11 +185,8 @@ stop_when_complete = true
 # without input the search goes backwards from now over this many hours
 # (default = 72; the scan stops at the first complete hit, so recent posts are found fast)
 no_date_hours = 72
-# "Battleship" probing - some connections read small samples on a grid around
-# the provided date while the others scan; large posts are hit early and the scan jumps
-# there (default = true)
-probing = true
-# Connections probing the coarse grid first (default = 0 = all connections); afterwards
+# "Battleship" probing (large ranges): connections probing a coarse grid around the
+# provided date first (default = 0 = all connections); afterwards
 # 20% (at least 4) go on probing finer grids while the others scan
 probe_connections = 0
 # Seconds without a hit before probing starts (default = 0 = probe at once, in parallel)
