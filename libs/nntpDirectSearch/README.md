@@ -1,170 +1,124 @@
 # nntpDirectSearch
 
-A high-performance Go library for efficient NNTP (Network News Transfer Protocol) group scanning and searching. It provides utilities to locate message boundaries by date and build NZB files from message subject parsing and matching using concurrent workers and connection pooling.
+A Go library to find a post on an NNTP server and build its NZB from the article headers.
+It turns dates into article numbers, scans the subjects outward from the article of a
+given date, stops at the first complete post and fetches the full overview lines only for
+the articles of that post.
+
+This is the turbo version used by the nzb-monkey-go fork; how and why it works this way is
+described in [docs/turbo.md](../../docs/turbo.md) and [docs/ideas.md](../../docs/ideas.md).
 
 ## Features
 
-- **Concurrent Message Scanning**: Uses multiple concurrent workers to efficiently scan large NNTP groups
-- **Connection Pooling**: Manages a shared pool of NNTP connections for optimal resource utilization
-- **Date-Based Boundary Detection**: Find the first and last messages within a specific date range using binary search over overview windows
-- **NZB FIle Generation**: Build NZB files from message subject parsing and matching
-- **Progress Tracking**: Built-in metrics for monitoring lines read and bytes processed
-- **Configurable Timeouts & Retries**: Tune overview request timeouts and retry strategies
-- **Context Support**: Full support for cancellable operations via Go contexts
-- **Debug Logging**: Non-blocking debug logging via a buffered channel
-
-## Installation
-
-```bash
-go get github.com/Tensai75/nntpDirectSearch
-```
+- **Date → article number** (`FastBoundaries`): every connection probes one article date at
+  a time, each answer places the next probe; bracket ends are checked with the median of
+  5 dates. Slow probes are sent again on another connection.
+- **Subject scan** (`FastMessageScanner`): `XHDR Subject` in chunks of 5,000 articles,
+  gzip-compressed where the server supports it, ordered by distance to a start article,
+  with probing on a grid for large posts, hedging of slow chunks and an early stop.
+- **Overviews only for the hits**, read in parallel; a straggling range is taken over from
+  its last line by an idle connection.
+- **Header normalisation** (`NormalizeHeader`): ASCII lower case, non-ASCII bytes dropped,
+  whitespace collapsed, so mangled umlauts and dashes still match.
+- **Date cache** (`SetDateCache`, `BuildDateCache`): optional storage of article dates
+  between searches.
+- **Progress counters, events and stats**, cancellable via a context, non-blocking debug
+  log channel.
 
 ## Dependencies
 
-This library requires:
-
-- `github.com/Tensai75/nntpPool` - NNTP connection pooling
-- `github.com/Tensai75/nntp` - NNTP protocol implementation
-- `github.com/Tensai75/nzbparser` - NZB file parsing and generation
-- `github.com/Tensai75/subjectparser` - Subject line parsing for NZB metadata
+- `github.com/Tensai75/nntpPool` - NNTP connection pool
+- `github.com/Tensai75/nntp` - NNTP protocol (with `XHDR`/`XOVER` compression)
+- `github.com/Tensai75/nzbparser` - NZB generation
+- `github.com/Tensai75/subjectparser` - file and segment counters in subjects
 
 ## Usage
 
-### Basic Setup
-
 ```go
-package main
-
-import (
-	"context"
-	"log"
-	"time"
-
-	"github.com/Tensai75/nntpDirectSearch"
-	"github.com/Tensai75/nntpPool"
-)
-
-func main() {
-	// Create a connection pool
-	pool := nntpPool.NewPool("news.server.com:119", 10, time.Minute)
-
-	// Create a DirectSearch instance
-	ds, err := nntpDirectSearch.New(pool, context.Background())
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Optionally configure scanning behavior
-	config := nntpDirectSearch.DirectSearchConfig{
-		Connections:                20,    // Number of concurrent connections
-		Step:                       20000, // MessageScanner range step size
-		OverviewTimeout:            5,     // Timeout in seconds
-		OverviewRetries:            3,     // Number of retries
-		BoundariesScannerStep:      1000,  // Overview window size used by BoundariesScanner
-		BoundariesScannerTolerance: 15,    // Date tolerance in seconds for boundary convergence
-	}
-	if err := ds.SetConfig(config); err != nil {
-		log.Fatal(err)
-	}
-
-	// Select a newsgroup
-	if err := ds.SwitchToGroup("alt.binaries.example"); err != nil {
-		log.Fatal(err)
-	}
-
-	// Read debug logs (optional)
-	go func() {
-		for msg := range ds.Log {
-			log.Println("[DEBUG]", msg)
-		}
-	}()
-
-	// Use the scanners...
-}
-```
-
-### Finding Message Boundaries by Date
-
-Use `BoundariesScanner` to locate the first and last messages within a specific date range:
-
-`BoundariesScanner` does not compare only single-message timestamps. It fetches overview windows and uses the **median timestamp** of each window as the representative "average" date while converging on first/last boundaries.
-
-Using a median over a window is more robust than using a single article date, because occasional outlier timestamps do not significantly skew the boundary decision.
-
-```go
-startDate := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-endDate := time.Date(2024, 1, 31, 23, 59, 59, 0, time.UTC)
-
-// Progress callback (optional)
-iteration := 0
-progressFunc := func() {
-	log.Printf("Progress: %d/%d iterations\n",
-		iteration++,
-		ds.MaxBoundariesScannerIterations)
-}
-
-result, err := ds.BoundariesScanner(startDate, endDate, progressFunc)
+pool, err := nntpPool.New(&nntpPool.Config{
+	Host: "news.example.com", Port: 563, SSL: true, User: user, Pass: pass,
+	MaxConns: 20, Compression: true, // compression is used only if the server offers it
+}, 0)
 if err != nil {
 	log.Fatal(err)
 }
-
-log.Printf("First message: ID=%d, Date=%v\n",
-	result.FirstMessage.MessageID,
-	result.FirstMessage.Date)
-log.Printf("Last message: ID=%d, Date=%v\n",
-	result.LastMessage.MessageID,
-	result.LastMessage.Date)
-```
-
-### Scanning Messages for Content
-
-Use `MessageScanner` to search for messages containing a specific header and build NZB files:
-
-```go
-// Scan messages from 100000 to 200000 for header "Subject:"
-linesToRead := 20000 - 10000 + 1
-progressFunc := func() {
-	linesRead := ds.GetLinesRead()
-	bytesRead := ds.GetBytesRead()
-	log.Printf("Scanned: %d/%d lines, %d bytes\n", linesRead, linesToRead, bytesRead)
-}
-
-nzbResults, err := ds.MessageScanner("Subject:", 100000, 200000, progressFunc)
+ds, err := nntpDirectSearch.New(pool, ctx)
 if err != nil {
 	log.Fatal(err)
 }
-
-for _, nzb := range nzbResults {
-	log.Printf("Found NZB: %s\n", nzb.Head)
+err = ds.SetConfig(nntpDirectSearch.DirectSearchConfig{
+	Connections:                20,
+	OverviewTimeout:            5,    // seconds
+	OverviewRetries:            3,    // a chunk is given up after this many failures
+	BoundariesScannerTolerance: 15,   // seconds: a date bracket this narrow counts as found
+	FastBoundariesMinSpan:      5000, // or one this many articles wide (0 = tolerance only)
+})
+go func() {
+	for msg := range ds.Log {
+		log.Println("[DEBUG]", msg)
+	}
+}()
+if err := ds.SwitchToGroup("alt.binaries.example"); err != nil {
+	log.Fatal(err)
 }
 ```
 
-## Configuration
-
-The `DirectSearchConfig` struct controls scanning behavior:
+### Search window: dates to article numbers
 
 ```go
-type DirectSearchConfig struct {
-	Connections                uint // Concurrent connections (must be > 0)
-	Step                       uint // MessageScanner range step size (must be > 0)
-	OverviewTimeout            uint // Overview request timeout in seconds (must be > 0)
-	OverviewRetries            uint // Number of retries (must be > 0)
-	BoundariesScannerStep      uint // Overview window size for BoundariesScanner (must be > 0)
-	BoundariesScannerTolerance uint // Date tolerance in seconds for BoundariesScanner (must be > 0)
+posted := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+targets := []time.Time{posted.Add(-72 * time.Hour), posted, posted.Add(72 * time.Hour)}
+res, err := ds.FastBoundaries(targets, 15*time.Second, nil)
+// res[i].Low / res[i].High: the last article before and the first after targets[i]
+first, center, last := res[0].Low.MessageID, res[1].Low.MessageID, res[2].High.MessageID
+```
+
+`FastBoundariesInGroupWith(group, targets, tolerance, conns, hooks)` does the same in a given
+group with a share of the connections, so several groups can be looked up at the same time.
+`BoundaryHooks.Window` reports bounds of the window size as they narrow,
+`BoundaryHooks.Cap` lowers the connections while the lookup runs.
+
+### Finding the post
+
+```go
+nzbs, err := ds.FastMessageScanner("Some.Post.Name", first, last, nntpDirectSearch.FastScanOptions{
+	Center:           center,
+	StopWhenComplete: true,
+	ProbeSpacing:     20000, // about 5 minutes of the group's volume; 0 = no probing
+	Stats:            func(s nntpDirectSearch.FastScanStats) { log.Printf("%+v", s) },
+}, nil)
+for _, nzb := range nzbs {
+	log.Printf("found %d files", len(nzb.Files))
 }
 ```
 
-All fields are required and must be greater than zero. Validation errors are returned via `SetConfig()`.
+All options and their defaults are documented on `FastScanOptions` in `fastScanner.go`.
 
-## Error Handling
+### Date cache
 
-Common error scenarios:
+```go
+ds.SetDateCache(myCache) // implements Points(group) and Add(group, points), safe for concurrent use
+_, err = ds.BuildDateCache("alt.binaries.example", nntpDirectSearch.DateCacheBuildOptions{})
+```
 
-- `ErrNoGroupSelected` - A scan was attempted without selecting a group first
-- `ErrGroupHasNoArticles` - The selected group contains no usable articles
-- `ErrInvalidMessageRange` - Invalid message range (e.g. start/end is 0, or start > end)
-- `ErrInvalidDateRange` - Start date is after end date
-- `ErrNoMessageFoundAfterStartDate` - No messages exist on or after the start date
-- `ErrNoMessageFoundBeforeEndDate` - No messages exist on or before the end date
-- `ErrFirstMessageInGroupIsAfterEndDate` - Group's first-message median is after search end date
-- `ErrLastMessageInGroupIsBeforeStartDate` - Group's last-message median is before search start date
+Cached points only decide where the first probes go; every point a result relies on is
+read from the server again.
+
+## Errors
+
+- `ErrNoGroupSelected` - a scan without `SwitchToGroup` first
+- `ErrGroupHasNoArticles` - the group has no usable articles
+- `ErrInvalidMessageRange` - start or end is 0, or start > end
+- `ErrNoDates` - no article date could be read
+- `ErrMessageScannerCancelled` - the context was cancelled
+- `ErrRetrievingMessageOverview(first, last, err)` - more than half the chunks failed, or the
+  overviews of a range could not be read
+
+## Tests
+
+```bash
+GOFLAGS=-mod=mod go test -race ./...
+```
+
+The tests run against an in-process fake NNTP server that can delay, stall, cut off or
+fail given requests, skew dates and refuse compression.
