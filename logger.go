@@ -2,14 +2,17 @@ package main
 
 import (
 	"fmt"
+	"html"
 	"log"
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/acarl005/stripansi"
 	"github.com/fatih/color"
+	"github.com/nilsocket/svach"
 )
 
 type Logger struct {
@@ -110,22 +113,43 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 }
 
-// maskSecrets hides the extraction password (plain and URL-encoded, e.g. inside the
-// NZBLNK URI or the NZB file name) in the log file. The console still shows it.
+// maskSecrets hides the extraction password and a title of its own (plain and encoded,
+// e.g. inside the NZBLNK URI or the NZB file name) in the log file: header, groups and
+// date are all a report needs. A title within the header adds nothing and stays. The
+// console still shows both.
 func maskSecrets(text string) string {
-	// p= of any NZBLNK URI, however it is encoded
-	text = nzblnkPassword.ReplaceAllString(text, "${1}***")
-	pw := args.Password
-	if len(pw) < 3 {
-		return text
-	}
-	for _, v := range []string{pw, url.QueryEscape(pw), url.PathEscape(pw), strings.ReplaceAll(url.QueryEscape(pw), "+", "%20")} {
-		text = strings.ReplaceAll(text, v, "***")
+	// p= and t= of any NZBLNK URI, however they are encoded
+	text = nzblnkSecret.ReplaceAllString(text, "${1}***")
+	for _, s := range secretValues() {
+		text = strings.ReplaceAll(text, s, "***")
 	}
 	return text
 }
 
-var nzblnkPassword = regexp.MustCompile(`(nzblnk:[^\s]*?[?&]p=)[^&\s]*`)
+// secretValues: the password and a private title, in all forms a log line may carry them.
+func secretValues() []string {
+	var out []string
+	sanitize, _ := svach.WithOpts("", 255) // as the NZB file name is built
+	add := func(v string) {
+		if len(v) < 3 {
+			return // shorter values would mask ordinary text
+		}
+		for _, f := range []string{v, url.QueryEscape(v), url.PathEscape(v), strings.ReplaceAll(url.QueryEscape(v), "+", "%20"),
+			html.EscapeString(v), sanitize.Name(v)} {
+			if len(f) >= 3 {
+				out = append(out, f)
+			}
+		}
+	}
+	add(args.Password)
+	if args.Title != "" && !strings.Contains(args.Header, args.Title) {
+		add(args.Title)
+	}
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) }) // longest first
+	return out
+}
+
+var nzblnkSecret = regexp.MustCompile(`(nzblnk:[^\s]*?[?&][pt]=)[^&\s]*`)
 
 func initLogger(file string) {
 	var err error

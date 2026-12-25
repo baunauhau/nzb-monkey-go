@@ -220,8 +220,10 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
   approximate date (5 s timeout). Without input, it searches backwards from now over
   `no_date_hours`.
 - **Nothing found:** you are asked (30 s) whether to widen the window.
-- **Logs:** the extraction password from the NZBLNK is masked in logs. `NZB_MONKEY_LOG`
-  sets a per-run log file.
+- **Logs:** the extraction password and a title of its own (`t=`) from the NZBLNK are
+  masked in logs, also inside the URI and the NZB file name; header, groups and date stay,
+  as they are what a report needs. A title that is part of the header stays too.
+  `NZB_MONKEY_LOG` sets a per-run log file.
 
 ### 10. Date cache (`datecache.go`)
 
