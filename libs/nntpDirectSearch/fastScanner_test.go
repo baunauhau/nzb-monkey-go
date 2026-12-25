@@ -21,19 +21,21 @@ import (
 // fake NNTP server: articles 1..total; the wanted post (3 files, 2+2+1 segments) is
 // spread around article 70,000; one XHDR chunk hangs once to exercise re-requesting.
 type fakeNNTP struct {
-	total     int
-	hits      map[int]string
-	hangChunk int // first article of the chunk that hangs on its first request
-	hung      atomic.Bool
-	badChunk  int    // first article of a subject chunk the server always fails (0 = none)
-	deadChunk int    // first article of a subject chunk the server never answers (0 = none)
-	cutRange  [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
-	overHang  int    // the first XOVER covering this article sends the lines before it, then hangs
-	overHung  atomic.Bool
-	dateDelay func(a, b int) time.Duration // optional: delay of an XHDR Date answer
-	xoverReqs atomic.Int64
-	xhdrCalls atomic.Int64
-	xhdrArts  atomic.Int64
+	total      int
+	hits       map[int]string
+	hangChunk  int // first article of the chunk that hangs on its first request
+	hung       atomic.Bool
+	badChunk   int    // first article of a subject chunk the server always fails (0 = none)
+	deadChunk  int    // first article of a subject chunk the server never answers (0 = none)
+	cutRange   [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
+	overHang   int    // the first XOVER covering this article sends the lines before it, then hangs
+	overHung   atomic.Bool
+	dateDelay  func(a, b int) time.Duration // optional: delay of an XHDR Date answer
+	noCompress bool                         // the server rejects XFEATURE COMPRESS
+	compressed atomic.Int64                 // answers sent compressed
+	xoverReqs  atomic.Int64
+	xhdrCalls  atomic.Int64
+	xhdrArts   atomic.Int64
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -89,6 +91,7 @@ func (f *fakeNNTP) handle(c net.Conn) {
 	w.Flush()
 	send := func(code, text string) {
 		if compress {
+			f.compressed.Add(1)
 			var buf bytes.Buffer
 			z := zlib.NewWriter(&buf)
 			z.Write([]byte(text + ".\r\n"))
@@ -119,6 +122,10 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				fmt.Fprint(w, "281 ok\r\n")
 			}
 		case "XFEATURE":
+			if f.noCompress {
+				fmt.Fprint(w, "500 Unknown command\r\n")
+				break
+			}
 			compress = true
 			terminator = strings.Contains(strings.ToUpper(line), "TERMINATOR")
 			fmt.Fprint(w, "290 ok\r\n")
@@ -621,5 +628,43 @@ func TestFastBoundariesSlowProbes(t *testing.T) {
 func TestFastBoundariesOldSpread(t *testing.T) {
 	if !hasOld([]time.Time{time.Now().Add(-400 * 24 * time.Hour)}, time.Now()) || hasOld([]time.Time{time.Now().Add(-30 * 24 * time.Hour)}, time.Now()) {
 		t.Fatal("hasOld")
+	}
+}
+
+// a server without compression: every connection falls back to plain answers, and the
+// whole search (date lookup, subjects, overviews) finds the same post
+func TestFastSearchWithoutCompression(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("server without compression=%v", plain), func(t *testing.T) { fastSearchPlain(t, plain) })
+	}
+}
+
+func fastSearchPlain(t *testing.T, plain bool) {
+	f := newFakeNNTP()
+	f.noCompress = plain
+	ds, done := newTestSearch(t, f)
+	defer done()
+	targets := []time.Time{fakeEpoch.Add(60000 * time.Second), fakeEpoch.Add(90000 * time.Second)}
+	res, err := ds.FastBoundaries(targets, 30*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nzbs, err := ds.FastMessageScanner("SECRET", res[0].Low.MessageID, res[1].High.MessageID, FastScanOptions{
+		Center: 75000, StopWhenComplete: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs := 0
+	for _, fl := range nzbs[0].Files {
+		segs += len(fl.Segments)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 || segs != 5 {
+		t.Fatalf("want 1 nzb with 3 files and 5 segments, got %d nzbs, %d segments", len(nzbs), segs)
+	}
+	if n := f.compressed.Load(); plain && n != 0 {
+		t.Fatalf("%d answers compressed although the server does not support it", n)
+	} else if !plain && n == 0 {
+		t.Fatal("no answer compressed although the server supports it: the test proves nothing")
 	}
 }
