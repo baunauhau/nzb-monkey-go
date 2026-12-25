@@ -94,6 +94,15 @@ Subject for 20,000 articles takes 0.64 s compressed instead of 7.85 s.
   workaround, every compressible command is followed by a `DATE` command (a sentinel). The
   client knows the answer is over when the `DATE` reply arrives. Missing lines are
   re-requested uncompressed (continuation).
+- **Second fallback: `XZHDR` / `XZVER`.** Some servers refuse `XFEATURE` but list these
+  compressed variants of XHDR and XOVER in `CAPABILITIES` (`libs/nntp/xz.go`). Two
+  formats exist: a zlib stream with the `.` inside (as with TERMINATOR), or raw deflate,
+  yEnc encoded between `=ybegin` and `=yend` (with a CRC), then a plain `.`. A large answer
+  may come in several such blocks (seen: one per 10,000 articles). Every XZ request is
+  followed by its own `DATE`, also when pipelined, so an answer the server never finishes
+  is recognised at once and the rest is requested again; a block with a wrong CRC is
+  requested again, too. Measured on such a server: 1.6× faster than plain XHDR on one
+  connection (30,000 subjects), 2.2× with 40 connections (1 M subjects); the same lines.
 - Servers without compression work as before.
 
 ### 2. Subjects only (`XHDR Subject`)
@@ -315,7 +324,7 @@ post's own text, would halve it.
 New keys in `[DIRECTSEARCH]` (all optional; defaults shown):
 
 ```ini
-compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported
+compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), else XZHDR/XZVER; ignored if unsupported
 stop_when_complete = true   # stop at the first complete post
 probe_connections = 0       # connections on the coarse grid (0 = all)
 probe_delay = 0             # seconds without a hit before probing starts

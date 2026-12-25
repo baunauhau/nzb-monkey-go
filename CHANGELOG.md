@@ -7,6 +7,13 @@
 - directsearch: date lookup without rounds, date cache, header index, parallel planning of
   crossposted groups with an early start in the smallest group
 - directsearch: prompt for a date when the link has none, prompt to widen the window
+- directsearch: compressed XZHDR / XZVER (zlib or yEnc) when the server refuses XFEATURE
+  COMPRESS GZIP
+- fix (luni's findings, Tensai75/nzb-monkey-go#58, #52, #63): `first_group_only` skipped the
+  other groups after a failed first group; nil panic in the pool metrics when connecting
+  failed; races in the logger (and no hang when the log file cannot be opened); lock file
+  per user; missing host / bad port rejected; negative settings fall back to the defaults;
+  NZB files 0644 and the debug log 0600
 - fix: crash when closing a connection during a read (Quit, Close)
 - fix: a large NZB from a search engine no longer fails after 30 s
 - removed: the classic scanners (full overview of the whole window, boundary search over

@@ -6,6 +6,7 @@ package nntp
 //     XOVER/XHDR/LIST responses with zlib/gzip when this is enabled. The status line then
 //     ends with "[COMPRESS=GZIP]" and the body is a compressed stream followed by ".\r\n".
 //     Measured on the test provider: XHDR Subject for 20,000 articles 0.64 s instead of 7.85 s.
+//   - XZHDR / XZVER (xz.go): used when XFEATURE is refused and CAPABILITIES lists them.
 //   - XHDR <header> instead of XOVER when only one field is needed (~80 instead of ~270
 //     bytes per article for the Subject).
 //   - OVER is tried once per connection; servers that reject it (the test provider answers 400)
@@ -37,10 +38,12 @@ type fastState struct {
 	// XFEATURE COMPRESS GZIP TERMINATOR: the terminator is inside the compressed stream and
 	// the stream is always finished (fixes the test provider's truncated answers); no sentinel needed
 	terminator bool
+	// XZHDR / XZVER from CAPABILITIES, used when XFEATURE COMPRESS GZIP is refused (xz.go)
+	xzhdr, xzver bool
 }
 
 // multiline commands whose answers may come compressed
-var compressibleCmds = []string{"OVER ", "XOVER ", "XHDR ", "HDR ", "LIST", "NEWGROUPS", "NEWNEWS", "LISTGROUP"}
+var compressibleCmds = []string{"OVER ", "XOVER ", "XHDR ", "HDR ", "LIST", "NEWGROUPS", "NEWNEWS", "LISTGROUP", "XZHDR ", "XZVER "}
 
 func isCompressible(cmd string) bool {
 	u := strings.ToUpper(cmd)
@@ -56,7 +59,7 @@ func isCompressible(cmd string) bool {
 // a compressing connection: its answer is a status line that marks the end of the
 // compressed body unambiguously.
 func (c *Conn) sentinelSuffix(cmd string) string {
-	if c.fast == nil || !c.fast.compress || c.fast.terminator || !isCompressible(cmd) {
+	if c.fast == nil || c.fast.terminator || !isCompressible(cmd) || !c.fast.compress && !isXZ(cmd) {
 		return ""
 	}
 	c.fast.sentinels++
@@ -110,10 +113,22 @@ func (c *Conn) EnableCompression() bool {
 		return true
 	}
 	if _, _, err := c.cmd(290, "XFEATURE COMPRESS GZIP"); err != nil {
-		return false
+		return c.enableXZ() // XZHDR / XZVER, if CAPABILITIES lists them
 	}
 	c.state().compress = true
 	return true
+}
+
+// hdrVerb and overVerb: the command for subjects and overviews on this connection.
+func (c *Conn) hdrVerb() string {
+	if c.fast != nil && !c.fast.compress && c.fast.xzhdr {
+		return "XZHDR"
+	}
+	return "XHDR"
+}
+
+func (c *Conn) xzOver() bool {
+	return c.fast != nil && !c.fast.compress && c.fast.xzver
 }
 
 // CompressionTerminator reports whether the TERMINATOR variant is active.
@@ -174,9 +189,10 @@ func (c *Conn) CurrentGroup() string {
 	return c.fast.group
 }
 
-// Compressed reports whether compression was enabled on this connection.
+// Compressed reports whether compression was enabled on this connection (XFEATURE, or
+// XZHDR / XZVER).
 func (c *Conn) Compressed() bool {
-	return c.fast != nil && c.fast.compress
+	return c.fast != nil && (c.fast.compress || c.fast.xzhdr || c.fast.xzver)
 }
 
 // readLines reads a multi-line body (compressed if the status line says so) and calls fn
@@ -371,6 +387,16 @@ func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
 
 func (c *Conn) overviewOnce(begin, end int, fn func(line []byte) error) error {
 	st := c.state()
+	if c.xzOver() {
+		code, _, err := c.cmd(224, "XZVER %d-%d", begin, end)
+		if err != nil {
+			if code == 423 || code == 420 {
+				return nil
+			}
+			return err
+		}
+		return c.readXZLines(fn)
+	}
 	if !st.noOver {
 		code, status, err := c.cmd(224, "OVER %d-%d", begin, end)
 		if err == nil {
@@ -435,14 +461,19 @@ func (c *Conn) HeaderLines(header string, begin, end int, fn func(number int, va
 }
 
 func (c *Conn) headerOnce(header string, begin, end int, fn func(number int, value []byte) error) error {
-	code, status, err := c.cmd(221, "XHDR %s %d-%d", header, begin, end)
+	verb := c.hdrVerb()
+	code, status, err := c.cmd(221, "%s %s %d-%d", verb, header, begin, end)
 	if err != nil {
 		if code == 423 || code == 420 {
 			return nil
 		}
 		return err
 	}
-	return c.readLines(status, func(line []byte) error {
+	read := c.readLines
+	if verb == "XZHDR" {
+		read = func(_ string, fn func([]byte) error) error { return c.readXZLines(fn) }
+	}
+	return read(status, func(line []byte) error {
 		sp := bytes.IndexByte(line, ' ')
 		if sp <= 0 {
 			return nil
@@ -457,7 +488,7 @@ func (c *Conn) headerOnce(header string, begin, end int, fn func(number int, val
 
 // String form for debugging.
 func (s *fastState) String() string {
-	return fmt.Sprintf("compress=%v noOver=%v", s.compress, s.noOver)
+	return fmt.Sprintf("compress=%v noOver=%v xzhdr=%v xzver=%v", s.compress, s.noOver, s.xzhdr, s.xzver)
 }
 
 // ParseDate parses an RFC 5322 date as found in Date headers.
@@ -503,11 +534,18 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 	if err := c.consumeSentinels(); err != nil {
 		return err
 	}
+	verb := c.hdrVerb()
+	xz := verb == "XZHDR"
 	var b strings.Builder
 	for _, r := range ranges {
-		fmt.Fprintf(&b, "XHDR %s %d-%d\r\n", header, r[0], r[1])
+		fmt.Fprintf(&b, "%s %s %d-%d\r\n", verb, header, r[0], r[1])
+		if xz {
+			b.WriteString(c.sentinelSuffix(verb + " ")) // XZ: one DATE per request (xz.go)
+		}
 	}
-	b.WriteString(c.sentinelSuffix("XHDR ")) // one sentinel after the batch is enough
+	if !xz {
+		b.WriteString(c.sentinelSuffix("XHDR ")) // one sentinel after the batch is enough
+	}
 	if _, err := io.WriteString(c.conn, b.String()); err != nil {
 		return err
 	}
@@ -519,18 +557,25 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 		if err != nil {
 			return err // stream broken: the connection must be discarded
 		}
-		if code == 420 || code == 423 {
-			continue
-		}
 		if code != 221 {
-			if firstErr == nil {
+			if code != 420 && code != 423 && firstErr == nil {
 				firstErr = Error{code, status}
+			}
+			if xz {
+				if err := c.readSentinel(); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		idx := i
 		last := -1
-		err = c.readLines(status, func(line []byte) error {
+		read := c.readLines
+		if xz {
+			read = func(_ string, fn func([]byte) error) error { return c.readXZLines(fn) }
+		}
+		pending := c.state().sentinels
+		err = read(status, func(line []byte) error {
 			sp := bytes.IndexByte(line, ' ')
 			if sp <= 0 {
 				return nil
@@ -544,6 +589,12 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 			}
 			return fn(idx, n, line[sp+1:])
 		})
+		// readYEnc consumes the DATE itself when the server cut a line in the middle
+		if xz && (err == nil || err == ErrCompressedTruncated) && c.fast.sentinels == pending {
+			if serr := c.readSentinel(); serr != nil {
+				return serr
+			}
+		}
 		if err == ErrCompressedTruncated {
 			from := ranges[i][0]
 			if last >= from {
