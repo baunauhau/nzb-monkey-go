@@ -46,6 +46,8 @@ The main tricks:
    around a post that is still incomplete.
 
 - How it works, configuration, results: [docs/turbo.md](docs/turbo.md)
+- Each idea on its own (problem, approach, code, effect, commits), for taking parts over:
+  [docs/ideas.md](docs/ideas.md)
 - Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
 - Back to the classic scanner: `fast_scan = false` in `[DIRECTSEARCH]`
 

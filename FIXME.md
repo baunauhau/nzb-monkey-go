@@ -1,7 +1,7 @@
 # Findings for upstream (Tensai75: nntp, nntpPool, nntpDirectSearch, nzb-monkey-go)
 
-Found while speeding up the NZB direct search (fork branch `turbo`, commits `65e5912` and
-`f82741c`). Line numbers refer to the upstream versions this fork is based on:
+Found while speeding up the NZB direct search (fork branch `turbo`, commits `620de4d` and
+`049fc0e`). Line numbers refer to the upstream versions this fork is based on:
 nntp `7281384`, nntpPool `5df6e01`, nntpDirectSearch `37e5ecf`.
 All measurements: a large European provider, 40 connections, December 2026.
 
@@ -38,7 +38,7 @@ t, _ := parseDate("Fri, 04 Dec 2026 13:53:30 -0800 (UTC)")
 fmt.Println(t.UTC()) // 2026-12-04 13:53:30 +0000 UTC   (expected 21:53:30)
 ```
 
-**Fix** (`f82741c`): drop a trailing ` (...)` comment before trying the layouts.
+**Fix** (`049fc0e`): drop a trailing ` (...)` comment before trying the layouts.
 ```go
 func parseDate(date string) (time.Time, error) {
 	if i := strings.LastIndex(date, " ("); i > 0 && strings.HasSuffix(date, ")") {
@@ -65,7 +65,7 @@ detector against the upstream timeout path.) Also, the socket is only
 closed after the QUIT answer arrives, and that answer sits behind the large pending
 overview response. So the stuck reader is not actually unblocked quickly.
 
-**Fix** (`65e5912`): add `Conn.Abort()`, which only closes the network connection. Closing
+**Fix** (`620de4d`): add `Conn.Abort()`, which only closes the network connection. Closing
 a `net.Conn` while another goroutine reads from it is safe in Go: the read returns an
 error. The goroutine that owns the connection then discards it as usual (`Close` + `Put`).
 ```go
@@ -152,7 +152,7 @@ does not offer standard `COMPRESS DEFLATE` (RFC 8054). The fork therefore re-req
 chunk that hangs in parts (different bounds, different compressed bytes) and aborts copies
 that hang for 20 s instead of waiting forever.
 
-**Fallback client workaround for servers without TERMINATOR** (`f82741c`, `nntp/fastread.go`):
+**Fallback client workaround for servers without TERMINATOR** (`049fc0e`, `nntp/fastread.go`):
 1. **Sentinel:** every compressible command (`OVER`, `XOVER`, `XHDR`, `LIST`, …) on a
    compressing connection is followed by a `DATE` command (one per pipelined batch). The
    end of a compressed answer is then exactly `".\r\n"` followed by a status line

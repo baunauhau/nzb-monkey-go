@@ -482,7 +482,8 @@ Total times include a fixed 3 s countdown at the end of the program.
 ## Ideas that could be adopted separately
 
 The changes build on each other, but several are useful on their own and small enough for
-a focused pull request:
+a focused pull request. [ideas.md](ideas.md) describes each one in detail: the problem,
+the approach, where it is in the code, what it brought and its commits.
 
 | Idea | Size | Benefit |
 |---|---|---|
