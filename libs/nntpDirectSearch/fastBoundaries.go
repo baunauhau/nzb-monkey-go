@@ -43,6 +43,18 @@ import (
 	"github.com/Tensai75/nntp"
 )
 
+// BoundariesScannerResult contains the first and last messages of a search window.
+type BoundariesScannerResult struct {
+	FirstMessage BoundariesScannerResultMessage
+	LastMessage  BoundariesScannerResultMessage
+}
+
+// BoundariesScannerResultMessage describes a single boundary message result.
+type BoundariesScannerResultMessage struct {
+	MessageID uint
+	Date      time.Time
+}
+
 // FastBoundary is the result for one target date: the article bracket around it.
 // Use Low for the start of a search window and High for its end.
 type FastBoundary struct {

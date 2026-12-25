@@ -94,7 +94,6 @@ func toolSearch() (*nntpDirectSearch.DirectSearch, context.Context, func(), erro
 		Step:                       uint(conf.Directsearch.Step),
 		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
-		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
 		FastBoundariesMinSpan:      5000,
 	}); err != nil {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,18 +46,6 @@ func (ds *DirectSearch) getConnIn(ctx context.Context, group string) (*nntpPool.
 	return conn, nil
 }
 
-// calcMaxBoundariesScannerIterations estimates worst-case boundary scan steps.
-func (ds *DirectSearch) calcMaxBoundariesScannerIterations() uint {
-	searchSpace := ds.groupLastArticle - ds.groupFirstArticle + 1
-	// Binary search worst case is log2(n)
-	maxIterations := uint(0)
-	for searchSpace > ds.config.BoundariesScannerStep { // The window size
-		searchSpace = searchSpace / 2
-		maxIterations++
-	}
-	return 2 * maxIterations
-}
-
 // FormatNumberWithApostrophe formats n using apostrophes as thousand separators.
 // For example, 12000 becomes "12'000".
 func FormatNumberWithApostrophe(n uint) string {
@@ -89,42 +76,6 @@ func GetMD5Hash(text string) string {
 	hasher := md5.New()
 	hasher.Write([]byte(text))
 	return hex.EncodeToString(hasher.Sum(nil))
-}
-
-// TimeMedian returns the median time from the input slice.
-func TimeMedian(times []time.Time) time.Time {
-	if len(times) == 0 {
-		panic("cannot compute median of empty slice")
-	}
-	cpy := make([]time.Time, len(times))
-	copy(cpy, times)
-	sort.Slice(cpy, func(i, j int) bool {
-		return cpy[i].Before(cpy[j])
-	})
-	mid := len(cpy) / 2
-	if len(cpy)%2 == 1 {
-		return cpy[mid]
-	}
-	low := cpy[mid-1].UnixNano()
-	high := cpy[mid].UnixNano()
-	return time.Unix(0, (low+high)/2).UTC()
-}
-
-// withinBoundaryTolerance reports whether the target time matches the median
-// exactly or lies within the configured tolerance on the expected side.
-func withinBoundaryTolerance(forFirst bool, targetDate, meanDate time.Time, toleranceSeconds uint) bool {
-	if targetDate.Equal(meanDate) {
-		return true
-	}
-
-	tolerance := time.Duration(toleranceSeconds) * time.Second
-	if forFirst {
-		lowerBound := meanDate.Add(-tolerance)
-		return targetDate.Before(meanDate) && (targetDate.After(lowerBound) || targetDate.Equal(lowerBound))
-	}
-
-	upperBound := meanDate.Add(tolerance)
-	return targetDate.After(meanDate) && (targetDate.Before(upperBound) || targetDate.Equal(upperBound))
 }
 
 // stopAndDrainTimer safely stops a timer and drains its channel to prevent leaks.

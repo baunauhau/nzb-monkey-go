@@ -143,9 +143,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if conf.Directsearch.OverviewRetries == 0 {
 		conf.Directsearch.OverviewRetries = 3
 	}
-	if conf.Directsearch.BoundariesScannerStep == 0 {
-		conf.Directsearch.BoundariesScannerStep = 500
-	}
 	if conf.Directsearch.BoundariesScannerTolerance == 0 {
 		conf.Directsearch.BoundariesScannerTolerance = 30
 	}
@@ -203,7 +200,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		Step:                       uint(conf.Directsearch.Step),
 		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
-		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
 		// window edges and the scan start need no more precision than one scan chunk
 		FastBoundariesMinSpan: 5000,
@@ -849,10 +845,8 @@ func searchInGroup(plan *groupPlan) ([]*nzbparser.Nzb, error) {
 
 func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 
-	maxIterations := directSearch.MaxBoundariesScannerIterations
-
-	// setup progress bar
-	bar := progressbar.NewOptions(int(maxIterations),
+	// setup progress bar (a spinner: the number of probes is not known in advance)
+	bar := progressbar.NewOptions(-1,
 		progressbar.OptionSetDescription("   Scanning ... "),
 		progressbar.OptionSetRenderBlankState(true),
 		progressbar.OptionThrottle(time.Millisecond*100),
@@ -863,34 +857,22 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 		bar.Add(1)
 	}
 
-	// scan for boundaries
+	// start, end and the provided date in one go: parallel Date probes, galloping from the
+	// newest article; the article at the provided date is where the scan starts
 	var boundaries nntpDirectSearch.BoundariesScannerResult
-	if conf.Directsearch.FastScan {
-		// start, end and the provided date in one go: parallel Date probes, galloping from
-		// the newest article; the article at the provided date is where the scan starts
-		var res []nntpDirectSearch.FastBoundary
-		res, err = directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, boundaryTolerance(), iterationFunc)
-		bar.Finish()
-		fmt.Println()
-		if err != nil {
-			return boundaries, err
-		}
-		boundaries.FirstMessage = res[0].Low
-		boundaries.LastMessage = res[1].High
-		fastCenter = res[2].Low.MessageID
-		Log.Info("Step 1/3: search window %s", describeBoundary(res[2]))
-		if boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
-			boundaries.LastMessage.Date = time.Now()
-		}
-		return boundaries, nil
-	}
-	boundaries, err = directSearch.BoundariesScanner(time.Unix(startDate, 0), time.Unix(endDate, 0), iterationFunc)
+	res, err := directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, boundaryTolerance(), iterationFunc)
 	bar.Finish()
 	fmt.Println()
 	if err != nil {
 		return boundaries, err
 	}
-
+	boundaries.FirstMessage = res[0].Low
+	boundaries.LastMessage = res[1].High
+	fastCenter = res[2].Low.MessageID
+	Log.Info("Step 1/3: search window %s", describeBoundary(res[2]))
+	if boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
+		boundaries.LastMessage.Date = time.Now()
+	}
 	return boundaries, nil
 }
 

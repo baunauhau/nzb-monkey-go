@@ -14,20 +14,17 @@ import (
 // It holds runtime state for the current group and exposes helpers for progress
 // reporting and metrics (lines and bytes read).
 type DirectSearch struct {
-	Log                            chan string // Buffered channel for logging debug messages from internal operations.
-	MaxBoundariesScannerIterations uint        // Calculated maximum iterations for the boundaries scanner based on group size and step.
-	ctx                            context.Context
-	ctxCancel                      context.CancelFunc
-	pool                           nntpPool.ConnectionPool
-	config                         DirectSearchConfig
-	group                          string
-	groupFirstArticle              uint
-	groupLastArticle               uint
-	boundariesScanner              *boundariesScanner
-	messageScanner                 *messageScanner
-	boundariesScannerRunning       atomic.Bool
-	messageScannerRunning          atomic.Bool
-	dateCache                      DateCache // optional, see SetDateCache
+	Log                   chan string // Buffered channel for logging debug messages from internal operations.
+	ctx                   context.Context
+	ctxCancel             context.CancelFunc
+	pool                  nntpPool.ConnectionPool
+	config                DirectSearchConfig
+	group                 string
+	groupFirstArticle     uint
+	groupLastArticle      uint
+	messageScanner        *messageScanner
+	messageScannerRunning atomic.Bool
+	dateCache             DateCache // optional, see SetDateCache
 }
 
 // DirectSearchConfig holds tunable settings for scanning behavior and retry
@@ -37,7 +34,6 @@ type DirectSearchConfig struct {
 	Step                       uint // Step size for scanning message ranges.
 	OverviewTimeout            uint // Timeout in seconds for overview requests.
 	OverviewRetries            uint // Number of retries for overview requests.
-	BoundariesScannerStep      uint // Step size for boundaries scanner.
 	BoundariesScannerTolerance uint // Tolerance in seconds for boundaries scanner to consider a date close enough to target.
 	FastBoundariesMinSpan      uint // FastBoundaries: a bracket of at most this many articles counts as found (0 = tolerance only).
 }
@@ -51,8 +47,6 @@ var (
 	ErrNoGroupSelected = fmt.Errorf("no group selected")
 	// ErrMessageScannerAlreadyRunning indicates a scan is already running on this DirectSearch instance.
 	ErrMessageScannerAlreadyRunning = fmt.Errorf("message scanner already running")
-	// ErrBoundariesScannerAlreadyRunning indicates a boundaries scan is already running on this DirectSearch instance.
-	ErrBoundariesScannerAlreadyRunning = fmt.Errorf("boundaries scanner already running")
 	// ErrConnectionsMustBeGreaterThanZero indicates an invalid connection count in config.
 	ErrConnectionsMustBeGreaterThanZero = fmt.Errorf("connections must be greater than zero")
 	// ErrStepMustBeGreaterThanZero indicates an invalid step size in config.
@@ -61,8 +55,6 @@ var (
 	ErrOverviewTimeoutMustBeGreaterThanZero = fmt.Errorf("overview timeout must be greater than zero")
 	// ErrOverviewRetriesMustBeGreaterThanZero indicates an invalid overview retry count in config.
 	ErrOverviewRetriesMustBeGreaterThanZero = fmt.Errorf("overview retries must be greater than zero")
-	// ErrBoundariesScannerStepMustBeGreaterThanZero indicates an invalid boundaries scanner step size in config.
-	ErrBoundariesScannerStepMustBeGreaterThanZero = fmt.Errorf("boundaries scanner step must be greater than zero")
 	// ErrBoundariesScannerToleranceMustBeGreaterThanZero indicates an invalid boundaries scanner tolerance in config.
 	ErrBoundariesScannerToleranceMustBeGreaterThanZero = fmt.Errorf("boundaries scanner tolerance must be greater than zero")
 )
@@ -94,7 +86,6 @@ func New(pool nntpPool.ConnectionPool, ctx context.Context) (*DirectSearch, erro
 			Step:                       20000,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,
-			BoundariesScannerStep:      1000,
 			BoundariesScannerTolerance: 15,
 		},
 	}, nil
@@ -114,9 +105,6 @@ func (ds *DirectSearch) SetConfig(config DirectSearchConfig) error {
 	}
 	if config.OverviewRetries == 0 {
 		return ErrOverviewRetriesMustBeGreaterThanZero
-	}
-	if config.BoundariesScannerStep == 0 {
-		return ErrBoundariesScannerStepMustBeGreaterThanZero
 	}
 	if config.BoundariesScannerTolerance == 0 {
 		return ErrBoundariesScannerToleranceMustBeGreaterThanZero
@@ -154,7 +142,6 @@ func (ds *DirectSearch) SwitchToGroup(group string) error {
 	ds.group = group
 	ds.groupFirstArticle = uint(first)
 	ds.groupLastArticle = uint(last)
-	ds.MaxBoundariesScannerIterations = ds.calcMaxBoundariesScannerIterations()
 
 	return nil
 }
