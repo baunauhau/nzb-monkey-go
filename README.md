@@ -8,6 +8,12 @@
 A completely rewritten version in Golang of the [NZB Monkey](https://github.com/nzblnk/nzb-monkey), the reference implementation written in Python of how to handle a [NZBLNK](https://nzblnk.github.io/)-URI.
 NZB Monkey Go also includes the functionality of the [NZBSearcher](https://github.com/Tensai75/nzbsearcher) so besides in the nzb search engines it can also search directly on the news server and create the NZB file from the article headers.
 
+> **Branch `turbo-minimal` of a fork** of [Tensai75/nzb-monkey-go](https://github.com/Tensai75/nzb-monkey-go):
+> the core of a much faster direct search (compressed subjects only, outward from the date,
+> stop at the first complete post) as a small series of separate commits on current
+> upstream, for merging into other forks. `fast_scan = false` switches back to the classic
+> scan. Commits, sizes and what is left out: [docs/turbo-minimal.md](docs/turbo-minimal.md).
+
 ## Running the Monkey
 
 Running the NZB Monkey Go is virtually identical to running the original NZB Monkey.
