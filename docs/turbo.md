@@ -11,7 +11,9 @@ as soon as it has the complete post.
 
 > **Status:** works in daily use on one provider (40 connections). Other providers have not
 > been tested yet. Reports are welcome.
-> The classic scanner is still there: `fast_scan = false` switches back to it.
+> The classic scanners of upstream (full overview of the whole window, boundary search over
+> overview windows) are removed in this version; the last version with both is branch
+> `turbo`.
 
 ---
 
@@ -54,7 +56,7 @@ Earlier measurements (5 December 2026, earlier turbo version):
 | Large post (3,173 segments), 43.5 M articles away from the start point | not measured | 20 s (without probing: 3 m 52 s) |
 | Subject posted with the umlaut dropped and the dash turned into a double space | not found | found (all 154 files) |
 
-The NZBs are identical to the ones the classic scanner builds. To measure yourself:
+The NZBs are identical to the ones the upstream scanner builds. To measure yourself:
 `./bench.sh <binary> <header> <group> <unix-timestamp>` (uses `test.conf`, writes the NZB
 to `test-nzb/` only).
 
@@ -77,7 +79,7 @@ NZBLNK (header h, groups g, date d)
 ```
 
 Phase 2 uses the upstream line scanner unchanged, so the NZB is identical to what the
-classic search produces.
+upstream search produces.
 
 ### 1. Compressed headers (`libs/nntp/fastread.go`)
 
@@ -311,10 +313,8 @@ post's own text, would halve it.
 New keys in `[DIRECTSEARCH]` (all optional; defaults shown):
 
 ```ini
-compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported; fast scan only
-fast_scan = true            # false = classic full-overview scanner from upstream
+compression = true          # XFEATURE COMPRESS GZIP (TERMINATOR preferred), ignored if unsupported
 stop_when_complete = true   # stop at the first complete post
-probing = true              # "battleship" probing
 probe_connections = 0       # connections on the coarse grid (0 = all)
 probe_delay = 0             # seconds without a hit before probing starts
 no_date_hours = 72          # window backwards from now when the link has no date

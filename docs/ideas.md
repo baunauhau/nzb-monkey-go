@@ -17,8 +17,8 @@ times measured close together are compared.
 
 The upstream search libraries were committed unchanged first (`3c93edb`), so
 `git diff 3c93edb` shows every change of this fork. Branch `turbo` keeps the classic
-scanner of upstream next to the new one (`fast_scan = false`); branch `turbo-cleanup`
-removes it, one step per commit.
+scanners of upstream next to the new ones (`fast_scan = false`); branch `turbo-cleanup`
+removes them, one step per commit, so each idea can be taken over with or without them.
 
 ---
 

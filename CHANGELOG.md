@@ -1,5 +1,18 @@
 ## Change log
 
+#### turbo (fork, unreleased)
+
+- directsearch: new turbo search: compressed subjects only, outward from the date, early
+  stop, probing, hedging, overviews only for the hits (see docs/turbo.md, docs/ideas.md)
+- directsearch: date lookup without rounds, date cache, header index, parallel planning of
+  crossposted groups with an early start in the smallest group
+- directsearch: prompt for a date when the link has none, prompt to widen the window
+- fix: crash when closing a connection during a read (Quit, Close)
+- fix: a large NZB from a search engine no longer fails after 30 s
+- removed: the classic scanners (full overview of the whole window, boundary search over
+  overview windows) and their settings `fast_scan`, `step`, `boundaries_scanner_step`,
+  `probing`; unknown keys in an existing config are ignored
+
 #### v0.3.3
 
 - directsearch: fix: avoid overview reader restart deadlock on simultaneous timeouts during message scan

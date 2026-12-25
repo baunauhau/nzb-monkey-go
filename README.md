@@ -49,7 +49,6 @@ The main tricks:
 - Each idea on its own (problem, approach, code, effect, commits), for taking parts over:
   [docs/ideas.md](docs/ideas.md)
 - Bugs found in the upstream libraries, with fixes: [FIXME.md](FIXME.md)
-- Back to the classic scanner: `fast_scan = false` in `[DIRECTSEARCH]`
 
 Ideas and code from this fork are free to be taken over upstream or into other forks.
 Feedback via issues is welcome.

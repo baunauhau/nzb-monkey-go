@@ -3,7 +3,7 @@
 # Runs one direct search with test.conf (NZB is only saved to test-nzb/) and times it.
 set -euo pipefail
 cd "$(dirname "$0")"
-BIN=${1:?binary, e.g. ./nzb-monkey-go-orig}
+BIN=${1:?binary, e.g. ./nzb-monkey-go-turbo}
 HEADER=${2:?header (search string) of the post}
 GROUP=${3:?newsgroup, e.g. alt.binaries.example}
 DATE=${4:?approximate upload time as unix timestamp}

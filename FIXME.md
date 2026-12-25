@@ -238,8 +238,8 @@ several MB, so the fork uses 256 KB.
 (−12 h…+12 h by default), uncompressed, oldest first, and always to the end. In big
 groups this is several GB and saturates the line.
 
-The fork adds `FastMessageScanner` (and `FastBoundaries`). The upstream scanner is left
-untouched and selectable via `fast_scan = false`. Same search as the baseline
+The fork adds `FastMessageScanner` (and `FastBoundaries`). On branch `turbo` the upstream
+scanner is left untouched and selectable via `fast_scan = false`. Same search as the baseline
 (`alt.binaries.busy`, a post 1.5 h from the given date, 40 connections, 100 Mbit/s line):
 
 | | upstream | fork |
@@ -263,7 +263,8 @@ How:
 - full `XOVER` only for the matching articles; NZBs are built by the existing
   `lineScanner`.
 
-Config (`[DIRECTSEARCH]`, all default on): `compression`, `fast_scan`, `stop_when_complete`.
+Config (`[DIRECTSEARCH]`, all default on): `compression`, `stop_when_complete` (and
+`fast_scan` on branch `turbo`).
 
 ---
 
