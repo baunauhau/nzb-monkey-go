@@ -65,7 +65,12 @@ type Config struct {
 	MaxTooManyConnsErrors uint32
 	// Number of max consecutive connection errors after which the pool fails if no connection could be established at all (0 = disabled)
 	MaxConnErrors uint32
+	// Ask the server to compress multi-line responses (XFEATURE COMPRESS GZIP); ignored if unsupported
+	Compression bool
 }
+
+// healthCheckGrace: connections idle for less than this are not pinged on Get.
+const healthCheckGrace = 5 * time.Second
 
 type NNTPConn struct {
 	*nntp.Conn
@@ -86,6 +91,7 @@ type connectionPool struct {
 	pass                  string
 	maxConns              uint32
 	connWaitTime          time.Duration
+	compression           bool
 	idleTimeout           time.Duration
 	healthCheck           bool
 	maxTooManyConnsErrors uint32
@@ -125,6 +131,7 @@ func New(cfg *Config, initialConns uint32) (ConnectionPool, error) {
 		pass:                  cfg.Pass,
 		maxConns:              cfg.MaxConns,
 		connWaitTime:          cfg.ConnWaitTime,
+		compression:           cfg.Compression,
 		idleTimeout:           cfg.IdleTimeout,
 		healthCheck:           cfg.HealthCheck,
 		maxTooManyConnsErrors: cfg.MaxTooManyConnsErrors,
@@ -290,6 +297,9 @@ func (cp *connectionPool) factory() (*nntp.Conn, error) {
 		}
 		return nil, err
 	}
+	if cp.compression {
+		conn.EnableCompression()
+	}
 	return conn, nil
 }
 
@@ -340,12 +350,18 @@ func (cp *connectionPool) addConn() {
 			cp.error(err)
 			// abort and handle error
 			abort()
-			if cp.maxTooManyConnsErrors > 0 && (err.Error()[0:3] == "482" || err.Error()[0:3] == "502") && cp.conns > 0 {
-				// handle too many connections error
-				cp.tooManyConnsErrors++
-				if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
-					cp.serverLimit = cp.conns
-					cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+			msg := err.Error()
+			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
+			if busy {
+				// "too many connections": another client of the account (a download, a second
+				// search) holds them. Not a failure: keep retrying every connWaitTime and work
+				// with the connections available; never counted towards maxConnErrors.
+				if cp.maxTooManyConnsErrors > 0 && cp.conns > 0 {
+					cp.tooManyConnsErrors++
+					if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
+						cp.serverLimit = cp.conns
+						cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+					}
 				}
 			} else {
 				// handle any other error
@@ -414,8 +430,9 @@ func (cp *connectionPool) checkConnIsHealthy(conn NNTPConn) bool {
 		cp.closeConn(&conn)
 		return false
 	}
-	// closing unhealthy connection
-	if cp.healthCheck {
+	// closing unhealthy connection (a connection returned moments ago is healthy:
+	// skipping the DATE ping saves a round trip per request in busy scans)
+	if cp.healthCheck && conn.timestamp.Add(healthCheckGrace).Before(time.Now()) {
 		if err := conn.ping(); err != nil {
 			cp.debug("closing unhealthy connection")
 			cp.closeConn(&conn)
