@@ -272,8 +272,7 @@ Config (`[DIRECTSEARCH]`, all default on): `compression`, `fast_scan`, `stop_whe
 **File:** `http.go`, `defaultClient = &http.Client{Timeout: 30 * time.Second}`.
 
 **Symptom:** a search engine finds the post, but downloading its NZB fails with
-`context deadline exceeded (Client.Timeout exceeded while awaiting headers)` or `... while
-reading body` on a slow or busy line, and the (much slower) direct search runs instead.
+a `Client.Timeout` error (`... while reading body`) on a slow or busy line, and the (much slower) direct search runs instead.
 `http.Client.Timeout` covers the whole request including reading the body, and a large
 NZB (tens of MB for a 100 GB post) can take longer than 30 s although data keeps arriving.
 
