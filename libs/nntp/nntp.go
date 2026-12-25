@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,10 +51,12 @@ type ProtocolError string
 // an io.Reader), that io.Reader is only valid until the next call to a
 // method of Conn.
 type Conn struct {
-	conn  io.WriteCloser
-	r     *bufio.Reader
-	br    *bodyReader
-	close bool
+	conn io.WriteCloser
+	r    *bufio.Reader
+	br   *bodyReader
+	// set by Quit, possibly from another goroutine while a read is in progress: atomic
+	// (Go 1.16: no atomic.Bool)
+	closed int32
 }
 
 type deadlineConn interface {
@@ -240,7 +243,7 @@ func (c *Conn) body() io.Reader {
 
 // SetDeadline sets the read and write deadlines associated with the connection.
 func (c *Conn) SetDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -252,7 +255,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 
 // SetReadDeadline sets the read deadline associated with the connection.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -264,7 +267,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the write deadline associated with the connection.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -313,7 +316,7 @@ func (c *Conn) Authenticate(username, password string) error {
 // response line must match it. 1 digit expectCodes only check the first
 // digit of the status code, etc.
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
-	if c.close {
+	if c.isClosed() {
 		return 0, "", ProtocolError("connection closed")
 	}
 	if c.br != nil {
@@ -748,12 +751,31 @@ func (c *Conn) IHave(a *Article) error {
 }
 
 // Quit sends the QUIT command and closes the connection to the server.
+//
+// Quit never reads: it may be called from another goroutine while a read is in progress
+// (e.g. to drop a connection that hangs), and reading the QUIT answer with the same
+// buffered reader is a data race that crashed with "slice bounds out of range". The read
+// in progress ends with an error once the connection is closed.
 func (c *Conn) Quit() error {
-	c.r.Discard(c.r.Buffered())
-	_, _, err := c.cmd(0, "QUIT")
-	c.conn.Close()
-	c.close = true
+	if !atomic.CompareAndSwapInt32(&c.closed, 0, 1) {
+		return nil // already closed
+	}
+	if d, ok := c.conn.(deadlineConn); ok {
+		d.SetWriteDeadline(time.Now().Add(quitWriteTimeout)) // a full send buffer must not block
+	}
+	_, err := io.WriteString(c.conn, "QUIT\r\n")
+	if cerr := c.conn.Close(); err == nil {
+		err = cerr
+	}
 	return err
+}
+
+// quitWriteTimeout bounds how long Quit may block on a connection whose send buffer is full.
+const quitWriteTimeout = 2 * time.Second
+
+// isClosed reports whether Quit was called.
+func (c *Conn) isClosed() bool {
+	return atomic.LoadInt32(&c.closed) == 1
 }
 
 // Functions after this point are mostly copy-pasted from http
