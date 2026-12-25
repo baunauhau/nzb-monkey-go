@@ -178,5 +178,14 @@ show_counter = true
 # Only allow one instance of the direct search to run at the same time
 # (prevents too many connection errors if more than one search is started at the same time)
 one_instance_only = true
+# Fast search: read only the subjects, outward from the date in the link, and stop at
+# the first complete post (false = the classic scan of all overviews in the window)
+fast_scan = true
+# Ask the server to compress headers (XFEATURE COMPRESS GZIP TERMINATOR; fast search only,
+# ignored if the server does not support it)
+compression = true
+# Fast search: stop as soon as a complete post is found (false = scan the whole window,
+# e.g. to find reposts)
+stop_when_complete = true
 `, "\n")
 }

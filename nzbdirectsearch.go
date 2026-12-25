@@ -124,6 +124,10 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 	}()
 
+	if conf.Directsearch.FastScan {
+		return fastSearchGroups(directSearchCtx, directSearchConfig, name)
+	}
+
 	// iterate over groups
 	for i, group := range args.Groups {
 		if i > 0 && conf.Directsearch.FirstGroupOnly && searchInGroupError == nil {

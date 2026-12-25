@@ -48,6 +48,7 @@ func initNntpPool() error {
 		Port:                  uint32(conf.Directsearch.Port),
 		SSL:                   conf.Directsearch.SSL,
 		SkipSSLCheck:          true,
+		Compression:           conf.Directsearch.FastScan && conf.Directsearch.Compression, // the classic scan reads uncompressed
 		User:                  conf.Directsearch.Username,
 		Pass:                  conf.Directsearch.Password,
 		ConnWaitTime:          time.Duration(10) * time.Second,
