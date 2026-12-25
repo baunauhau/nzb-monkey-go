@@ -9,16 +9,14 @@ import (
 	"github.com/Tensai75/nntpPool"
 )
 
-var (
-	pool    nntpPool.ConnectionPool
-	maxConn uint32
-)
+var pool nntpPool.ConnectionPool
 
 var tooManyConnsOnce sync.Once
 
 func initNntpPool() error {
 	var err error
 
+	// the pool reports through these channels (also while New connects)
 	go func() {
 		for {
 			select {
@@ -35,17 +33,6 @@ func initNntpPool() error {
 				} else {
 					Log.Warn("NNTPPool%v", warning)
 				}
-			}
-		}
-	}()
-
-	go func() {
-		for {
-			time.Sleep(5 * time.Second)
-			used, total := pool.Conns()
-			Log.Debug("NNTPPool: %d of %d connections in use", used, total)
-			if total > maxConn {
-				maxConn = total
 			}
 		}
 	}()
@@ -69,5 +56,16 @@ func initNntpPool() error {
 	if err != nil {
 		return err
 	}
+
+	// the metrics need the pool: start them only once New has succeeded (a failed New
+	// left a nil pool, and pool.Conns() panicked)
+	go func() {
+		for {
+			time.Sleep(5 * time.Second)
+			used, total := pool.Conns()
+			Log.Debug("NNTPPool: %d of %d connections in use", used, total)
+		}
+	}()
+
 	return nil
 }
