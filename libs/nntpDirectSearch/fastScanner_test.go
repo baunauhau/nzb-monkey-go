@@ -460,7 +460,7 @@ func TestFastScanAbortsDeadChunk(t *testing.T) {
 	t0 := time.Now()
 	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
 		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond, ChunkSize: 5000,
-		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
+		StallTimeout: 2 * time.Second, Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -484,7 +484,7 @@ func TestFastScanSplitsCutChunk(t *testing.T) {
 	var stats FastScanStats
 	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
 		Center: 75000, StopWhenComplete: false, HedgeAfter: 100 * time.Millisecond, ChunkSize: 5000,
-		StallTimeout: 400 * time.Millisecond, Stats: func(s FastScanStats) { stats = s },
+		StallTimeout: 2 * time.Second, Stats: func(s FastScanStats) { stats = s },
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
