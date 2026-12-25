@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -105,4 +106,64 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 		t.Fatal(err)
 	}
 	return stdout.String(), debug.String()
+}
+
+// TestLoggerConcurrentInitAndClose: closing the log while the first writers initialize
+// it lazily must not race (luni, Tensai75/nzb-monkey-go#52).
+func TestLoggerConcurrentInitAndClose(t *testing.T) {
+	originalArgs, originalLogger, originalLoggerFile, originalLogFile, originalClosed := args, logger, loggerFile, logFile, logClosed
+	t.Cleanup(func() {
+		loggerMu.Lock()
+		args, logger, loggerFile, logFile, logClosed = originalArgs, originalLogger, originalLoggerFile, originalLogFile, originalClosed
+		loggerMu.Unlock()
+	})
+	t.Setenv("NZB_MONKEY_LOG", "")
+	args.Debug = true
+	loggerMu.Lock()
+	loggerFile, logClosed = nil, false
+	loggerMu.Unlock()
+	logFile = filepath.Join(t.TempDir(), "race.log")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); Log.Info("concurrent message") }()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); logClose() }()
+	wg.Wait()
+}
+
+// TestInitLoggerError: a log file that cannot be opened is an error, not an exit while
+// loggerMu is held (exit closes the log and would wait for the lock forever).
+func TestInitLoggerError(t *testing.T) {
+	originalLogger, originalLoggerFile := logger, loggerFile
+	t.Cleanup(func() { logger, loggerFile = originalLogger, originalLoggerFile })
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := initLogger(filepath.Join(blocker, "debug.log")); err == nil {
+		t.Fatal("no error for a log path below a file")
+	}
+	if err := initLogger(blocker + string(os.PathSeparator)); err == nil {
+		t.Fatal("no error for a directory as the log file")
+	}
+}
+
+// TestLogFileMode: the debug log is owner-only (it holds request details).
+func TestLogFileMode(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("no Unix modes")
+	}
+	originalLogger, originalLoggerFile := logger, loggerFile
+	t.Cleanup(func() { logger, loggerFile = originalLogger, originalLoggerFile })
+	path := filepath.Join(t.TempDir(), "debug.log")
+	if err := initLogger(path); err != nil {
+		t.Fatal(err)
+	}
+	loggerFile.Close()
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("mode %v, %v", fi.Mode().Perm(), err)
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/acarl005/stripansi"
 	"github.com/fatih/color"
@@ -27,8 +29,14 @@ type Logger struct {
 // global error logger variables
 var (
 	loggerFile *os.File
-	logger     *log.Logger
-	Log        = Logger{
+	// a discard logger until the log file is open, so writes before initialization or
+	// after close (e.g. from the signal handler during shutdown) never panic
+	logger = log.New(io.Discard, "", 0)
+	// loggerMu makes the lazy initialization and close atomic: two first writers could
+	// both open the file, and a close during the first write raced with it
+	loggerMu  sync.Mutex
+	logClosed bool
+	Log       = Logger{
 		Error: logError,
 		Warn:  logWarn,
 		Info:  logInfo,
@@ -61,13 +69,9 @@ func logDebug(logText string, vars ...interface{}) {
 func logEntry(logType string, logText string, vars ...interface{}) {
 	message := fmt.Sprintf(logText, vars...)
 
-	// init logger if nil
-	if args.Debug && loggerFile == nil {
-		// NZB_MONKEY_LOG overrides the log file (e.g. one file per run for analysis)
-		if p := os.Getenv("NZB_MONKEY_LOG"); p != "" {
-			logFile = p
-		}
-		initLogger(logFile)
+	// open the log file on first use
+	if args.Debug {
+		ensureLogger()
 	}
 
 	// log error
@@ -153,28 +157,47 @@ func secretValues() []string {
 
 var nzblnkSecret = regexp.MustCompile(`(nzblnk:[^\s]*?[?&][pt]=)[^&\s]*`)
 
-func initLogger(file string) {
-	var err error
+// initLogger opens the log file. It does not exit on an error: ensureLogger holds
+// loggerMu, and exit calls logClose, which takes it too.
+func initLogger(file string) error {
 	// Make sure path to log file exists
 	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-		color.Set(color.FgRed)
-		fmt.Printf("   ERROR: Fatal error while creating log file directory '%s': %s\n", filepath.Dir(file), err.Error())
-		color.Unset()
-		exit(1)
+		return fmt.Errorf("Fatal error while creating log file directory '%s': %s", filepath.Dir(file), err.Error())
 	}
-	if loggerFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0666); err == nil {
-		logger = log.New(loggerFile, "", log.Ldate|log.Ltime)
-		logger.Printf("INFO: %s %s started", appName, appVersion)
-	} else {
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("Fatal error while opening log file '%s': %s", file, err.Error())
+	}
+	loggerFile = f
+	logger = log.New(loggerFile, "", log.Ldate|log.Ltime)
+	logger.Printf("INFO: %s %s started", appName, appVersion)
+	return nil
+}
+
+// ensureLogger opens the log file once (not again after logClose).
+func ensureLogger() {
+	var err error
+	loggerMu.Lock()
+	if loggerFile == nil && !logClosed {
+		// NZB_MONKEY_LOG overrides the log file (e.g. one file per run for analysis)
+		if p := os.Getenv("NZB_MONKEY_LOG"); p != "" {
+			logFile = p
+		}
+		err = initLogger(logFile)
+	}
+	loggerMu.Unlock()
+	if err != nil { // after the unlock: exit closes the log
 		color.Set(color.FgRed)
-		fmt.Printf("   ERROR: Fatal error while opening log file '%s': %s\n", file, err.Error())
+		fmt.Printf("   ERROR: %s\n", err)
 		color.Unset()
 		exit(1)
 	}
 }
 
 func logClose() {
-	// clean up
+	loggerMu.Lock()
+	defer loggerMu.Unlock()
+	logClosed = true
 	if loggerFile != nil {
 		loggerFile.Close()
 	}
