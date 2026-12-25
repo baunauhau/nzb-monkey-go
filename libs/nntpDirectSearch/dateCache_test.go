@@ -35,6 +35,18 @@ func checkBrackets(t *testing.T, res []FastBoundary, want []uint) {
 	}
 }
 
+// waitQuiet waits until the fake server got no request for 100 ms.
+func waitQuiet(f *fakeNNTP) {
+	for last := f.xhdrCalls.Load(); ; {
+		time.Sleep(100 * time.Millisecond)
+		n := f.xhdrCalls.Load()
+		if n == last {
+			return
+		}
+		last = n
+	}
+}
+
 // a second search with the points of the first one needs fewer probes, same result
 func TestFastBoundariesDateCache(t *testing.T) {
 	f := newFakeNNTP()
@@ -56,7 +68,9 @@ func TestFastBoundariesDateCache(t *testing.T) {
 		t.Fatal("nothing cached")
 	}
 
-	// nearby targets, as for the next search in the same days
+	// nearby targets, as for the next search in the same days; probes of the first search
+	// still running finish first (they are left to finish and must not count here)
+	waitQuiet(f)
 	targets = []time.Time{fakeEpoch.Add(52000 * time.Second), fakeEpoch.Add(148000 * time.Second)}
 	want = []uint{52000, 148000}
 	start = f.xhdrCalls.Load()
