@@ -900,59 +900,55 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 
 	// scan for header
 	var nzbFiles []*nzbparser.Nzb
-	if conf.Directsearch.FastScan {
-		// the provided date lies between start and end date: interpolate its article number
-		// and scan outward from there
-		center := fastCenter
-		if center < firstMessageID || center > lastMessageID {
-			center = firstMessageID
-		}
-		if fastCenter == 0 && endDate > startDate && lastMessageID > firstMessageID {
-			frac := float64(scanCenterUnix()-startDate) / float64(endDate-startDate)
-			center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
-		}
-		Log.Debug("Fast scan: starting at message %s (article at the provided date)", FormatNumberWithApostrophe(center))
-		nzbFiles, err = directSearch.FastMessageScanner(args.Header, firstMessageID, lastMessageID,
-			nntpDirectSearch.FastScanOptions{
-				Center:           center,
-				StopWhenComplete: conf.Directsearch.StopWhenComplete,
-				// test overrides for throughput experiments (0 = library defaults)
-				ChunkSize:    uint(envInt("NZB_MONKEY_CHUNK", 0)),
-				InnerChunk:   uint(envInt("NZB_MONKEY_INNER_CHUNK", 0)),
-				OuterChunk:   uint(envInt("NZB_MONKEY_OUTER_CHUNK", 0)),
-				Depth:        envInt("NZB_MONKEY_DEPTH", 0),
-				HedgeAfter:   time.Duration(envInt("NZB_MONKEY_HEDGE_MS", 0)) * time.Millisecond,
-				ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
-				OnEvent:      func(e string) { fmt.Println(); Log.Info("%s", e) },
-				OnStatus:     scanStatusPrinter(bar),
-				SubjectSink:  subjectSinks(subjectDump(), indexSink),
-				ProbeConns:   envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
-				ProbeDelay:   time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
-				Stats: func(s nntpDirectSearch.FastScanStats) {
-					Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
-						s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),
-						s.Hits, s.StoppedEarly, s.Phase1.Round(time.Millisecond), s.Phase2.Round(time.Millisecond))
-					if s.Probes > 0 {
-						if s.ProbeHit > 0 {
-							Log.Debug("Fast scan: probe hit at message %s after %d probes / %s (distance from start: %s articles)",
-								FormatNumberWithApostrophe(s.ProbeHit), s.Probes, s.ProbeHitAfter.Round(time.Millisecond),
-								FormatNumberWithApostrophe(absDiffUint(s.ProbeHit, center)))
-						} else {
-							Log.Debug("Fast scan: %d probes, no probe hit", s.Probes)
-						}
-					}
-					if s.StoppedEarly {
-						fastScanStoppedEarly = true
-					}
-					if s.ChunksFailed > 0 {
-						Log.Warn("%d parts of the range (%s articles) could not be read from the server; the result may be incomplete",
-							s.ChunksFailed, FormatNumberWithApostrophe(s.FailedArticles))
-					}
-				},
-			}, iterationFunc)
-	} else {
-		nzbFiles, err = directSearch.MessageScanner(args.Header, firstMessageID, lastMessageID, iterationFunc)
+	// the provided date lies between start and end date: interpolate its article number
+	// and scan outward from there
+	center := fastCenter
+	if center < firstMessageID || center > lastMessageID {
+		center = firstMessageID
 	}
+	if fastCenter == 0 && endDate > startDate && lastMessageID > firstMessageID {
+		frac := float64(scanCenterUnix()-startDate) / float64(endDate-startDate)
+		center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
+	}
+	Log.Debug("Fast scan: starting at message %s (article at the provided date)", FormatNumberWithApostrophe(center))
+	nzbFiles, err = directSearch.FastMessageScanner(args.Header, firstMessageID, lastMessageID,
+		nntpDirectSearch.FastScanOptions{
+			Center:           center,
+			StopWhenComplete: conf.Directsearch.StopWhenComplete,
+			// test overrides for throughput experiments (0 = library defaults)
+			ChunkSize:    uint(envInt("NZB_MONKEY_CHUNK", 0)),
+			InnerChunk:   uint(envInt("NZB_MONKEY_INNER_CHUNK", 0)),
+			OuterChunk:   uint(envInt("NZB_MONKEY_OUTER_CHUNK", 0)),
+			Depth:        envInt("NZB_MONKEY_DEPTH", 0),
+			HedgeAfter:   time.Duration(envInt("NZB_MONKEY_HEDGE_MS", 0)) * time.Millisecond,
+			ProbeSpacing: probeSpacing(lastMessageID - firstMessageID + 1),
+			OnEvent:      func(e string) { fmt.Println(); Log.Info("%s", e) },
+			OnStatus:     scanStatusPrinter(bar),
+			SubjectSink:  subjectSinks(subjectDump(), indexSink),
+			ProbeConns:   envInt("NZB_MONKEY_PROBE_CONNS", conf.Directsearch.ProbeConnections),
+			ProbeDelay:   time.Duration(envInt("NZB_MONKEY_PROBE_DELAY", conf.Directsearch.ProbeDelay)) * time.Second,
+			Stats: func(s nntpDirectSearch.FastScanStats) {
+				Log.Debug("Fast scan: %d of %d chunks scanned (%d re-requested), %s subjects, %d hits, stopped early: %v, subjects %s, overviews %s",
+					s.ChunksScanned, s.ChunksTotal, s.ChunksHedged, FormatNumberWithApostrophe(uint(s.SubjectsRead)),
+					s.Hits, s.StoppedEarly, s.Phase1.Round(time.Millisecond), s.Phase2.Round(time.Millisecond))
+				if s.Probes > 0 {
+					if s.ProbeHit > 0 {
+						Log.Debug("Fast scan: probe hit at message %s after %d probes / %s (distance from start: %s articles)",
+							FormatNumberWithApostrophe(s.ProbeHit), s.Probes, s.ProbeHitAfter.Round(time.Millisecond),
+							FormatNumberWithApostrophe(absDiffUint(s.ProbeHit, center)))
+					} else {
+						Log.Debug("Fast scan: %d probes, no probe hit", s.Probes)
+					}
+				}
+				if s.StoppedEarly {
+					fastScanStoppedEarly = true
+				}
+				if s.ChunksFailed > 0 {
+					Log.Warn("%d parts of the range (%s articles) could not be read from the server; the result may be incomplete",
+						s.ChunksFailed, FormatNumberWithApostrophe(s.FailedArticles))
+				}
+			},
+		}, iterationFunc)
 	bar.ChangeMax64(int64(directSearch.GetLinesRead()))
 	bar.Finish()
 	fmt.Println()

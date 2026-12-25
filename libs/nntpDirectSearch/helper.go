@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/Tensai75/nntpPool"
 )
@@ -76,19 +75,6 @@ func GetMD5Hash(text string) string {
 	hasher := md5.New()
 	hasher.Write([]byte(text))
 	return hex.EncodeToString(hasher.Sum(nil))
-}
-
-// stopAndDrainTimer safely stops a timer and drains its channel to prevent leaks.
-func stopAndDrainTimer(timer *time.Timer) {
-	if timer == nil {
-		return
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
 }
 
 // callbackNotifier provides a non-blocking, non-dropping callback queue.
