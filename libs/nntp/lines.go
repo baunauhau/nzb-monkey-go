@@ -24,6 +24,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrStop can be returned by a line callback to skip the remaining lines; the rest of the
@@ -218,4 +219,9 @@ func scanBody(r *bufio.Reader, fn func([]byte) error) error {
 		}
 		cbErr = fn(line)
 	}
+}
+
+// ParseDate parses a date as found in Date headers.
+func ParseDate(date string) (time.Time, error) {
+	return parseDate(strings.TrimSpace(date))
 }
