@@ -55,6 +55,10 @@ speed-ups as a small series of commits on current upstream, for merging into oth
 (about 1,500 instead of 4,900 lines; see `docs/turbo-minimal.md` there). `turbo-history`
 keeps the way here, with the classic scanners side by side.
 
+A standalone successor, rebuilt from scratch around this search and reduced to the nzblnk
+handling: [nzblnk-turbo](https://github.com/baunauhau/nzblnk-turbo). This fork stays the
+option for everyone who wants nzb-monkey-go with all its features.
+
 Ideas and code from this fork are free to be taken over upstream or into other forks.
 Feedback via issues is welcome.
 
