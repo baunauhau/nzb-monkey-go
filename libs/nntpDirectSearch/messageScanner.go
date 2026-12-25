@@ -21,7 +21,7 @@ import (
 // messageScanner holds state for concurrent overview and line scanning.
 type messageScanner struct {
 	header                 string
-	headerLower            string
+	preselected            bool // the lines were selected by subject already (FastMessageScanner)
 	ctx                    context.Context
 	ctxCancel              context.CancelFunc
 	firstMessage           uint
@@ -79,7 +79,6 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 	messageScannerCtx, messageScannerCtxCancel := context.WithCancel(ds.ctx)
 	ds.messageScanner = &messageScanner{
 		header:                 header,
-		headerLower:            strings.ToLower(header),
 		ctx:                    messageScannerCtx,
 		ctxCancel:              messageScannerCtxCancel,
 		firstMessage:           firstMessage,
@@ -216,6 +215,7 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 
 // overviewReader streams overview lines and dispatches matching entries.
 func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Reader, first, last, restart uint) {
+	matcher := newHeaderMatcher(ds.messageScanner.header)
 	lineTimeout := time.Duration(ds.config.OverviewTimeout) * time.Second
 	stop := interruptOnCancel(ds.messageScanner.ctx, conn)
 	healthy := false
@@ -256,7 +256,7 @@ func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Re
 			healthy = true
 			return
 		}
-		if strings.Contains(strings.ToLower(line), ds.messageScanner.headerLower) {
+		if matcher.match([]byte(line)) {
 			select {
 			case ds.messageScanner.linesScannerChannel <- line:
 			case <-ds.messageScanner.ctx.Done():
@@ -301,6 +301,7 @@ func (ds *DirectSearch) maybeRestartOverviewScanner(lineNumber, first, last, res
 
 // lineScanner parses overview lines into NZB structures.
 func (ds *DirectSearch) lineScanner() {
+	matcher := newHeaderMatcher(ds.messageScanner.header)
 	for {
 		select {
 		case <-ds.messageScanner.ctx.Done():
@@ -315,7 +316,7 @@ func (ds *DirectSearch) lineScanner() {
 				continue
 			}
 			subject := html.UnescapeString(strings.ToValidUTF8(overview.Subject, ""))
-			if strings.Contains(strings.ToLower(subject), ds.messageScanner.headerLower) {
+			if ds.messageScanner.preselected || matcher.match([]byte(subject)) {
 				if subject, err := subjectparser.Parse(subject); err == nil {
 					var date int64
 					if date = overview.Date.Unix(); date < 0 {
