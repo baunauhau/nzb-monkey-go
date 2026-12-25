@@ -31,7 +31,6 @@ type DirectSearch struct {
 // strategies used by DirectSearch.
 type DirectSearchConfig struct {
 	Connections                uint // Number of concurrent connections to use for scanning.
-	Step                       uint // Step size for scanning message ranges.
 	OverviewTimeout            uint // Timeout in seconds for overview requests.
 	OverviewRetries            uint // Number of retries for overview requests.
 	BoundariesScannerTolerance uint // Tolerance in seconds for boundaries scanner to consider a date close enough to target.
@@ -49,8 +48,6 @@ var (
 	ErrMessageScannerAlreadyRunning = fmt.Errorf("message scanner already running")
 	// ErrConnectionsMustBeGreaterThanZero indicates an invalid connection count in config.
 	ErrConnectionsMustBeGreaterThanZero = fmt.Errorf("connections must be greater than zero")
-	// ErrStepMustBeGreaterThanZero indicates an invalid step size in config.
-	ErrStepMustBeGreaterThanZero = fmt.Errorf("step must be greater than zero")
 	// ErrOverviewTimeoutMustBeGreaterThanZero indicates an invalid overview timeout in config.
 	ErrOverviewTimeoutMustBeGreaterThanZero = fmt.Errorf("overview timeout must be greater than zero")
 	// ErrOverviewRetriesMustBeGreaterThanZero indicates an invalid overview retry count in config.
@@ -83,7 +80,6 @@ func New(pool nntpPool.ConnectionPool, ctx context.Context) (*DirectSearch, erro
 		ctxCancel: directsearchCtxCancel,
 		config: DirectSearchConfig{
 			Connections:                20,
-			Step:                       20000,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,
 			BoundariesScannerTolerance: 15,
@@ -96,9 +92,6 @@ func New(pool nntpPool.ConnectionPool, ctx context.Context) (*DirectSearch, erro
 func (ds *DirectSearch) SetConfig(config DirectSearchConfig) error {
 	if config.Connections == 0 {
 		return ErrConnectionsMustBeGreaterThanZero
-	}
-	if config.Step == 0 {
-		return ErrStepMustBeGreaterThanZero
 	}
 	if config.OverviewTimeout == 0 {
 		return ErrOverviewTimeoutMustBeGreaterThanZero

@@ -1,6 +1,6 @@
 package main
 
-// Asking for an approximate posting date when the NZBLNK link has none (turbo fast scan).
+// Asking for an approximate posting date when the NZBLNK link has none.
 // The original skips the direct search in that case; here the user gets a few seconds to
 // enter a day, otherwise the search goes backwards from now (no_date_hours).
 

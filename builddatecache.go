@@ -91,7 +91,6 @@ func toolSearch() (*nntpDirectSearch.DirectSearch, context.Context, func(), erro
 	}
 	if err := ds.SetConfig(nntpDirectSearch.DirectSearchConfig{
 		Connections:                uint(conf.Directsearch.Connections),
-		Step:                       uint(conf.Directsearch.Step),
 		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),

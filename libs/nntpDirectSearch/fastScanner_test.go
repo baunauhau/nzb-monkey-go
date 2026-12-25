@@ -247,7 +247,7 @@ func newTestSearch(t *testing.T, f *fakeNNTP) (*DirectSearch, func()) {
 		for range ds.Log {
 		}
 	}()
-	if err := ds.SetConfig(DirectSearchConfig{Connections: 8, Step: 10000, OverviewTimeout: 5, OverviewRetries: 3, BoundariesScannerTolerance: 30}); err != nil {
+	if err := ds.SetConfig(DirectSearchConfig{Connections: 8, OverviewTimeout: 5, OverviewRetries: 3, BoundariesScannerTolerance: 30}); err != nil {
 		t.Fatal(err)
 	}
 	if err := ds.SwitchToGroup("alt.binaries.test"); err != nil {

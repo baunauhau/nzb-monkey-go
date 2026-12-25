@@ -97,7 +97,6 @@ type DirectSearch struct {
 	Connections                int    `ini:"connections"`
 	Hours                      int    `ini:"hours"`
 	ForwardHours               int    `ini:"forward_hours"`
-	Step                       int    `ini:"step"`
 	OverviewTimeout            int    `ini:"overview_timeout"`
 	OverviewRetries            int    `ini:"overview_retries"`
 	Skip                       bool   `ini:"skip"`
@@ -107,7 +106,6 @@ type DirectSearch struct {
 	OneInstanceOnly            bool   `ini:"one_instance_only"`
 	BoundariesScannerTolerance int    `ini:"boundaries_scanner_tolerance"`
 	Compression                bool   `ini:"compression"`
-	FastScan                   bool   `ini:"fast_scan"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
 	NoDateHours                int    `ini:"no_date_hours"`
 	Probing                    bool   `ini:"probing"`
@@ -144,7 +142,6 @@ func loadConfig() {
 			Connections:                20,
 			Hours:                      72,
 			ForwardHours:               72,
-			Step:                       20000,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,
 			Skip:                       true,
@@ -154,7 +151,6 @@ func loadConfig() {
 			OneInstanceOnly:            true, // Default must stay aligned with the generated config's one_instance_only value.
 			BoundariesScannerTolerance: 30,
 			Compression:                true,
-			FastScan:                   true,
 			StopWhenComplete:           true,
 			NoDateHours:                72,
 			Probing:                    true,

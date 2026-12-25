@@ -154,13 +154,11 @@ password = ""
 # Number of connections to use for the overview requests (default = 20)
 connections = 20
 # Number of hours to search backward from the provided date (default = 72)
-# (forum dates are often days after the upload; the fast scan starts at the date and
+# (forum dates are often days after the upload; the search starts at the date and
 # stops at the first complete hit, so a wide window only costs time when it is needed)
 hours = 72
 # Number of hours to search forward from the provided date (default = 72)
 forward_hours = 72
-# Number of articles to read per overview request (default = 20000)
-step = 20000
 # Timeout in seconds for overview requests (default = 5)
 overview_timeout = 5
 # Number of retries for overview requests (default = 3)
@@ -178,19 +176,16 @@ show_counter = true
 # (prevents too many connection errors if more than one search is started at the same time)
 one_instance_only = true
 # Ask the server to compress header data (XFEATURE COMPRESS GZIP, e.g. Giganews);
-# ignored if the server does not support it; used by the fast scan only (default = true)
+# ignored if the server does not support it (default = true)
 compression = true
-# Fast scan: read only the subjects (XHDR), search outward from the provided date and
-# fetch full headers only for matches (default = true; false = classic full overview scan)
-fast_scan = true
-# Fast scan: stop as soon as a complete post (all files, all segments) has been found
+# Stop as soon as a complete post (all files, all segments) has been found
 # (default = true; false = always scan the whole time window, e.g. to find reposts)
 stop_when_complete = true
-# Fast scan without a date in the link: you are asked for an approximate date (5 s);
+# Without a date in the link: you are asked for an approximate date (5 s);
 # without input the search goes backwards from now over this many hours
 # (default = 72; the scan stops at the first complete hit, so recent posts are found fast)
 no_date_hours = 72
-# Fast scan: "battleship" probing - some connections read small samples on a grid around
+# "Battleship" probing - some connections read small samples on a grid around
 # the provided date while the others scan; large posts are hit early and the scan jumps
 # there (default = true)
 probing = true
@@ -199,11 +194,11 @@ probing = true
 probe_connections = 0
 # Seconds without a hit before probing starts (default = 0 = probe at once, in parallel)
 probe_delay = 0
-# Fast scan: remember article number -> date (one point per day and group) in the user's
+# Remember article number -> date (one point per day and group) in the user's
 # cache directory, so later searches find the search range in fewer round trips. Entries are
 # checked again before use and never deleted automatically (default = true)
 date_cache = true
-# Fast scan: remember the base names of the posts seen while scanning (names seen at least
+# Remember the base names of the posts seen while scanning (names seen at least
 # twice, one article number each) in the user's cache directory; a later search for such a
 # header starts right there. Fill a chosen time span with --build-header-index (default = true)
 header_index = true

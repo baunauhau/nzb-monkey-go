@@ -30,7 +30,7 @@ var totalPeakBytesPerSecond uint64
 var fastScanStoppedEarly bool
 var dateCache *fileDateCache // nil when disabled
 
-// header index (fast scan): nil when disabled; indexSink collects the names of the group
+// header index: nil when disabled; indexSink collects the names of the group
 // being scanned
 var (
 	headerIdx *headerIndex
@@ -99,10 +99,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return errors.New("no groups provided")
 	}
 	if args.UnixDate == 0 {
-		if !conf.Directsearch.FastScan {
-			return errors.New("no date provided")
-		}
-		// fast scan without a date: ask for an approximate date (5 s), otherwise search
+		// without a date: ask for an approximate date (5 s), otherwise search
 		// backwards from now. The scan goes outward from the newest article and stops at the
 		// first complete hit, so recent posts are found quickly (window: no_date_hours)
 		if conf.Directsearch.NoDateHours <= 0 {
@@ -134,9 +131,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if conf.Directsearch.Hours == 0 {
 		conf.Directsearch.Hours = 12
 	}
-	if conf.Directsearch.Step == 0 {
-		conf.Directsearch.Step = 20000
-	}
 	if conf.Directsearch.OverviewTimeout == 0 {
 		conf.Directsearch.OverviewTimeout = 5
 	}
@@ -145,20 +139,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	}
 	if conf.Directsearch.BoundariesScannerTolerance == 0 {
 		conf.Directsearch.BoundariesScannerTolerance = 30
-	}
-
-	// NZB_MONKEY_FAST_SCAN=0 uses the classic scanner for this run (comparisons)
-	if os.Getenv("NZB_MONKEY_FAST_SCAN") == "0" {
-		Log.Info("Classic scanner from NZB_MONKEY_FAST_SCAN=0")
-		conf.Directsearch.FastScan = false
-	}
-
-	// the classic scanner reads like upstream, uncompressed: it gives the whole search up on
-	// the first range that fails, and the server cuts off some compressed answers (FIXME.md
-	// #3), which only the fast scan works around
-	if !conf.Directsearch.FastScan && conf.Directsearch.Compression {
-		Log.Debug("Classic scanner: compression off")
-		conf.Directsearch.Compression = false
 	}
 
 	// NZB_MONKEY_HOURS=<n> overrides hours and forward_hours (testing wider windows
@@ -197,7 +177,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	}
 	directSearchConfig := nntpDirectSearch.DirectSearchConfig{
 		Connections:                uint(conf.Directsearch.Connections),
-		Step:                       uint(conf.Directsearch.Step),
 		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
@@ -211,14 +190,14 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if v := envInt("NZB_MONKEY_OV_CHUNK", 0); v > 0 {
 		nntpDirectSearch.FastOverviewChunk = uint(v)
 	}
-	if conf.Directsearch.FastScan && conf.Directsearch.DateCache && os.Getenv("NZB_MONKEY_NO_DATE_CACHE") == "" {
+	if conf.Directsearch.DateCache && os.Getenv("NZB_MONKEY_NO_DATE_CACHE") == "" {
 		if c := newFileDateCache(conf.Directsearch.Host); c != nil {
 			dateCache = c
 			directSearch.SetDateCache(c)
 			Log.Debug("Date cache: %s", c.dir)
 		}
 	}
-	if conf.Directsearch.FastScan && conf.Directsearch.HeaderIndex && os.Getenv("NZB_MONKEY_NO_HEADER_INDEX") == "" {
+	if conf.Directsearch.HeaderIndex && os.Getenv("NZB_MONKEY_NO_HEADER_INDEX") == "" {
 		headerIdx = newHeaderIndex(conf.Directsearch.Host, conf.Directsearch.HeaderIndexMaxMB)
 	}
 
@@ -237,9 +216,9 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 	}()
 
-	// search; with the fast scan the user may widen the window when nothing was found
+	// search; the user may widen the window when nothing was found
 	for {
-		if searchGroups(name) || !conf.Directsearch.FastScan {
+		if searchGroups(name) {
 			return nil
 		}
 		if !askToWidenWindow() {
@@ -251,7 +230,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 
 // searchGroups searches all groups of the link once; true if anything was found.
 func searchGroups(name string) (found bool) {
-	// fast scan with several groups: determine all ranges first (cheap), then scan the
+	// several groups: determine the ranges (cheap), then scan the
 	// group with the fewest articles first; crossposts are the same articles, so a
 	// complete post ends the search
 	var plans []*groupPlan
@@ -269,7 +248,7 @@ func searchGroups(name string) (found bool) {
 		// asking the server; each group is planned exactly only when it is searched, so the
 		// scan starts after one group's date lookup instead of the slowest one's
 		plans = est
-	} else if conf.Directsearch.FastScan && len(args.Groups) > 1 {
+	} else if len(args.Groups) > 1 {
 		// all groups are looked up at the same time; the search starts in a group as soon
 		// as its window is known to be the smallest
 		Log.Info("Step 1/3: finding the search window in %d groups at the same time (%s to %s) ...", len(args.Groups),
@@ -361,11 +340,11 @@ func searchGroups(name string) (found bool) {
 				complete = true
 			}
 		}
-		if complete && conf.Directsearch.FastScan && conf.Directsearch.StopWhenComplete && more(i) {
+		if complete && conf.Directsearch.StopWhenComplete && more(i) {
 			Log.Info("Complete post found in '%s': skipping the remaining groups (stop_when_complete)", group)
 			return true
 		}
-		if !complete && postSpan == nil && conf.Directsearch.FastScan && more(i) {
+		if !complete && postSpan == nil && more(i) {
 			postSpan = nzbDateSpan(nzbFiles)
 		}
 	}
@@ -429,7 +408,7 @@ type groupPlan struct {
 	boundaries nntpDirectSearch.BoundariesScannerResult
 	center     uint
 	err        error
-	lazy       bool // not planned yet (single group or classic scan): plan right before scanning
+	lazy       bool // not planned yet (single group, header index or date cache order): plan right before scanning
 	fromIndex  bool // window around a position from the header index (no date lookup)
 }
 
@@ -627,7 +606,7 @@ func nzbDateSpan(nzbs []*nzbparser.Nzb) []int64 {
 // orderFromDateCache returns lazy plans for all groups, smallest estimated window first,
 // if the date cache can estimate the window of every group (nil otherwise).
 func orderFromDateCache(groups []string) []*groupPlan {
-	if dateCache == nil || !conf.Directsearch.FastScan || len(groups) < 2 {
+	if dateCache == nil || len(groups) < 2 {
 		return nil
 	}
 	from, to := time.Unix(startDate, 0), time.Unix(endDate, 0)
