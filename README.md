@@ -129,11 +129,10 @@ If debug logging is enabled, the log file is written to the following locations:
 - Linux: `/tmp/nzb-monkey-go.log`
 - macOS: `~/Library/Logs/nzb-monkey-go.log`
 
-**CAUTION:** If debug logging is enabled, the log file contains all NZBLNK
-information, including passwords where specified, as well as the URLs accessed.
-These URLs may contain sensitive information such as usernames, passwords and/or
-API keys. The debug log file should be inspected and any sensitive information
-removed before the log file is shared with third parties.
+**In this fork** the debug log masks passwords, a title of its own, user names, API keys
+and other credentials (also inside URLs) with `***`; header, groups, date and host names
+stay (details: [docs/turbo.md](docs/turbo.md)). Still have a look at the log before you
+share it with third parties.
 
 ## Contribution
 

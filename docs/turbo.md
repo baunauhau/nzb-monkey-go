@@ -229,9 +229,14 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
   approximate date (5 s timeout). Without input, it searches backwards from now over
   `no_date_hours`.
 - **Nothing found:** you are asked (30 s) whether to widen the window.
-- **Logs:** the extraction password and a title of its own (`t=`) from the NZBLNK are
-  masked in logs, also inside the URI and the NZB file name; header, groups and date stay,
-  as they are what a report needs. A title that is part of the header stays too.
+- **Logs:** the debug log masks everything secret: the extraction password and a title of
+  its own (`t=`) from the NZBLNK, also inside the URI and the NZB file name; all
+  credentials of the configuration (user names and passwords of SABnzbd, NZBGet,
+  Synology, Easynews and the Usenet server, the SABnzbd API key, also as a Basic auth
+  header); the Synology session id; and `user:password@` or `apikey=`, `passwd=` and the
+  like in any URL. Header, groups, date and host names stay, as they are what a report
+  needs. A title that is part of the header stays too. The console still shows the
+  password and the title.
   `NZB_MONKEY_LOG` sets a per-run log file.
 
 ### 10. Date cache (`datecache.go`)

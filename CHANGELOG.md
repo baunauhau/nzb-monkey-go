@@ -9,6 +9,9 @@
 - directsearch: prompt for a date when the link has none, prompt to widen the window
 - directsearch: compressed XZHDR / XZVER (zlib or yEnc) when the server refuses XFEATURE
   COMPRESS GZIP
+- logs: the debug log masks all credentials of the configuration (user names, passwords,
+  the SABnzbd API key, Basic auth), the Synology session id and credentials in URLs, as
+  well as the extraction password and a title of its own
 - fix (luni's findings, Tensai75/nzb-monkey-go#58, #52, #63): `first_group_only` skipped the
   other groups after a failed first group; nil panic in the pool metrics when connecting
   failed; races in the logger (and no hang when the log file cannot be opened); lock file

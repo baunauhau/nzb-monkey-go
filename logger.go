@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"html"
 	"io"
@@ -119,20 +120,27 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 }
 
-// maskSecrets hides the extraction password and a title of its own (plain and encoded,
-// e.g. inside the NZBLNK URI or the NZB file name) in the log file: header, groups and
-// date are all a report needs. A title within the header adds nothing and stays. The
-// console still shows both.
+// maskSecrets hides in the log file everything secret: the extraction password and a
+// title of its own (plain and encoded, e.g. inside the NZBLNK URI or the NZB file name),
+// and all credentials of the configuration (user names, passwords, the SABnzbd API key,
+// also as a Basic auth header), the Synology session id and credentials in URLs. Header,
+// groups and date are all a report needs. A title within the header adds nothing and
+// stays. The console still shows the password and the title.
 func maskSecrets(text string) string {
 	// p= and t= of any NZBLNK URI, however they are encoded
 	text = nzblnkSecret.ReplaceAllString(text, "${1}***")
+	// credentials as URL parameters (also ones not in the configuration, e.g. _sid) and
+	// user:password@ in URLs
+	text = urlSecret.ReplaceAllString(text, "${1}***")
+	text = urlUserinfo.ReplaceAllString(text, "${1}***@")
 	for _, s := range secretValues() {
 		text = strings.ReplaceAll(text, s, "***")
 	}
 	return text
 }
 
-// secretValues: the password and a private title, in all forms a log line may carry them.
+// secretValues: the password, a private title and the credentials of the configuration,
+// in all forms a log line may carry them.
 func secretValues() []string {
 	var out []string
 	sanitize, _ := svach.WithOpts("", 255) // as the NZB file name is built
@@ -151,11 +159,32 @@ func secretValues() []string {
 	if args.Title != "" && !strings.Contains(args.Header, args.Title) {
 		add(args.Title)
 	}
+	basic := func(user, pass string) { // as http.go and easynews.go send it
+		if user != "" && pass != "" {
+			add(base64.StdEncoding.EncodeToString([]byte(user + ":" + pass)))
+		}
+	}
+	for _, v := range []string{
+		conf.Sabnzbd.Nzbkey, conf.Sabnzbd.BasicauthUsername, conf.Sabnzbd.BasicauthPassword,
+		conf.Nzbget.BasicauthUsername, conf.Nzbget.BasicauthPassword,
+		conf.Synologyds.Username, conf.Synologyds.Password,
+		conf.Easynews.Username, conf.Easynews.Password,
+		conf.Directsearch.Username, conf.Directsearch.Password,
+	} {
+		add(v)
+	}
+	basic(conf.Sabnzbd.BasicauthUsername, conf.Sabnzbd.BasicauthPassword)
+	basic(conf.Nzbget.BasicauthUsername, conf.Nzbget.BasicauthPassword)
+	basic(conf.Easynews.Username, conf.Easynews.Password)
 	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) }) // longest first
 	return out
 }
 
-var nzblnkSecret = regexp.MustCompile(`(nzblnk:[^\s]*?[?&][pt]=)[^&\s]*`)
+var (
+	nzblnkSecret = regexp.MustCompile(`(nzblnk:[^\s]*?[?&][pt]=)[^&\s]*`)
+	urlSecret    = regexp.MustCompile(`(?i)([?&](?:apikey|nzbkey|_sid|sid|passwd|password|pass|account|user|username|token)=)[^&\s"']*`)
+	urlUserinfo  = regexp.MustCompile(`(://)[^/\s:@]+:[^/\s@]+@`)
+)
 
 // initLogger opens the log file. It does not exit on an error: ensureLogger holds
 // loggerMu, and exit calls logClose, which takes it too.
