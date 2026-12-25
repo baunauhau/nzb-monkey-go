@@ -51,10 +51,10 @@ type ProtocolError string
 // an io.Reader), that io.Reader is only valid until the next call to a
 // method of Conn.
 type Conn struct {
-	conn  io.WriteCloser
-	r     *bufio.Reader
-	br    *bodyReader
-	fast  *fastState // compression / XOVER fallback state (fastread.go)
+	conn io.WriteCloser
+	r    *bufio.Reader
+	br   *bodyReader
+	fast *fastState // compression / XOVER fallback state (fastread.go)
 	// set by Abort from another goroutine; read with atomic (Go 1.16: no atomic.Bool)
 	aborted int32
 }
