@@ -387,38 +387,7 @@ type MessageOverview struct {
 	Extra         []string  // Any additional fields returned by the server.
 }
 
-// Overview returns overviews of all messages in the current group with message number between
-// begin and end, inclusive.
-func (c *Conn) Overview(begin, end int) ([]MessageOverview, error) {
-	if code, _, err := c.cmd(224, "OVER %d-%d", begin, end); err != nil {
-		// if error is "500 Unknown Command" (correct response according to RFC 3977), or
-		// if error is "400 Unrecognized command" or (wrong response sent by newshositng, eweka, tweaknews and maybe others...)
-		// try the XOVER command
-		if code == 500 || code == 400 {
-			if _, _, err := c.cmd(224, "XOVER %d-%d", begin, end); err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
-		}
-	}
-
-	lines, err := c.readStrings()
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]MessageOverview, 0, len(lines))
-	for _, line := range lines {
-		overview, err := ParseOverviewLine(line)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, overview)
-	}
-	return result, nil
-}
-
+// ParseOverviewLine parses one line of an OVER/XOVER answer.
 func ParseOverviewLine(line string) (MessageOverview, error) {
 	err := error(nil)
 	overview := MessageOverview{}
@@ -457,40 +426,6 @@ func ParseOverviewLine(line string) (MessageOverview, error) {
 	}
 	overview.Extra = append([]string{}, ss[8:]...)
 	return overview, nil
-}
-
-// Overview returns a reader for overviews of all messages in the current group with message number between
-// begin and end, inclusive.
-func (c *Conn) OverviewReader(begin, end int) (*bufio.Reader, error) {
-	if code, _, err := c.cmd(224, "OVER %d-%d", begin, end); err != nil {
-		// if error is "500 Unknown Command" (correct response according to RFC 3977), or
-		// if error is "400 Unrecognized command" or (wrong response sent by newshositng, eweka, tweaknews and maybe others...)
-		// try the XOVER command
-		if code == 500 || code == 400 {
-			if _, _, err := c.cmd(224, "XOVER %d-%d", begin, end); err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
-		}
-	}
-	if c.lastCompressed() {
-		// compressed response: decompress it and hand out the plain text incl. terminator
-		var buf bytes.Buffer
-		if err := c.readCompressedLines(func(l []byte) error {
-			if len(l) > 0 && l[0] == '.' {
-				buf.WriteByte('.') // re-stuff: callers expect the wire format
-			}
-			buf.Write(l)
-			buf.WriteString("\r\n")
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		buf.WriteString(".\r\n")
-		return bufio.NewReaderSize(&buf, 128*1024), nil
-	}
-	return c.r, nil
 }
 
 // parseGroups is used to parse a list of group states.

@@ -172,28 +172,6 @@ func TestFastReads(t *testing.T) {
 	if !c.fast.noOver {
 		t.Fatal("OVER rejection not remembered")
 	}
-	// the classic read paths must keep working with compression enabled
-	r, err := c.OverviewReader(1, 5000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			t.Fatalf("OverviewReader: %v after %d lines", err, n)
-		}
-		if strings.TrimSpace(line) == "." {
-			break
-		}
-		n++
-	}
-	if n != 5001 {
-		t.Fatalf("OverviewReader: %d lines", n)
-	}
-	if count, _ := count("Subject"); count != 5000 {
-		t.Fatalf("XHDR after OverviewReader: %d lines (stream out of sync?)", count)
-	}
 	// pipelining: three requests at once, answers in order, stream stays in sync
 	per := map[int]int{}
 	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 5000}, {1, 5000}, {1, 5000}}, func(i, n int, v []byte) error {
