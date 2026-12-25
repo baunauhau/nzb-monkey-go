@@ -29,7 +29,7 @@ func (c *memDateCache) Add(group string, points []DatePoint) {
 func checkBrackets(t *testing.T, res []FastBoundary, want []uint) {
 	t.Helper()
 	for i, r := range res {
-		if r.Low.MessageID > want[i]+fastProbeWindow || r.High.MessageID+fastProbeWindow < want[i] || r.High.MessageID-r.Low.MessageID > 200 {
+		if r.Low.MessageID > want[i]+bracketSlack || r.High.MessageID+bracketSlack < want[i] || r.High.MessageID-r.Low.MessageID > 200 {
 			t.Errorf("target %d: bracket %d-%d for %d", i, r.Low.MessageID, r.High.MessageID, want[i])
 		}
 	}
@@ -81,7 +81,15 @@ func TestFastBoundariesDateCache(t *testing.T) {
 	warm := f.xhdrCalls.Load() - start
 	checkBrackets(t, res, want)
 	t.Logf("probes: %d without cache, %d with cache", cold, warm)
-	if warm >= cold {
+	// the count without cache depends on the order the answers come in (66-280 seen),
+	// with cache mostly 44-78, once in about 100 runs up to 118: check that the second
+	// search starts from the cache and stays low
+	for i, r := range res {
+		if !r.FromCache {
+			t.Errorf("target %d: not started from the cache", i)
+		}
+	}
+	if warm > 160 {
 		t.Errorf("cache did not save probes: %d with cache, %d without", warm, cold)
 	}
 }
@@ -103,3 +111,6 @@ func TestFastBoundariesWrongDateCache(t *testing.T) {
 	}
 	checkBrackets(t, res, []uint{50000, 150000})
 }
+
+// bracketSlack: dates scatter (skewed articles), so a bracket may sit a few articles off
+const bracketSlack = 20
