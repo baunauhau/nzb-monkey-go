@@ -120,21 +120,23 @@ Result on the ~100 GB post: overviews 39–66 s → 12–22 s, the whole search 
 ### 3. Start at the date, scan outward
 
 `FastBoundaries` (`libs/nntpDirectSearch/fastBoundaries.go`) turns dates into article
-numbers with few round trips:
+numbers without rounds: every connection runs one probe at a time, and each answer places
+the next probe at once.
 
-- **Round 1:** galloping probes at geometric distances from the newest article (1k, 4k,
-  16k, … back). This gives a bracket per date without knowing the group's posting rate.
-- **Round 2 and later:** dates that share a bracket share its probes. Most probes go to
-  the position each date is expected at (linear interpolation of the posting rate), a few
-  are spread evenly as a safeguard against gaps and bursts.
-- A bracket of one scan chunk (5,000 articles) counts as found; more precision buys
-  nothing, and in old groups scattered dates would keep it open for many more rounds.
-- Probes run in parallel on separate connections. Each probe reads 20 `Date` headers and
-  takes the median, because poster clocks scatter. A round waits for its slowest probe, so a
-  probe without an answer after 1.5 s is sent again on another connection (up to three
-  copies); ranges the server has not cached can take several seconds.
-- With several groups in the link, all groups are planned at the same time and share all
-  connections.
+- **First probes:** both ends of the group, then galloping from the newest article (1k,
+  4k, 16k, … back), which brackets a date without knowing the group's posting rate. For a
+  date older than a year the other connections also spread evenly over the group.
+- **Next probes:** in the open bracket with the most room per probe in flight, at the
+  position the date is expected at (linear interpolation), or in the middle of the widest
+  gap. A probe reads the `Date` of one article: about 40 % faster than 20 articles, with a
+  quarter of the slow answers.
+- **Checks:** a single date can be wrong (a repost, a wrong clock), so the ends of every
+  bracket are read again as the median of 5 dates before the bracket counts.
+- **Nothing waits for a slow probe:** after 1.5 s it no longer holds its place, so the next
+  free connection probes next to it or sends it again (up to three copies).
+- A bracket of one scan chunk (5,000 articles) counts as found.
+- With several groups in the link, all groups are looked up at the same time; the search
+  starts in the smallest as soon as all others are known to be larger (see 9).
 
 The scanner then reads 5,000-article chunks **ordered by distance to that article**. A post
 near the date in the link is found within seconds instead of after the whole window.
@@ -205,7 +207,8 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
 ### 9. Search planning and prompts
 
 - **Groups:** with several groups in the link, the smallest group (fewest articles in the
-  window) is searched first. If the post found there is incomplete, the further groups are
+  window) is searched first, as soon as every group still being looked up is known to be
+  larger; meanwhile those lookups use fewer connections. If the post found there is incomplete, the further groups are
   searched only around its time span (±1 h) instead of the whole window.
 - **Failing ranges:** a chunk the server keeps refusing is skipped with a warning instead of
   aborting the group (the search only fails if more than half of the chunks fail).
@@ -350,7 +353,7 @@ searches must not run at the same time.
 ```bash
 GOFLAGS=-mod=mod go build -o nzb-monkey-go-turbo .
 (cd libs/nntpDirectSearch && GOFLAGS=-mod=mod go test -race ./...)
-(cd libs/nntp && GOFLAGS=-mod=mod go test -race ./...)   # TestBasics already fails upstream
+(cd libs/nntp && GOFLAGS=-mod=mod go test -race ./...)   # TestBasics fails upstream, passes here
 ```
 
 The vendored libraries (`libs/nntp`, `libs/nntpPool`, `libs/nntpDirectSearch`) were first
@@ -368,11 +371,12 @@ and fix:
 | # | Finding |
 |---|---|
 | 1 | `parseDate` ignores the numeric offset when a zone comment follows (`-0800 (UTC)`) |
-| 2 | Data race: `NNTPConn.Close()` while a read is still running |
+| 2 | Data race: `NNTPConn.Close()` / `Quit` while a read is still running (crash) |
 | 3 | Truncated compressed answers from one provider (client workaround + TERMINATOR) |
 | 4 | `TestBasics` fails |
 | 5 | Three avoidable round trips per overview request |
 | 6 | The direct search reads far more data than needed |
+| 7 | A whole NZB download from a search engine gets 30 s |
 
 ---
 
