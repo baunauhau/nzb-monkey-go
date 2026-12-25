@@ -13,6 +13,11 @@
   overview windows) and their settings `fast_scan`, `step`, `boundaries_scanner_step`,
   `probing`; unknown keys in an existing config are ignored
 
+#### latest
+
+- directsearch: fix: better handling of overview timeouts and cancellation
+- general: update dependencies and Go version to 1.26.0
+
 #### v0.3.3
 
 - directsearch: fix: avoid overview reader restart deadlock on simultaneous timeouts during message scan
