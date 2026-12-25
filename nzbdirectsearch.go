@@ -537,18 +537,26 @@ func estimateArticle(points []nntpDirectSearch.DatePoint, t time.Time) (uint, bo
 }
 
 // describeBoundary tells how the article at the date was found, for users following the
-// search: "from cache: too early -> fits" or "from server: too early -> too late -> fits".
+// search: "from cache -> too early -> fits" or "from server -> too early (3x) -> too late -> fits".
 func describeBoundary(b nntpDirectSearch.FastBoundary) string {
 	words := []string{"from server"}
 	if b.FromCache {
 		words[0] = "from cache"
 	}
-	for _, v := range b.Steps {
-		if v < 0 {
-			words = append(words, "too early")
-		} else {
-			words = append(words, "too late")
+	for i := 0; i < len(b.Steps); {
+		j := i
+		for j < len(b.Steps) && b.Steps[j] == b.Steps[i] {
+			j++
 		}
+		w := "too late"
+		if b.Steps[i] < 0 {
+			w = "too early"
+		}
+		if j-i > 1 {
+			w = fmt.Sprintf("%s (%dx)", w, j-i)
+		}
+		words = append(words, w)
+		i = j
 	}
 	return strings.Join(words, " -> ") + " -> fits"
 }

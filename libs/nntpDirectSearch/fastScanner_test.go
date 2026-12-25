@@ -30,6 +30,7 @@ type fakeNNTP struct {
 	cutRange  [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
 	overHang  int    // the first XOVER covering this article sends the lines before it, then hangs
 	overHung  atomic.Bool
+	dateDelay func(a, b int) time.Duration // optional: delay of an XHDR Date answer
 	xoverReqs atomic.Int64
 	xhdrCalls atomic.Int64
 	xhdrArts  atomic.Int64
@@ -144,6 +145,12 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				w.Flush()
 				time.Sleep(time.Hour)
 				return
+			}
+			if f.dateDelay != nil && strings.EqualFold(cmd[1], "Date") {
+				if d := f.dateDelay(a, b); d > 0 {
+					w.Flush()
+					time.Sleep(d)
+				}
 			}
 			if a == f.hangChunk && f.hung.CompareAndSwap(false, true) {
 				w.Flush()
@@ -564,4 +571,55 @@ func TestFastOverviewsTakeOver(t *testing.T) {
 		t.Fatalf("took %s: the hanging range was not taken over", d)
 	}
 	t.Logf("%s, %d XOVER requests", time.Since(start).Round(10*time.Millisecond), f.xoverReqs.Load())
+}
+
+// slow date probes must not hold up the lookup: after fastProbeHedge the next free
+// connection probes next to them, and the lookup ends without waiting for them
+func TestFastBoundariesSlowProbes(t *testing.T) {
+	defer func(h time.Duration) { fastProbeHedge = h }(fastProbeHedge)
+	fastProbeHedge = 100 * time.Millisecond
+	f := newFakeNNTP()
+	var stalled, endStalled atomic.Int64
+	var firstEnd, lastEnd atomic.Bool
+	f.dateDelay = func(a, b int) time.Duration {
+		// the first probe of each group end stalls: the lookup needs both ends, so only a
+		// second copy on another connection gets it done in time
+		if (a == 1 && firstEnd.CompareAndSwap(false, true)) || (b == f.total && lastEnd.CompareAndSwap(false, true)) {
+			endStalled.Add(1)
+			return 3 * time.Second
+		}
+		near := (a > 48000 && a < 52000) || (a > 148000 && a < 152000)
+		if near && b-a+1 < dateCheckWindow && stalled.Add(1) <= 3 {
+			return 3 * time.Second // and the first three probes close to a date
+		}
+		return 0
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	targets := []time.Time{fakeEpoch.Add(50000 * time.Second), fakeEpoch.Add(150000 * time.Second)}
+	t0 := time.Now()
+	res, err := ds.FastBoundaries(targets, 30*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > 2*time.Second {
+		t.Fatalf("lookup took %v: it waited for stalled probes", d)
+	}
+	if stalled.Load() < 3 || endStalled.Load() != 2 {
+		t.Fatalf("only %d+%d stalled probes: the test proves nothing", stalled.Load(), endStalled.Load())
+	}
+	for i, want := range []uint{50000, 150000} {
+		r := res[i]
+		if r.Low.MessageID > want+fastProbeWindow || r.High.MessageID+fastProbeWindow < want || r.High.MessageID-r.Low.MessageID > 200 {
+			t.Errorf("target %d: bracket %d-%d for %d", i, r.Low.MessageID, r.High.MessageID, want)
+		}
+	}
+}
+
+// a date older than a year gets probes spread over the group from the start; a recent one
+// only the galloping probes from the newest end
+func TestFastBoundariesOldSpread(t *testing.T) {
+	if !hasOld([]time.Time{time.Now().Add(-400 * 24 * time.Hour)}, time.Now()) || hasOld([]time.Time{time.Now().Add(-30 * 24 * time.Hour)}, time.Now()) {
+		t.Fatal("hasOld")
+	}
 }

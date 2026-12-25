@@ -1,26 +1,43 @@
 package nntpDirectSearch
 
-// FastBoundaries: date -> article number for several dates at once, with few round trips.
+// FastBoundaries: date -> article number for several dates at once, without rounds.
 //
-// Each probe reads only the Date header of a small window (XHDR Date), and probes run in
-// parallel on separate connections (pipelining them on one connection does not help:
-// servers like the test provider answer pipelined requests one after another, and each probe into an
-// old range can be slow).
+// Every connection runs one probe at a time. When an answer comes in, the brackets are
+// updated at once and every free connection gets the next probe where it helps most:
 //
-//   round 1: galloping probes at geometric distances from the newest article
-//            (1k, 4k, 16k, ... articles back) -> a bracket per date without knowing the
-//            posting rate
-//   round 2+: evenly spaced probes inside each bracket -> (k+1)-fold narrower per round
+//  1. a check of the ends of a nearly finished bracket (5 articles, median)
+//  2. a probe inside the open bracket with the most room per probe in flight: at the
+//     interpolated position of its date first, then in the middle of the widest gap
+//     between known points and probes in flight
 //
-// Date headers are set by the posters and scatter (clock skew, long uploads), so a probe
-// uses the median of its window and a date counts as found once its bracket spans less
-// than the tolerance.
+// The first probes: both ends of the group (5 articles each), plus
+//   - with cached points around a date: nothing more (the cached points are taken as
+//     provisional points; every point a bracket ends on is checked before it counts)
+//   - otherwise galloping from the newest article (1k, 4k, 16k, ... back), which brackets
+//     a date without knowing the posting rate; for a date older than a year also the
+//     remaining connections spread evenly over the group; with a cache, a few probes for
+//     the parts of the group the cache has no point in yet (so a group used again gets a
+//     coarse map of about 30 points)
+//
+// A probe reads the Date header of one article: measured on a large provider, one article
+// answers about 40 % faster than 20 and gives a quarter of the slow answers (> 3 s). A
+// single date can be wrong (a repost, a wrong clock), so the ends of every bracket are
+// checked again with a 5-article median before the bracket counts.
+//
+// Nothing waits for a slow probe: after fastProbeHedge it no longer holds its place, so
+// the next free connection may probe next to it. Probes still running at the end are left
+// to finish; their dates go to the date cache.
+//
+// A date is found once its bracket spans at most FastBoundariesMinSpan articles or the
+// tolerance of time.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tensai75/nntp"
@@ -31,16 +48,23 @@ import (
 type FastBoundary struct {
 	Target    time.Time
 	Low, High BoundariesScannerResultMessage
-	// for progress output: whether the first round started from cached points, and per
-	// probe round whether the probe closest to the target was too early (-1) or too late (+1)
+	// for progress output: whether the search started from cached points, and per new
+	// bracket end whether the probe was too early (-1) or too late (+1)
 	FromCache bool
 	Steps     []int8
 }
 
 const (
-	fastProbeWindow = 20 // articles per probe (median of their dates)
-	fastMaxRounds   = 12
+	fastProbeWindow = 20 // articles per probe of the date cache builder (median of their dates)
+	dateCheckWindow = 5  // articles per check of a bracket end (and at the group ends)
+	dateMapPoints   = 30 // a group's coarse map in the date cache: about this many points
+	dateStall       = 20 * time.Second
+	oldDate         = 365 * 24 * time.Hour // from this age on, the first probes also spread
+	maxProbeCopies  = 3                    // probes of one article at the same time
 )
+
+// ErrNoDates: no probe returned a date.
+var ErrNoDates = errors.New("no article dates found")
 
 type probeResult struct {
 	num  uint
@@ -55,19 +79,34 @@ type groupScope struct {
 	first, last uint
 }
 
+// BoundaryHooks are optional callbacks of FastBoundariesInGroupWith.
+type BoundaryHooks struct {
+	// Window gets bounds of the span from the first target to the second as they narrow:
+	// at least min and at most max articles.
+	Window func(min, max uint)
+	// Cap, if set and above 0, lowers the connections used while the lookup runs (a
+	// search in another group started).
+	Cap *atomic.Int32
+}
+
 // FastBoundaries finds the article brackets for all targets in the current group.
 func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Duration, iterationFunc func()) ([]FastBoundary, error) {
 	if ds.group == "" {
 		return nil, ErrNoGroupSelected
 	}
 	sc := groupScope{ds.group, ds.groupFirstArticle, ds.groupLastArticle}
-	return ds.fastBoundaries(sc, targets, tolerance, int(ds.config.Connections), iterationFunc)
+	return ds.fastBoundaries(sc, targets, tolerance, int(ds.config.Connections), iterationFunc, BoundaryHooks{})
 }
 
 // FastBoundariesInGroup is FastBoundaries for any group without selecting it: safe to run
 // for several groups at the same time. conns limits the connections it uses (0 = all);
 // first and last are the group's article range.
 func (ds *DirectSearch) FastBoundariesInGroup(group string, targets []time.Time, tolerance time.Duration, conns int, iterationFunc func()) (result []FastBoundary, first, last uint, err error) {
+	return ds.FastBoundariesInGroupWith(group, targets, tolerance, conns, BoundaryHooks{})
+}
+
+// FastBoundariesInGroupWith is FastBoundariesInGroup with hooks.
+func (ds *DirectSearch) FastBoundariesInGroupWith(group string, targets []time.Time, tolerance time.Duration, conns int, hooks BoundaryHooks) (result []FastBoundary, first, last uint, err error) {
 	conn, err := ds.pool.Get(ds.ctx)
 	if err != nil {
 		return nil, 0, 0, err
@@ -84,270 +123,545 @@ func (ds *DirectSearch) FastBoundariesInGroup(group string, targets []time.Time,
 		conns = int(ds.config.Connections)
 	}
 	sc := groupScope{group, uint(f), uint(l)}
-	result, err = ds.fastBoundaries(sc, targets, tolerance, conns, iterationFunc)
+	result, err = ds.fastBoundaries(sc, targets, tolerance, conns, nil, hooks)
 	return result, sc.first, sc.last, err
 }
 
-func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, tolerance time.Duration, conns int, iterationFunc func()) ([]FastBoundary, error) {
-	if len(targets) == 0 {
+func (ds *DirectSearch) fastBoundaries(sc groupScope, targets []time.Time, tolerance time.Duration, conns int, iterationFunc func(), hooks BoundaryHooks) ([]FastBoundary, error) {
+	if len(targets) == 0 || sc.first > sc.last {
 		return nil, nil
-	}
-	if iterationFunc == nil {
-		iterationFunc = func() {}
 	}
 	if tolerance <= 0 {
 		tolerance = time.Minute
 	}
-	first, last := sc.first, sc.last
-	known := map[uint]time.Time{} // article -> median date of its probe window
+	d := &dateSearch{ds: ds, sc: sc, targets: targets, tolerance: tolerance,
+		first: int(sc.first), last: int(sc.last), workers: max(1, conns),
+		minSpan:    max(int(ds.config.FastBoundariesMinSpan), dateCheckWindow),
+		hedgeAfter: fastProbeHedge, iteration: iterationFunc, hooks: hooks,
+		known: map[int]time.Time{}, checked: map[int]bool{}, probed: map[int]bool{},
+		noDate: map[int]bool{}, fails: map[int]int{}, flight: map[int]flying{},
+		results: make(chan dateResult), finished: make(chan struct{})}
+	if d.hedgeAfter <= 0 {
+		d.hedgeAfter = 1500 * time.Millisecond
+	}
+	defer close(d.finished)
+	t0 := time.Now()
+	out, err := d.run(ds.ctx)
+	ds.log(fmt.Sprintf("FastBoundaries %s: %d probes (%d checks, %d map, %d first) in %s, err %v", sc.name,
+		d.probes, d.checks, d.maps, d.firstProbes, time.Since(t0).Round(time.Millisecond), err))
+	return out, err
+}
 
-	steps := make([][]int8, len(targets))
-	fromCache := make([]bool, len(targets))
-	verdicts := func(nums []uint, which []int) {
-		for _, i := range which {
-			t := targets[i]
-			var best time.Duration = -1
-			var v int8
-			for _, n := range nums {
-				d, ok := known[n]
-				if !ok {
-					continue
-				}
-				diff := d.Sub(t)
-				if diff < 0 {
-					diff = -diff
-				}
-				if best < 0 || diff < best {
-					best, v = diff, 1
-					if d.Before(t) {
-						v = -1
-					}
-				}
-			}
-			if best >= 0 {
-				steps[i] = append(steps[i], v)
-			}
-		}
-	}
-	all := make([]int, len(targets))
-	for i := range all {
-		all[i] = i
-	}
+type dateSearch struct {
+	ds                *DirectSearch
+	sc                groupScope
+	targets           []time.Time
+	tolerance         time.Duration
+	first, last       int
+	workers           int
+	minSpan           int
+	hedgeAfter        time.Duration
+	iteration         func()
+	hooks             BoundaryHooks
+	known             map[int]time.Time // article -> date (probed, or cached until checked)
+	checked           map[int]bool      // dated from a 5-article median
+	probed            map[int]bool      // dated by a probe of this search (not only cached)
+	noDate            map[int]bool      // probed, no date
+	fails             map[int]int       // failed probes per article
+	flight            map[int]flying    // probe id -> probe in flight
+	nextID            int
+	endKey            int // the newest end's probe
+	lastMin, lastMax  int
+	fromCache         []bool
+	steps             [][]int8
+	lastLo, lastHi    []int
+	probes, checks    int
+	maps, firstProbes int
+	lastErr           error
+	results           chan dateResult
+	finished          chan struct{}
+}
 
-	probe := func(nums []uint) error {
-		var todo []uint
-		seen := map[uint]bool{}
-		for _, n := range nums {
-			if _, ok := known[n]; !ok && !seen[n] {
-				seen[n] = true
-				todo = append(todo, n)
-			}
-		}
-		t0 := time.Now()
-		res, err := ds.probeDates(sc, todo, conns)
-		ds.log(fmt.Sprintf("FastBoundaries %s: %d probes in %s", sc.name, len(todo), time.Since(t0).Round(time.Millisecond)))
-		for _, r := range res {
-			if r.ok {
-				known[r.num] = r.date
-			}
-		}
-		iterationFunc()
-		return err
-	}
+type flying struct {
+	n     int
+	start time.Time
+	check bool
+}
 
-	minSpan := max(uint(fastProbeWindow), ds.config.FastBoundariesMinSpan)
+type dateResult struct {
+	id, n, a, b int
+	dates       []time.Time
+	err         error
+}
 
-	// round 1: both ends of the group, plus
-	//   - with a date cache: the cached points next to each target (checked again here)
-	//     and probes interpolated between them, so the first round already narrows to
-	//     about the spacing of the cache
-	//   - for targets without cached points on both sides: galloping from the newest end
-	nums := []uint{first, last - min(last-first, fastProbeWindow)}
-	gallop := true
-	if ds.dateCache != nil {
-		cLo, cHi := cachedNeighbours(ds.dateCache.Points(sc.name), first, last, targets)
-		gallop = false
-		byRange := map[[2]uint][]time.Time{}
-		ends := map[[2]uint][2]DatePoint{}
-		for i, t := range targets {
-			if cLo[i].Article == 0 || cHi[i].Article == 0 {
-				gallop = true
-				continue
+func (d *dateSearch) run(ctx context.Context) ([]FastBoundary, error) {
+	cache := d.ds.dateCache
+	d.fromCache = make([]bool, len(d.targets))
+	d.steps = make([][]int8, len(d.targets))
+	d.lastLo, d.lastHi = make([]int, len(d.targets)), make([]int, len(d.targets))
+	var seed []int
+	needGallop := true
+	if cache != nil {
+		pts := cache.Points(d.sc.name)
+		for _, pt := range pts {
+			if int(pt.Article) > d.first && int(pt.Article) < d.last && !pt.Date.IsZero() {
+				d.known[int(pt.Article)] = pt.Date
 			}
-			fromCache[i] = true
-			key := [2]uint{cLo[i].Article, cHi[i].Article}
-			byRange[key] = append(byRange[key], t)
-			ends[key] = [2]DatePoint{cLo[i], cHi[i]}
 		}
-		ds.log(fmt.Sprintf("FastBoundaries %s: date cache brackets %d of %d targets", sc.name, func() (n int) {
-			for _, ts := range byRange {
-				n += len(ts)
-			}
-			return
-		}(), len(targets)))
-		if len(byRange) > 0 {
-			k := max(3, min(24, conns/len(byRange)))
-			for key, ts := range byRange {
-				e := ends[key]
-				nums = append(nums, e[0].Article, e[1].Article)
-				nums = append(nums, bracketProbes(e[0].Article, e[1].Article, e[0].Date, e[1].Date, ts, k, minSpan)...)
+		lo, hi := cachedNeighbours(pts, d.sc.first, d.sc.last, d.targets)
+		needGallop = false
+		for i := range d.targets {
+			if lo[i].Article != 0 && hi[i].Article != 0 {
+				d.fromCache[i] = true
+			} else {
+				needGallop = true
 			}
 		}
 	}
-	if gallop {
-		for d := uint(1000); d < last-first; d *= 4 {
-			nums = append(nums, last-d)
-			if d > (^uint(0))/8 {
-				break
+	for i, t := range d.targets {
+		d.lastLo[i], d.lastHi[i] = d.bracket(t)
+	}
+	d.launch(ctx, d.first, d.first, min(d.last, d.first+dateCheckWindow-1), true)
+	// the newest end is keyed at the start of its window, so a date after the group gets a
+	// bracket ending on the last article without a date ("up to the newest article")
+	d.endKey = max(d.first, d.last-dateCheckWindow+1)
+	d.launch(ctx, d.endKey, d.endKey, d.last, true)
+	if needGallop {
+		for g := 1000; g < d.last-d.first; g *= 4 {
+			seed = append(seed, d.last-g)
+		}
+		if spread := d.workers - len(seed) - 2; spread > 0 && hasOld(d.targets, time.Now()) {
+			step := float64(d.last-d.first) / float64(spread+1)
+			for j := 1; j <= spread; j++ {
+				seed = append(seed, d.first+int(step*float64(j)))
+			}
+		} else if cache != nil {
+			for _, n := range d.mapGaps(max(1, d.workers/4)) {
+				seed = append(seed, n)
+				d.maps++
 			}
 		}
 	}
-	if err := probe(nums); err != nil && len(known) == 0 {
-		return nil, err
-	}
-	verdicts(nums, all)
-	if ds.dateCache != nil {
-		defer func() {
-			pts := make([]DatePoint, 0, len(known))
-			for n, d := range known {
-				pts = append(pts, DatePoint{Article: n, Date: d})
-			}
-			ds.dateCache.Add(sc.name, pts)
-		}()
-	}
-
-	type state struct {
-		lo, hi uint
-		done   bool
-	}
-	st := make([]state, len(targets))
-	bracket := func(t time.Time) (uint, uint) {
-		keys := make([]uint, 0, len(known))
-		for n := range known {
-			keys = append(keys, n)
-		}
-		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-		lo, hi := first, last
-		for _, n := range keys { // first probe at/after t (from the old end) bounds it above
-			if !known[n].Before(t) {
-				hi = n
-				break
-			}
-			lo = n
-		}
-		return lo, hi
-	}
-
-	for round := 0; round < fastMaxRounds; round++ {
-		// open brackets; targets sharing a bracket share its probes
-		type open struct {
-			lo, hi  uint
-			targets []time.Time
-		}
-		var brackets []*open
-		byRange := map[[2]uint]*open{}
-		for i, t := range targets {
-			if st[i].done {
-				continue
-			}
-			lo, hi := bracket(t)
-			st[i].lo, st[i].hi = lo, hi
-			dlo, okLo := known[lo]
-			dhi, okHi := known[hi]
-			if hi-lo <= minSpan || (okLo && okHi && dhi.Sub(dlo) <= tolerance) ||
-				(lo == first && okLo && !dlo.Before(t)) || (hi == last && okHi && dhi.Before(t)) {
-				st[i].done = true
-				continue
-			}
-			b := byRange[[2]uint{lo, hi}]
-			if b == nil {
-				b = &open{lo: lo, hi: hi}
-				byRange[[2]uint{lo, hi}] = b
-				brackets = append(brackets, b)
-			}
-			b.targets = append(b.targets, t)
-		}
-		if len(brackets) == 0 {
+	for _, n := range seed {
+		if len(d.flight) >= d.workers {
 			break
 		}
-		var desc []string
-		for _, b := range brackets {
-			desc = append(desc, fmt.Sprintf("%d targets in %d articles/%s", len(b.targets), b.hi-b.lo, known[b.hi].Sub(known[b.lo]).Round(time.Second)))
+		if d.copies(n, false) == 0 && n > d.first && n < d.last {
+			d.launch(ctx, n, n, n, false)
 		}
-		ds.log(fmt.Sprintf("FastBoundaries %s round %d: %v", sc.name, round, desc))
-
-		k := max(3, min(24, conns/len(brackets)))
-		var next []uint
-		for _, b := range brackets {
-			next = append(next, bracketProbes(b.lo, b.hi, known[b.lo], known[b.hi], b.targets, k, minSpan)...)
-		}
-		if err := probe(next); err != nil && len(known) == 0 {
-			return nil, err
-		}
-		var stillOpen []int
-		for i := range targets {
-			if !st[i].done {
-				stillOpen = append(stillOpen, i)
-			}
-		}
-		verdicts(next, stillOpen)
 	}
-
-	out := make([]FastBoundary, len(targets))
-	for i, t := range targets {
-		lo, hi := bracket(t)
-		out[i] = FastBoundary{
-			Target:    t,
-			Low:       BoundariesScannerResultMessage{MessageID: lo, Date: known[lo]},
-			High:      BoundariesScannerResultMessage{MessageID: hi, Date: known[hi]},
-			FromCache: fromCache[i],
-			Steps:     steps[i],
+	d.firstProbes = d.probes
+	if !needGallop {
+		d.fill(ctx)
+	}
+	tick := time.NewTicker(d.hedgeAfter / 2)
+	defer tick.Stop()
+	for !d.allDone() && len(d.flight) > 0 {
+		select {
+		case r := <-d.results:
+			d.apply(r)
+			d.window()
+			if d.iteration != nil {
+				d.iteration()
+			}
+		case <-tick.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
+		d.fill(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if len(d.probed) == 0 {
+		if d.lastErr != nil {
+			return nil, d.lastErr
+		}
+		return nil, ErrNoDates
+	}
+	if cache != nil {
+		cache.Add(d.sc.name, d.consistent())
+	}
+	out := make([]FastBoundary, len(d.targets))
+	for i, t := range d.targets {
+		lo, hi := d.bracket(t)
+		out[i] = FastBoundary{Target: t,
+			Low:       BoundariesScannerResultMessage{MessageID: uint(lo), Date: d.known[lo]},
+			High:      BoundariesScannerResultMessage{MessageID: uint(hi), Date: d.known[hi]},
+			FromCache: d.fromCache[i], Steps: d.steps[i]}
 	}
 	return out, nil
 }
 
-// bracketProbes places k probes inside lo..hi. Where both ends have a date, the position of
-// each target is estimated by linear interpolation (posting rates change slowly) and most
-// probes are clustered around the estimates; the rest are spread evenly so a bad estimate
-// (a gap, a burst of posts) still narrows the bracket at least (u+1)-fold.
-func bracketProbes(lo, hi uint, dlo, dhi time.Time, targets []time.Time, k int, minSpan uint) []uint {
-	span := hi - lo
-	seen := map[uint]bool{}
-	var out []uint
-	add := func(n uint) {
-		if n > lo && n < hi && !seen[n] {
-			seen[n] = true
+func hasOld(targets []time.Time, now time.Time) bool {
+	for _, t := range targets {
+		if now.Sub(t) > oldDate {
+			return true
+		}
+	}
+	return false
+}
+
+// window reports the bounds of the span from the first target to the second.
+func (d *dateSearch) window() {
+	if d.hooks.Window == nil || len(d.targets) < 2 {
+		return
+	}
+	lo0, hi0 := d.bracket(d.targets[0])
+	lo1, hi1 := d.bracket(d.targets[1])
+	mn, mx := max(0, lo1-hi0), hi1-lo0+1
+	if mn != d.lastMin || mx != d.lastMax {
+		d.lastMin, d.lastMax = mn, mx
+		d.hooks.Window(uint(mn), uint(mx))
+	}
+}
+
+// width: the probes at the same time now.
+func (d *dateSearch) width() int {
+	if d.hooks.Cap != nil {
+		if c := int(d.hooks.Cap.Load()); c > 0 {
+			return min(d.workers, c)
+		}
+	}
+	return d.workers
+}
+
+// launch starts a probe of the articles a..b for article n. Its answer goes to the
+// search, or, once the search is over, to the date cache.
+func (d *dateSearch) launch(ctx context.Context, n, a, b int, check bool) {
+	d.nextID++
+	id := d.nextID
+	d.flight[id] = flying{n, time.Now(), check}
+	d.probes++
+	go func() {
+		dates, err := d.ds.probeDateRange(ctx, d.sc.name, a, b)
+		select {
+		case d.results <- dateResult{id, n, a, b, dates, err}:
+		case <-d.finished:
+			if c := d.ds.dateCache; c != nil && err == nil && len(dates) > 0 {
+				c.Add(d.sc.name, []DatePoint{{Article: uint(n), Date: medianDate(dates)}})
+			}
+		}
+	}()
+}
+
+// probeDateRange reads the Date headers of the articles a..b on a connection of its own; a
+// connection that sends nothing for dateStall is cut.
+func (ds *DirectSearch) probeDateRange(ctx context.Context, group string, a, b int) ([]time.Time, error) {
+	conn, err := ds.getConnIn(ctx, group)
+	if err != nil {
+		return nil, err
+	}
+	stall := time.AfterFunc(dateStall, conn.Abort)
+	var dates []time.Time
+	err = conn.HeaderLines("Date", a, b, func(_ int, v []byte) error {
+		if t, err := nntp.ParseDate(string(v)); err == nil {
+			dates = append(dates, t)
+		}
+		return nil
+	})
+	stall.Stop()
+	if err != nil {
+		conn.Close()
+	}
+	ds.pool.Put(conn)
+	return dates, err
+}
+
+func medianDate(ds []time.Time) time.Time {
+	sort.Slice(ds, func(a, b int) bool { return ds[a].Before(ds[b]) })
+	return ds[len(ds)/2]
+}
+
+func (d *dateSearch) apply(r dateResult) {
+	delete(d.flight, r.id)
+	check := r.b-r.a+1 >= dateCheckWindow || (r.a == d.first && r.b == d.last)
+	if d.checked[r.n] && !check {
+		return // a hedged single probe of a point checked meanwhile
+	}
+	if r.err != nil {
+		d.lastErr = r.err
+		if d.fails[r.n]++; d.fails[r.n] >= 2 && d.copies(r.n, check) == 0 {
+			if _, ok := d.known[r.n]; ok {
+				d.checked[r.n] = true // cannot check it: keep what we have
+			} else {
+				d.noDate[r.n] = true
+			}
+		}
+		return
+	}
+	if len(r.dates) == 0 {
+		if d.probed[r.n] {
+			return // another copy found a date
+		}
+		delete(d.known, r.n) // a cached point that expired
+		d.noDate[r.n] = true
+		return
+	}
+	d.known[r.n] = medianDate(r.dates)
+	d.probed[r.n] = true
+	if check {
+		d.checked[r.n] = true
+	}
+	for i, t := range d.targets { // progress: which side of a date the probe fell on
+		lo, hi := d.bracket(t)
+		if lo != d.lastLo[i] && lo == r.n {
+			d.steps[i] = append(d.steps[i], -1)
+		} else if hi != d.lastHi[i] && hi == r.n {
+			d.steps[i] = append(d.steps[i], 1)
+		}
+		d.lastLo[i], d.lastHi[i] = lo, hi
+	}
+}
+
+// bracket: lo is the last known point before t, hi the first at or after it.
+func (d *dateSearch) bracket(t time.Time) (int, int) {
+	keys := make([]int, 0, len(d.known))
+	for n := range d.known {
+		keys = append(keys, n)
+	}
+	sort.Ints(keys)
+	lo, hi := d.first, d.last
+	for _, n := range keys {
+		if !d.known[n].Before(t) {
+			hi = n
+			break
+		}
+		lo = n
+	}
+	return lo, hi
+}
+
+// narrow: the bracket is small enough (its ends may still need a check).
+func (d *dateSearch) narrow(t time.Time, lo, hi int) bool {
+	dlo, okLo := d.known[lo]
+	dhi, okHi := d.known[hi]
+	return hi-lo <= d.minSpan || (okLo && okHi && dhi.Sub(dlo) <= d.tolerance) ||
+		(lo == d.first && okLo && !dlo.Before(t)) || (hi == d.last && okHi && dhi.Before(t))
+}
+
+// toCheck returns the ends of t's bracket that still need a check: once the bracket is
+// narrow or close to it (16 x minSpan), so the check runs while the last probes narrow it.
+func (d *dateSearch) toCheck(t time.Time, lo, hi int) []int {
+	if !d.narrow(t, lo, hi) && hi-lo > 16*d.minSpan {
+		return nil
+	}
+	var out []int
+	for _, n := range []int{lo, hi} {
+		if _, ok := d.known[n]; ok && !d.checked[n] {
 			out = append(out, n)
 		}
 	}
-	interpolate := !dlo.IsZero() && !dhi.IsZero() && dhi.After(dlo)
-	u := k
-	if interpolate {
-		u = max(2, k/3)
+	return out
+}
+
+func (d *dateSearch) done(t time.Time) bool {
+	lo, hi := d.bracket(t)
+	if len(d.toCheck(t, lo, hi)) > 0 {
+		return false
 	}
-	step := float64(span) / float64(u+1)
-	for j := 1; j <= u; j++ {
-		add(lo + uint(step*float64(j)))
+	if d.narrow(t, lo, hi) {
+		return true
 	}
-	if !interpolate {
-		return out
+	// nothing more to probe in it (a gap without dates) and nothing in flight there
+	return d.candidate(t, lo, hi) == 0 && d.inside(lo, hi, true) == 0
+}
+
+func (d *dateSearch) allDone() bool {
+	for _, f := range d.flight { // the group's ends bound every bracket: wait for them
+		if f.check && (f.n == d.first || f.n == d.endKey) && !d.probed[f.n] && !d.noDate[f.n] {
+			return false
+		}
 	}
-	per := max(1, (k-u)/len(targets))
-	// cluster width: an eighth of the bracket, but probes at least minSpan/2 apart
-	gap := max(float64(minSpan)/2, float64(span)/8/float64(per))
-	for _, t := range targets {
-		f := float64(t.Sub(dlo)) / float64(dhi.Sub(dlo))
-		f = min(1, max(0, f))
-		g := float64(lo) + f*float64(span)
-		for j := range per {
-			off := (float64(j) - float64(per-1)/2) * gap
-			if per == 1 {
-				off = 0
+	for _, t := range d.targets {
+		if !d.done(t) {
+			return false
+		}
+	}
+	return true
+}
+
+// fresh: a probe in flight that still holds its place.
+func (d *dateSearch) fresh(f flying) bool { return time.Since(f.start) < d.hedgeAfter }
+
+// copies counts the probes in flight for article n (checks or single probes); a fresh one
+// counts as maxProbeCopies, so nothing is sent next to it yet.
+func (d *dateSearch) copies(n int, check bool) int {
+	c := 0
+	for _, f := range d.flight {
+		if f.n == n && f.check == check {
+			if d.fresh(f) {
+				return maxProbeCopies
 			}
-			if p := g + off; p > float64(lo) && p < float64(hi) {
-				add(uint(p))
+			c++
+		}
+	}
+	return c
+}
+
+// inside counts the probes in flight within lo..hi (only fresh ones if freshOnly).
+func (d *dateSearch) inside(lo, hi int, freshOnly bool) int {
+	c := 0
+	for _, f := range d.flight {
+		if f.n > lo && f.n < hi && (!freshOnly || d.fresh(f)) {
+			c++
+		}
+	}
+	return c
+}
+
+// candidate returns the next article to probe inside lo..hi for t, 0 if none: the
+// interpolated position of t first, then the middles of the widest gaps between known
+// points, articles without a date and fresh probes in flight.
+func (d *dateSearch) candidate(t time.Time, lo, hi int) int {
+	cuts := []int{lo, hi}
+	for n := range d.known {
+		if n > lo && n < hi {
+			cuts = append(cuts, n)
+		}
+	}
+	for n := range d.noDate {
+		if n > lo && n < hi {
+			cuts = append(cuts, n)
+		}
+	}
+	for _, f := range d.flight {
+		if f.n > lo && f.n < hi && d.fresh(f) {
+			cuts = append(cuts, f.n)
+		}
+	}
+	sort.Ints(cuts)
+	minGap := max(1, d.minSpan/4, (hi-lo)/(4*d.workers))
+	ok := func(c int) bool {
+		if c <= lo || c >= hi {
+			return false
+		}
+		if d.copies(c, false) >= maxProbeCopies {
+			return false
+		}
+		i := sort.SearchInts(cuts, c)
+		return (i == len(cuts) || cuts[i]-c >= minGap) && (i == 0 || c-cuts[i-1] >= minGap)
+	}
+	dlo, okLo := d.known[lo]
+	dhi, okHi := d.known[hi]
+	if okLo && okHi && dhi.After(dlo) {
+		f := min(1, max(0, float64(t.Sub(dlo))/float64(dhi.Sub(dlo))))
+		if c := lo + int(f*float64(hi-lo)); ok(c) {
+			return c
+		}
+	}
+	best, width := 0, 0
+	for i := 1; i < len(cuts); i++ {
+		if w := cuts[i] - cuts[i-1]; w > width {
+			if c := cuts[i-1] + w/2; ok(c) {
+				best, width = c, w
 			}
+		}
+	}
+	return best
+}
+
+// fill gives every free connection a probe.
+func (d *dateSearch) fill(ctx context.Context) {
+	w := d.width()
+	limit := w + w/2 // room for hedging next to slow probes
+	for len(d.flight) < limit {
+		freshN := 0
+		for _, f := range d.flight {
+			if d.fresh(f) {
+				freshN++
+			}
+		}
+		if freshN >= w {
+			return
+		}
+		// 0. a second copy of a slow probe of a group end
+		started := false
+		for _, n := range []int{d.first, d.endKey} {
+			if !d.probed[n] && !d.noDate[n] && d.copies(n, true) > 0 && d.copies(n, true) < maxProbeCopies {
+				d.launch(ctx, n, n, min(d.last, n+dateCheckWindow-1), true)
+				started = true
+				break
+			}
+		}
+		if started {
+			continue
+		}
+		// 1. checks of bracket ends
+		for _, t := range d.targets {
+			lo, hi := d.bracket(t)
+			for _, n := range d.toCheck(t, lo, hi) {
+				if d.copies(n, true) < maxProbeCopies {
+					a := max(d.first, n-dateCheckWindow/2)
+					b := min(d.last, a+dateCheckWindow-1)
+					d.launch(ctx, n, a, b, true)
+					d.checks++
+					started = true
+					break
+				}
+			}
+			if started {
+				break
+			}
+		}
+		if started {
+			continue
+		}
+		// 2. the open bracket with the most room per probe in flight
+		best, room := 0, -1.0
+		for _, t := range d.targets {
+			lo, hi := d.bracket(t)
+			if d.narrow(t, lo, hi) {
+				continue
+			}
+			c := d.candidate(t, lo, hi)
+			if c == 0 {
+				continue
+			}
+			if r := float64(hi-lo) / float64(1+d.inside(lo, hi, true)); r > room {
+				best, room = c, r
+			}
+		}
+		if best == 0 {
+			return
+		}
+		d.launch(ctx, best, best, best, false)
+	}
+}
+
+// mapGaps returns up to n articles in the parts of the group (of dateMapPoints) without a
+// known point.
+func (d *dateSearch) mapGaps(n int) []int {
+	span := d.last - d.first
+	if span < dateMapPoints*d.minSpan {
+		return nil
+	}
+	covered := make([]bool, dateMapPoints)
+	for a := range d.known {
+		covered[min(dateMapPoints-1, (a-d.first)*dateMapPoints/span)] = true
+	}
+	var out []int
+	for i := range dateMapPoints {
+		if !covered[i] && len(out) < n {
+			out = append(out, d.first+span*(2*i+1)/(2*dateMapPoints))
+		}
+	}
+	return out
+}
+
+// consistent returns the probed points that fit their probed neighbours (a single date that
+// contradicts them is kept out of the cache).
+func (d *dateSearch) consistent() []DatePoint {
+	var pts []DatePoint
+	for n := range d.probed {
+		pts = append(pts, DatePoint{Article: uint(n), Date: d.known[n]})
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i].Article < pts[j].Article })
+	var out []DatePoint
+	for i, pt := range pts {
+		if d.checked[int(pt.Article)] ||
+			((i == 0 || !pt.Date.Before(pts[i-1].Date)) && (i == len(pts)-1 || !pt.Date.After(pts[i+1].Date))) {
+			out = append(out, pt)
 		}
 	}
 	return out

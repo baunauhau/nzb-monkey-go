@@ -14,7 +14,7 @@ type DatePoint struct {
 
 // DateCache stores date points per group between searches. FastBoundaries only uses them
 // to place its first probes and checks every cached point it relies on, so a stale or wrong
-// entry costs at most a round, never a wrong result. Implementations must be safe for
+// entry costs a few probes, never a wrong result. Implementations must be safe for
 // concurrent use (groups are planned in parallel).
 type DateCache interface {
 	Points(group string) []DatePoint // any order

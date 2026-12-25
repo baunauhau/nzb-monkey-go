@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/Tensai75/nntpDirectSearch"
 	"testing"
 	"time"
 )
@@ -35,5 +36,15 @@ func TestParseDateHint(t *testing.T) {
 		if err != nil || !h.set || !h.center.Equal(c.center) || h.isDay != c.isDay {
 			t.Errorf("%q: got %+v, %v; want center %v isDay %v", c.in, h, err, c.center, c.isDay)
 		}
+	}
+}
+
+func TestDescribeBoundary(t *testing.T) {
+	b := nntpDirectSearch.FastBoundary{FromCache: true, Steps: []int8{-1, -1, -1, 1, -1}}
+	if got, want := describeBoundary(b), "from cache -> too early (3x) -> too late -> too early -> fits"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := describeBoundary(nntpDirectSearch.FastBoundary{}); got != "from server -> fits" {
+		t.Fatalf("got %q", got)
 	}
 }
