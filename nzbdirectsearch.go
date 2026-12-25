@@ -94,6 +94,12 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if conf.Directsearch.Username == "" || conf.Directsearch.Password == "" {
 		return errors.New("no or incomplete credentials for usenet server")
 	}
+	if conf.Directsearch.Host == "" {
+		return errors.New("no usenet server host provided")
+	}
+	if conf.Directsearch.Port <= 0 || conf.Directsearch.Port > 65535 {
+		return fmt.Errorf("invalid usenet server port %d", conf.Directsearch.Port)
+	}
 	if len(args.Groups) == 0 {
 		return errors.New("no groups provided")
 	}
@@ -120,23 +126,28 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 			Log.Warn("No date provided: searching backwards from now (%d hours, setting no_date_hours)", conf.Directsearch.NoDateHours)
 		}
 	}
-	if conf.Directsearch.Connections == 0 {
+	// zero and negative values fall back to the defaults (a negative window gave inverted
+	// date ranges); forward_hours = 0 is a valid choice (only backwards)
+	if conf.Directsearch.Connections <= 0 {
 		conf.Directsearch.Connections = 20
 	}
 	// NZB_MONKEY_CONNS=<n> lowers the number of connections (throughput tests; never above the config)
 	if v := envInt("NZB_MONKEY_CONNS", 0); v > 0 && v < conf.Directsearch.Connections {
 		conf.Directsearch.Connections = v
 	}
-	if conf.Directsearch.Hours == 0 {
-		conf.Directsearch.Hours = 12
+	if conf.Directsearch.Hours <= 0 {
+		conf.Directsearch.Hours = 72
 	}
-	if conf.Directsearch.OverviewTimeout == 0 {
+	if conf.Directsearch.ForwardHours < 0 {
+		conf.Directsearch.ForwardHours = 72
+	}
+	if conf.Directsearch.OverviewTimeout <= 0 {
 		conf.Directsearch.OverviewTimeout = 5
 	}
-	if conf.Directsearch.OverviewRetries == 0 {
+	if conf.Directsearch.OverviewRetries <= 0 {
 		conf.Directsearch.OverviewRetries = 3
 	}
-	if conf.Directsearch.BoundariesScannerTolerance == 0 {
+	if conf.Directsearch.BoundariesScannerTolerance <= 0 {
 		conf.Directsearch.BoundariesScannerTolerance = 30
 	}
 
