@@ -36,7 +36,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,13 +66,17 @@ type FastBoundary struct {
 }
 
 const (
-	fastProbeWindow = 20 // articles per probe of the date cache builder (median of their dates)
-	dateCheckWindow = 5  // articles per check of a bracket end (and at the group ends)
+	dateCheckWindow = 5  // articles per check of a bracket end, at the group ends and per cache build probe
 	dateMapPoints   = 30 // a group's coarse map in the date cache: about this many points
 	dateStall       = 20 * time.Second
 	oldDate         = 365 * 24 * time.Hour // from this age on, the first probes also spread
 	maxProbeCopies  = 3                    // probes of one article at the same time
 )
+
+// fastProbeHedge: after this time a date probe no longer holds its place, so another
+// connection may probe next to it (or send it again). A probe into a range the server has
+// not cached can take several seconds.
+var fastProbeHedge = 1500 * time.Millisecond
 
 // ErrNoDates: no probe returned a date.
 var ErrNoDates = errors.New("no article dates found")
@@ -677,117 +680,4 @@ func (d *dateSearch) consistent() []DatePoint {
 		}
 	}
 	return out
-}
-
-// probeDates returns the median Date of fastProbeWindow articles around each number,
-// probing in parallel over separate connections.
-func (ds *DirectSearch) probeDates(sc groupScope, nums []uint, conns int) ([]probeResult, error) {
-	if len(nums) == 0 {
-		return nil, nil
-	}
-	work := make(chan uint, len(nums))
-	for _, n := range nums {
-		work <- n
-	}
-	close(work)
-	var mu sync.Mutex
-	var out []probeResult
-	var errs []error
-	var wg sync.WaitGroup
-	for range min(len(nums), max(1, conns)) {
-		wg.Go(func() {
-			for n := range work {
-				r, err := ds.probeDateHedged(sc, n)
-				mu.Lock()
-				if err != nil {
-					errs = append(errs, err)
-				} else {
-					out = append(out, r)
-				}
-				mu.Unlock()
-			}
-		})
-	}
-	wg.Wait()
-	if len(out) == 0 && len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return out, nil
-}
-
-// fastProbeHedge: a date probe that has not answered after this time is sent again on a
-// further connection (again after each interval, up to fastProbeCopies) and the first
-// answer wins. A round waits for its slowest probe, and a
-// probe into a range the server has not cached can take several seconds.
-var fastProbeHedge = 1500 * time.Millisecond
-
-const fastProbeCopies = 3 // at most this many requests for one probe at a time
-
-func (ds *DirectSearch) probeDateHedged(sc groupScope, n uint) (probeResult, error) {
-	type answer struct {
-		r   probeResult
-		err error
-	}
-	ch := make(chan answer, fastProbeCopies)
-	run := func() {
-		r, err := ds.probeDate(sc, n)
-		ch <- answer{r, err}
-	}
-	go run()
-	timer := time.NewTimer(fastProbeHedge)
-	defer timer.Stop()
-	pending, started := 1, 1
-	var last answer
-	for pending > 0 {
-		select {
-		case a := <-ch:
-			pending--
-			if a.err == nil {
-				return a.r, nil
-			}
-			last = a
-		case <-timer.C:
-			if fastProbeHedge > 0 && started < fastProbeCopies {
-				started++
-				pending++
-				go run()
-				timer.Reset(fastProbeHedge)
-			}
-		}
-	}
-	return last.r, last.err
-}
-
-func (ds *DirectSearch) probeDate(sc groupScope, n uint) (probeResult, error) {
-	var lastErr error
-	for range max(1, ds.config.OverviewRetries) {
-		conn, err := ds.getConnIn(ds.ctx, sc.name)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var dates []time.Time
-		// window centered on n, so the median date belongs to article n
-		begin := max(sc.first, n-min(n, fastProbeWindow/2))
-		end := min(begin+fastProbeWindow-1, sc.last)
-		err = conn.HeaderLines("Date", int(begin), int(end), func(_ int, v []byte) error {
-			if d, err := nntp.ParseDate(string(v)); err == nil {
-				dates = append(dates, d)
-			}
-			return nil
-		})
-		if err != nil {
-			conn.Close()
-			ds.pool.Put(conn)
-			lastErr = err
-			continue
-		}
-		ds.pool.Put(conn)
-		if len(dates) == 0 {
-			return probeResult{num: n}, nil // gap without articles
-		}
-		sort.Slice(dates, func(i, j int) bool { return dates[i].Before(dates[j]) })
-		return probeResult{num: n, date: dates[len(dates)/2], ok: true}, nil
-	}
-	return probeResult{num: n}, lastErr
 }

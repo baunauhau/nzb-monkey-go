@@ -3,6 +3,7 @@ package nntpDirectSearch
 import (
 	"errors"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -61,7 +62,7 @@ func (ds *DirectSearch) BuildDateCache(group string, opts DateCacheBuildOptions)
 	// first round: the ends of the group (unless known), and a coarse grid on an empty cache;
 	// with cached points it goes on with their gaps (resuming an earlier build)
 	var next []uint
-	for _, n := range []uint{sc.first + fastProbeWindow/2, sc.last - min(sc.last-sc.first, fastProbeWindow/2)} {
+	for _, n := range []uint{sc.first + dateCheckWindow/2, sc.last - min(sc.last-sc.first, dateCheckWindow/2)} {
 		near := false
 		for a := range known {
 			near = near || absDiff(a, n) < 1000
@@ -127,7 +128,7 @@ func cacheGaps(known map[uint]time.Time, tried map[uint]bool, opts DateCacheBuil
 		// done when the points fall into neighbouring Step slots (the file cache keeps one
 		// point per day, so two kept points can be up to two days apart), dates out of order
 		// (noise), or no room for another probe
-		if !db.After(da) || db.UnixNano()/int64(opts.Step)-da.UnixNano()/int64(opts.Step) <= 1 || b-a <= 2*fastProbeWindow {
+		if !db.After(da) || db.UnixNano()/int64(opts.Step)-da.UnixNano()/int64(opts.Step) <= 1 || b-a <= 2*dateCheckWindow {
 			continue
 		}
 		if !db.After(opts.From) || !da.Before(opts.To) {
@@ -171,4 +172,88 @@ func pointsIn(known map[uint]time.Time, from, to time.Time) int {
 		}
 	}
 	return n
+}
+
+// probeDates returns the median date of dateCheckWindow articles around each number,
+// probing in parallel over separate connections; a probe slower than fastProbeHedge gets
+// another copy (up to maxProbeCopies) and the first answer wins.
+func (ds *DirectSearch) probeDates(sc groupScope, nums []uint, conns int) ([]probeResult, error) {
+	if len(nums) == 0 {
+		return nil, nil
+	}
+	work := make(chan uint, len(nums))
+	for _, n := range nums {
+		work <- n
+	}
+	close(work)
+	var mu sync.Mutex
+	var out []probeResult
+	var errs []error
+	var wg sync.WaitGroup
+	for range min(len(nums), max(1, conns)) {
+		wg.Go(func() {
+			for n := range work {
+				r, err := ds.probeDateHedged(sc, n)
+				mu.Lock()
+				if err != nil {
+					errs = append(errs, err)
+				} else {
+					out = append(out, r)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if len(out) == 0 && len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return out, nil
+}
+
+func (ds *DirectSearch) probeDateHedged(sc groupScope, n uint) (probeResult, error) {
+	type answer struct {
+		r   probeResult
+		err error
+	}
+	ch := make(chan answer, maxProbeCopies)
+	run := func() {
+		// window centered on n, so the median date belongs to article n
+		a := max(sc.first, n-min(n, dateCheckWindow/2))
+		b := min(a+dateCheckWindow-1, sc.last)
+		dates, err := ds.probeDateRange(ds.ctx, sc.name, int(a), int(b))
+		r := probeResult{num: n}
+		if err == nil && len(dates) > 0 {
+			r.date, r.ok = medianDate(dates), true
+		}
+		ch <- answer{r, err}
+	}
+	go run()
+	timer := time.NewTimer(fastProbeHedge)
+	defer timer.Stop()
+	pending, started := 1, 1
+	var last answer
+	for pending > 0 {
+		select {
+		case a := <-ch:
+			pending--
+			if a.err == nil {
+				return a.r, nil
+			}
+			last = a
+			if started < maxProbeCopies { // a failed probe is sent again at once
+				started++
+				pending++
+				go run()
+			}
+		case <-timer.C:
+			if fastProbeHedge > 0 && started < maxProbeCopies {
+				started++
+				pending++
+				go run()
+				timer.Reset(fastProbeHedge)
+			}
+		}
+	}
+	return last.r, last.err
 }

@@ -336,7 +336,7 @@ func TestFastBoundaries(t *testing.T) {
 	}
 	want := []uint{50000, 150000, 1, uint(f.total)}
 	for i, r := range res {
-		if r.Low.MessageID > want[i]+fastProbeWindow || r.High.MessageID+fastProbeWindow < want[i] && i < 3 {
+		if r.Low.MessageID > want[i]+bracketSlack || r.High.MessageID+bracketSlack < want[i] && i < 3 {
 			t.Errorf("target %d: bracket %d-%d does not contain %d", i, r.Low.MessageID, r.High.MessageID, want[i])
 		}
 		if i < 2 && r.High.MessageID-r.Low.MessageID > 200 {
@@ -418,7 +418,7 @@ func TestFastBoundariesInGroupParallel(t *testing.T) {
 			}
 			for i, r := range res {
 				// dates scatter (skewed articles), so the bracket may sit a few articles off
-				if r.Low.MessageID > want[i]+fastProbeWindow || r.High.MessageID+fastProbeWindow < want[i] || r.High.MessageID-r.Low.MessageID > 200 {
+				if r.Low.MessageID > want[i]+bracketSlack || r.High.MessageID+bracketSlack < want[i] || r.High.MessageID-r.Low.MessageID > 200 {
 					t.Errorf("group %d target %d: bracket %d-%d for %d", g, i, r.Low.MessageID, r.High.MessageID, want[i])
 				}
 			}
@@ -616,7 +616,7 @@ func TestFastBoundariesSlowProbes(t *testing.T) {
 	}
 	for i, want := range []uint{50000, 150000} {
 		r := res[i]
-		if r.Low.MessageID > want+fastProbeWindow || r.High.MessageID+fastProbeWindow < want || r.High.MessageID-r.Low.MessageID > 200 {
+		if r.Low.MessageID > want+bracketSlack || r.High.MessageID+bracketSlack < want || r.High.MessageID-r.Low.MessageID > 200 {
 			t.Errorf("target %d: bracket %d-%d for %d", i, r.Low.MessageID, r.High.MessageID, want)
 		}
 	}
