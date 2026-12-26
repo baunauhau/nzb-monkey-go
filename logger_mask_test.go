@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -76,6 +77,21 @@ func TestMaskSecretsCredentials(t *testing.T) {
 		"method=create", "nzbget.local:6789/jsonrpc", "other.host/x", "news.example.com", "Authorization: Basic"} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("%q lost:\n%s", keep, out)
+		}
+	}
+}
+
+// TestMaskSecretsQuoted: a secret written with %q (quotes and backslashes escaped) is
+// masked too.
+func TestMaskSecretsQuoted(t *testing.T) {
+	oldArgs, oldConf := args, conf
+	defer func() { args, conf = oldArgs, oldConf }()
+	args.Header, args.Title, args.Password = "Some Post Header", `Mein "Titel" – Teil 1`, `pa"ss\wörd`
+	conf.Directsearch.Password = `srv"pa\ss`
+	out := maskSecrets(fmt.Sprintf("link %q name %q login %q", args.Password, args.Title, conf.Directsearch.Password))
+	for _, secret := range []string{"pa", "Titel", "Teil", "srv"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("%q not masked: %s", secret, out)
 		}
 	}
 }

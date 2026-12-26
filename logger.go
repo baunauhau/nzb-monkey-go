@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -148,8 +149,9 @@ func secretValues() []string {
 		if len(v) < 3 {
 			return // shorter values would mask ordinary text
 		}
+		q := strconv.Quote(v) // as %q writes it (quotes, backslashes, control characters)
 		for _, f := range []string{v, url.QueryEscape(v), url.PathEscape(v), strings.ReplaceAll(url.QueryEscape(v), "+", "%20"),
-			html.EscapeString(v), sanitize.Name(v)} {
+			html.EscapeString(v), q[1 : len(q)-1], sanitize.Name(v)} {
 			if len(f) >= 3 {
 				out = append(out, f)
 			}
