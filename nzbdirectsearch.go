@@ -101,7 +101,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return fmt.Errorf("invalid usenet server port %d", conf.Directsearch.Port)
 	}
 	if len(args.Groups) == 0 {
-		return errors.New("no groups provided")
+		return errors.New("no group provided - the direct search needs the 'g' parameter(s) of the NZBLNK to locate the post")
 	}
 	if args.UnixDate == 0 {
 		// without a date: ask for an approximate date (5 s), otherwise search

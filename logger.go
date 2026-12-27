@@ -171,6 +171,7 @@ func secretValues() []string {
 		conf.Nzbget.BasicauthUsername, conf.Nzbget.BasicauthPassword,
 		conf.Synologyds.Username, conf.Synologyds.Password,
 		conf.Easynews.Username, conf.Easynews.Password,
+		conf.Nzbking.Username, conf.Nzbking.Password,
 		conf.Directsearch.Username, conf.Directsearch.Password,
 	} {
 		add(v)

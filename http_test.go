@@ -37,7 +37,7 @@ func TestSlowDownload(t *testing.T) {
 	defer srv.Close()
 
 	t0 := time.Now()
-	body, err := loadURL(srv.URL + "/steady")
+	body, _, err := loadURL(srv.URL + "/steady")
 	if err != nil {
 		t.Fatalf("steady answer: %v", err)
 	}
@@ -50,14 +50,14 @@ func TestSlowDownload(t *testing.T) {
 
 	pause <- 2 * time.Second
 	t0 = time.Now()
-	if _, err := loadURL(srv.URL + "/pause"); err == nil || !strings.Contains(err.Error(), "no data for") {
+	if _, _, err := loadURL(srv.URL + "/pause"); err == nil || !strings.Contains(err.Error(), "no data for") {
 		t.Fatalf("pause: want 'no data for', got %v", err)
 	}
 	if d := time.Since(t0); d > 1800*time.Millisecond {
 		t.Fatalf("pause noticed only after %v", d)
 	}
 
-	if _, err := loadURL(srv.URL + "/late"); err == nil || !strings.Contains(err.Error(), "no answer within") {
+	if _, _, err := loadURL(srv.URL + "/late"); err == nil || !strings.Contains(err.Error(), "no answer within") {
 		t.Fatalf("late: want 'no answer within', got %v", err)
 	}
 }
@@ -84,7 +84,7 @@ func TestDoRequestReportsUnderlyingError(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := &http.Client{Transport: failingTransport{err: test.err}}
-			_, err := doRequest(client, http.MethodPost, test.url, nil, "", nil)
+			_, _, err := doRequest(client, http.MethodPost, test.url, nil, "", nil)
 			if err == nil {
 				t.Fatal("expected request error")
 			}
@@ -92,5 +92,36 @@ func TestDoRequestReportsUnderlyingError(t *testing.T) {
 				t.Errorf("request error lost its cause: %v", err)
 			}
 		})
+	}
+}
+
+func TestHTTPHelpersReturnHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("X-Response", request.Method)
+		if request.URL.Path == "/failure" {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(writer, "response")
+	}))
+	defer server.Close()
+	if defaultClient.Jar == nil {
+		t.Fatal("default client has no cookie jar")
+	}
+	body, headers, err := loadURL(server.URL)
+	if err != nil || body != "response" || headers.Get("X-Response") != http.MethodGet {
+		t.Errorf("loadURL: body = %q, headers = %v, error = %v", body, headers, err)
+	}
+	bytesBody, headers, err := loadURLWithHeaders(server.URL, nil)
+	if err != nil || string(bytesBody) != "response" || headers.Get("X-Response") != http.MethodGet {
+		t.Errorf("loadURLWithHeaders: body = %q, headers = %v, error = %v", bytesBody, headers, err)
+	}
+	bytesBody, headers, err = postURLWithHeaders(server.URL, strings.NewReader("request"), "text/plain", nil)
+	if err != nil || string(bytesBody) != "response" || headers.Get("X-Response") != http.MethodPost {
+		t.Errorf("postURLWithHeaders: body = %q, headers = %v, error = %v", bytesBody, headers, err)
+	}
+	_, headers, err = loadURL(server.URL + "/failure")
+	if err == nil || headers.Get("X-Response") != http.MethodGet {
+		t.Errorf("failed request: headers = %v, error = %v", headers, err)
 	}
 }

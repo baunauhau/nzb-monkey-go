@@ -8,11 +8,14 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 const defaultTimeout = 30 * time.Second
@@ -27,32 +30,39 @@ var (
 )
 
 // defaultClient is used for all simple HTTP helpers; its limits come from doRequest.
-var defaultClient = &http.Client{}
+// It keeps cookies (the NZBKing sign-in).
+var defaultClient = func() *http.Client {
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		panic(err)
+	}
+	return &http.Client{Jar: jar}
+}()
 
 // loadURL performs a simple GET request and returns the response body as a string.
-func loadURL(rawURL string) (string, error) {
-	body, err := loadURLWithHeaders(rawURL, nil)
-	return string(body), err
+func loadURL(rawURL string) (string, http.Header, error) {
+	body, headers, err := loadURLWithHeaders(rawURL, nil)
+	return string(body), headers, err
 }
 
 // loadURLWithHeaders performs a GET request with optional headers.
-func loadURLWithHeaders(rawURL string, headers map[string]string) ([]byte, error) {
+func loadURLWithHeaders(rawURL string, headers map[string]string) ([]byte, http.Header, error) {
 	return doRequest(defaultClient, http.MethodGet, rawURL, nil, "", headers)
 }
 
 // postURLWithHeaders performs a POST request with a body, content type, and optional headers.
-func postURLWithHeaders(rawURL string, body io.Reader, contentType string, headers map[string]string) ([]byte, error) {
+func postURLWithHeaders(rawURL string, body io.Reader, contentType string, headers map[string]string) ([]byte, http.Header, error) {
 	return doRequest(defaultClient, http.MethodPost, rawURL, body, contentType, headers)
 }
 
 // doRequest is the core HTTP helper. It executes the request using the provided client.
 // A client without its own Timeout gets the limits webTimeout, webIdle and webMax.
-func doRequest(client *http.Client, method string, rawURL string, body io.Reader, contentType string, headers map[string]string) ([]byte, error) {
+func doRequest(client *http.Client, method string, rawURL string, body io.Reader, contentType string, headers map[string]string) ([]byte, http.Header, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), webMax)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for key, value := range headers {
@@ -73,9 +83,9 @@ func doRequest(client *http.Client, method string, rawURL string, body io.Reader
 	resp, err := client.Do(req)
 	if err != nil {
 		if stalled.Load() {
-			return nil, fmt.Errorf("no answer within %v", webTimeout)
+			return nil, nil, fmt.Errorf("no answer within %v", webTimeout)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
@@ -87,16 +97,16 @@ func doRequest(client *http.Client, method string, rawURL string, body io.Reader
 	responseBody, err := io.ReadAll(r)
 	if err != nil {
 		if stalled.Load() {
-			return nil, fmt.Errorf("no data for %v", webIdle)
+			return nil, resp.Header, fmt.Errorf("no data for %v", webIdle)
 		}
-		return nil, err
+		return nil, resp.Header, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s", resp.Status)
+		return nil, resp.Header, fmt.Errorf("%s", resp.Status)
 	}
 
-	return responseBody, nil
+	return responseBody, resp.Header, nil
 }
 
 // idleReader restarts the silence timer with every piece of data that arrives.
@@ -168,5 +178,6 @@ func request(conf any, httpMethod string, path string, headers map[string]string
 	} else {
 		client.Timeout = defaultTimeout
 	}
-	return doRequest(client, httpMethod, u.String(), body, contentType, allHeaders)
+	responseBody, _, err := doRequest(client, httpMethod, u.String(), body, contentType, allHeaders)
+	return responseBody, err
 }

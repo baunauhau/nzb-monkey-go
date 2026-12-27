@@ -18,14 +18,21 @@
   per user; missing host / bad port rejected; negative settings fall back to the defaults;
   NZB files 0644 and the debug log 0600
 - fix: crash when closing a connection during a read (Quit, Close)
+- merged v0.4.0: `skip_check` in [DIRECTSEARCH] now really controls the certificate check
+  (default true, as before); the NZBKing credentials are masked in the log; the `a.b.`
+  prefix of the cache and index builders is expanded only at the start
 - fix: a large NZB from a search engine no longer fails after 30 s
 - removed: the classic scanners (full overview of the whole window, boundary search over
   overview windows) and their settings `fast_scan`, `step`, `boundaries_scanner_step`,
   `probing`; unknown keys in an existing config are ignored
 
-#### latest
+#### v0.4.0
 
-- directsearch: fix: better handling of overview timeouts and cancellation
+- categorize: resolve categories per target and add a default categorization mode
+- darwin: updated build settings for macOS compatibility creating a proper App bundle (thanks @dailytrap and @Houtek)
+- general: several general improvements and fixes (thanks @luni)
+- searchengines: add support for authenticated NZBKing search
+- directsearch: several improvements and fixes for better handling of overview timeouts and cancellation
 - general: update dependencies and Go version to 1.26.0
 
 #### v0.3.3
