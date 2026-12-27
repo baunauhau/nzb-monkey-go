@@ -100,19 +100,10 @@ jobs:
             nzb-monkey-go_*.deb
 
   build-macos-app:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - name: macOS-amd64
-            arch: amd64
-            runner: macos-15-intel
-          # built on the Intel runner too: hosted macOS arm64 runners were often not
-          # available (jobs cancelled after hours in the queue); clang and go build for
-          # arm64 there, the app is the same
-          - name: macOS-arm64
-            arch: arm64
-            runner: macos-15-intel
+    # one Intel job builds both apps: hosted macOS arm64 runners were often not available
+    # (jobs cancelled after hours in the queue), and a single job waits for one runner
+    # instead of two; clang and go build for arm64 there, the app is the same
+    runs-on: macos-15-intel
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -135,24 +126,23 @@ jobs:
           fi
           echo "REF_NAME=${ref_name}" >> "$GITHUB_ENV"
 
-      - name: Build macOS app for ${{ matrix.name }}
+      - name: Build macOS apps (amd64, arm64)
         run: |
-          mkdir -p "builds/${{ matrix.name }}"
-          native=$([ "${{ matrix.arch }}" = arm64 ] && echo arm64 || echo x86_64)
-          CGO_ENABLED=1 CC="xcrun --sdk macosx clang -arch $native" \
-          GOARCH=${{ matrix.arch }} GOOS=darwin go build \
-            -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
-            -o "builds/${{ matrix.name }}/nzb-monkey-go"
-          scripts/package_macos_app.sh \
-            "builds/${{ matrix.name }}/nzb-monkey-go" \
-            "${{ env.REF_NAME }}" \
-            "${{ matrix.arch }}" \
-            "builds/${{ matrix.name }}"
-          ditto -c -k --keepParent \
-            "builds/${{ matrix.name }}/NZBMonkeyGo.app" \
-            "nzb-monkey-go_${{ env.REF_NAME }}-darwin-${{ matrix.arch }}.app.zip"
+          set -e
+          for arch in amd64 arm64; do
+            dir="builds/macOS-$arch"
+            mkdir -p "$dir"
+            native=$([ "$arch" = arm64 ] && echo arm64 || echo x86_64)
+            CGO_ENABLED=1 CC="xcrun --sdk macosx clang -arch $native" \
+            GOARCH=$arch GOOS=darwin go build \
+              -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
+              -o "$dir/nzb-monkey-go"
+            scripts/package_macos_app.sh "$dir/nzb-monkey-go" "${{ env.REF_NAME }}" "$arch" "$dir"
+            ditto -c -k --keepParent "$dir/NZBMonkeyGo.app" \
+              "nzb-monkey-go_${{ env.REF_NAME }}-darwin-$arch.app.zip"
+          done
 
-      - name: Upload Release Asset
+      - name: Upload Release Assets
         if: github.event_name == 'release' || inputs.version != ''
         uses: softprops/action-gh-release@v1
         with:
