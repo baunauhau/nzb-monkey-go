@@ -14,6 +14,13 @@ All measurements: a large European provider, 40 connections, December 2026.
 | 5 | nntp / nntpPool / nntpDirectSearch | 3 extra round trips per overview request | performance |
 | 6 | nntpDirectSearch `MessageScanner` | full XOVER, no compression, no early stop | performance |
 | 7 | nzb-monkey-go `http.go` | 30 s for a whole NZB download | bug |
+| 8 | nzb-monkey-go `nntp.go` | `skip_check` in [DIRECTSEARCH] is read but never used | bug |
+| 9 | nzb-monkey-go `main.go`, `logger.go` | debug log holds the extraction password, the NZBLNK and all credentials | privacy |
+
+**Status in v0.4.0 (checked 2026-12-28):** 1, 2, 4, 5, 6, 7, 8 and 9 are still open
+upstream (nntp v0.1.6, nntpPool v0.1.4, nntpDirectSearch v0.2.3). 3 only matters once
+compression is used, which upstream does not do. All nine are fixed or worked around in
+`turbo`.
 
 ---
 
@@ -280,3 +287,26 @@ NZB (tens of MB for a 100 GB post) can take longer than 30 s although data keeps
 **Fix in the fork** (`057873e`): no limit on the whole request but on silence: 30 s until
 the answer starts, 30 s without data while it arrives (the timer restarts with every read),
 10 minutes in total. Requests to targets with their own configured timeout keep it.
+
+---
+
+## 8. `skip_check` in [DIRECTSEARCH] has no effect (bug)
+
+**File:** `nntp.go`, `initNntpPool`. luni's #57 adds `DirectSearch.SkipCheck` (default
+true) and passes it to the pool, but the merge of #58 kept `SkipSSLCheck: true`, so the
+certificate is never verified even with `skip_check = false`.
+
+**Fix in the fork:** `SkipSSLCheck: conf.Directsearch.SkipCheck`, and the key is listed in
+the generated config.
+
+---
+
+## 9. The debug log holds secrets (privacy)
+
+**Files:** `main.go` (`Log.Info("Password: ...")`, `NZBLNK: ...`), every request URL with an
+API key. With `debug = true` the log file keeps the extraction password, the full NZBLNK
+(with `p=` and `t=`) and credentials such as the SABnzbd API key, Basic auth headers and
+the Synology session id. Users attach such logs to bug reports.
+
+**Fix in the fork:** `maskSecrets` in `logger.go` replaces all of them with `***` in the
+log file (plain, URL-, HTML- and `%q`-encoded); the console still shows them.
