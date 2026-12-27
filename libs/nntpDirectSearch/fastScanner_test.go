@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -36,6 +37,20 @@ type fakeNNTP struct {
 	xoverReqs  atomic.Int64
 	xhdrCalls  atomic.Int64
 	xhdrArts   atomic.Int64
+	// outage: from the outageAfter-th XHDR on, every XHDR closes the connection for outageFor
+	// (forever when outageFor is 0)
+	outageAfter int64
+	outageFor   time.Duration
+	outageStart atomic.Int64
+}
+
+func (f *fakeNNTP) inOutage() bool {
+	if f.outageAfter == 0 || f.xhdrCalls.Load() < f.outageAfter {
+		return false
+	}
+	now := time.Now().UnixNano()
+	f.outageStart.CompareAndSwap(0, now)
+	return f.outageFor == 0 || now-f.outageStart.Load() < int64(f.outageFor)
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -137,6 +152,9 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			var a, b int
 			fmt.Sscanf(cmd[2], "%d-%d", &a, &b)
 			f.xhdrCalls.Add(1)
+			if f.inOutage() {
+				return // the line is down: the connection just ends
+			}
 			if f.badChunk != 0 && a == f.badChunk && !strings.EqualFold(cmd[1], "Date") {
 				fmt.Fprint(w, "503 internal error\r\n")
 				w.Flush()
@@ -471,6 +489,48 @@ func TestFastScanAbortsDeadChunk(t *testing.T) {
 		t.Fatalf("want the dead chunk given up, stats %+v", stats)
 	}
 	t.Logf("done after %s, stats %+v", time.Since(t0).Round(time.Millisecond), stats)
+}
+
+// a short outage (every request fails at once) must not cost the scan: the failures are not
+// counted, the scan pauses and goes on when the server answers again
+func TestFastScanOutage(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.outageAfter, f.outageFor = 10, 2*time.Second
+	ds, done := newTestSearch(t, f)
+	defer done()
+	var stats FastScanStats
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 150000, StopWhenComplete: false, ChunkSize: 5000, Stats: func(s FastScanStats) { stats = s },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+		t.Fatalf("want 1 nzb with 3 files, got %d nzbs", len(nzbs))
+	}
+	if stats.ChunksFailed != 0 || stats.OutageWaits == 0 {
+		t.Fatalf("want no chunk given up and waits for the outage, stats %+v", stats)
+	}
+}
+
+// a server that stays silent ends the scan after OutageTimeout, with ErrServerSilent
+func TestFastScanServerSilent(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.outageAfter = 10
+	ds, done := newTestSearch(t, f)
+	defer done()
+	t0 := time.Now()
+	_, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 150000, StopWhenComplete: false, ChunkSize: 5000, OutageTimeout: 2 * time.Second,
+	}, nil)
+	if !errors.Is(err, ErrServerSilent) {
+		t.Fatalf("want ErrServerSilent, got %v", err)
+	}
+	if d := time.Since(t0); d > 30*time.Second {
+		t.Fatalf("ended only after %v", d)
+	}
 }
 
 // The test provider cuts off the compressed answer for an exact range: the chunk is asked for again in

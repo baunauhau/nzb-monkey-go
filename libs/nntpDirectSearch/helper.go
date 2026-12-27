@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpPool"
 )
 
@@ -39,6 +41,10 @@ func (ds *DirectSearch) getConnIn(ctx context.Context, group string) (*nntpPool.
 	}
 	_, _, _, err = conn.Group(group)
 	if err != nil {
+		var answer nntp.Error
+		if !errors.As(err, &answer) {
+			conn.Close() // no answer (timeout, dead line): the connection is out of step
+		}
 		ds.pool.Put(conn)
 		return nil, err
 	}

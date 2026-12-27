@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpPool"
 	"github.com/Tensai75/nzbparser"
 	"github.com/Tensai75/subjectparser"
@@ -87,6 +88,34 @@ type FastScanOptions struct {
 	// ProbeDelay: probing starts only if there is no hit after this time (0 = at once);
 	// until then the probe connections scan, so posts near the center lose nothing.
 	ProbeDelay time.Duration
+	// OutageTimeout: when requests fail while no request gets any data, the server (or the
+	// line) is down, not the ranges: such failures are not counted, nothing new is sent for
+	// a pause (0.5 s, doubling to 8 s), and the scan ends after this long without any data
+	// (default 1 minute).
+	OutageTimeout time.Duration
+}
+
+// outage pauses: the first wait and the longest one between attempts.
+const (
+	outagePauseMin = 500 * time.Millisecond
+	outagePauseMax = 8 * time.Second
+)
+
+// ErrServerSilent: the server delivered nothing for OutageTimeout.
+var ErrServerSilent = errors.New("the server answered nothing")
+
+// isFinal: answers that will not change by asking again (login refused, no such group,
+// command unknown or refused): the scan ends at once instead of failing every range.
+func isFinal(err error) bool {
+	var e nntp.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Code {
+	case 480, 481, 411, 500, 501:
+		return true
+	}
+	return false
 }
 
 // FastScanStats summarizes a FastMessageScanner run.
@@ -96,6 +125,8 @@ type FastScanStats struct {
 	// them (the result may then be incomplete). FailedArticles: articles in those chunks.
 	ChunksFailed   int
 	FailedArticles uint
+	// OutageWaits: failures taken as the server's (nothing delivered anywhere), not counted
+	OutageWaits    int
 	SubjectsRead   uint64
 	Hits           int
 	StoppedEarly   bool
@@ -250,6 +281,9 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	if opts.StallTimeout <= 0 {
 		opts.StallTimeout = 20 * time.Second
 	}
+	if opts.OutageTimeout <= 0 {
+		opts.OutageTimeout = time.Minute
+	}
 
 	ctx, cancel := context.WithCancel(ds.ctx)
 	defer cancel()
@@ -361,8 +395,22 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		fatalErr error
 		hits     = map[uint]struct{}{}
 		seen     = &completeness{posts: map[string]*postFiles{}}
+		// outage handling (see OutageTimeout): anyData is the last time any request got data
+		anyData     atomic.Int64
+		outageSince time.Time
+		pause       time.Duration
+		pauseUntil  time.Time
+		probeRetry  []uint              // probes lost in an outage, sent again
+		pending     []func(alive bool) // failures waiting for the liveness check
+		checking    bool                // a liveness check is running
+		doneAt      uint                // first article of a chunk read successfully (for the check)
 	)
-
+	recovered := func() { // caller holds mu
+		if !outageSince.IsZero() {
+			ds.log(fmt.Sprintf("Fast scan: the server answers again after %s", time.Since(outageSince).Round(100*time.Millisecond)))
+			outageSince, pause = time.Time{}, 0
+		}
+	}
 	status := func() { // caller holds mu
 		if opts.OnStatus == nil {
 			return
@@ -389,6 +437,83 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		}
 	}
 
+	anyData.Store(time.Now().UnixNano())
+	gotData := func() { anyData.Store(time.Now().UnixNano()) }
+	// suspect: a request sent at sent failed and no request got data since then. Either the
+	// server (or the line) is down, or the range is bad and happens to be the only one in
+	// flight. A small known range read on another connection tells which: resolve(true) when
+	// it delivers (count the failure as usual), resolve(false) when not (an outage: count
+	// nothing, pause before asking again, end after OutageTimeout without data). It returns
+	// false when the failure is plainly the request's (caller holds mu; resolve runs under mu).
+	suspect := func(sent time.Time, err error, resolve func(alive bool)) bool {
+		if anyData.Load() >= sent.UnixNano() || stopped {
+			return false
+		}
+		var answer nntp.Error
+		if errors.As(err, &answer) {
+			return false // the server answered: it is alive
+		}
+		pending = append(pending, resolve)
+		if checking {
+			return true
+		}
+		checking = true
+		known := first
+		if doneAt > 0 {
+			known = doneAt
+		}
+		go func() {
+			mu.Lock()
+			wait := time.Until(pauseUntil)
+			mu.Unlock()
+			if wait > 0 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(wait):
+				}
+			}
+			alive := false
+			if conn, cerr := ds.getConn(ctx); cerr == nil {
+				stall := time.AfterFunc(min(opts.StallTimeout, 5*time.Second), conn.Abort)
+				cerr = conn.HeaderLines("Subject", int(known), int(min(known+9, last)), func(int, []byte) error { return nil })
+				stall.Stop()
+				if cerr != nil || conn.Aborted() {
+					conn.Close()
+				}
+				ds.pool.Put(conn)
+				alive = cerr == nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			checking = false
+			if alive {
+				gotData()
+				recovered()
+			} else if !stopped {
+				now := time.Now()
+				if outageSince.IsZero() {
+					outageSince, pause = now, outagePauseMin
+					ds.log(fmt.Sprintf("Fast scan: the server delivers nothing (%v) - pausing", err))
+				} else {
+					pause = min(2*pause, outagePauseMax)
+				}
+				pauseUntil = now.Add(pause)
+				stats.OutageWaits += len(pending)
+				if silent := now.Sub(time.Unix(0, anyData.Load())); silent > opts.OutageTimeout {
+					if fatalErr == nil {
+						fatalErr = fmt.Errorf("%w for %s (last error: %v)", ErrServerSilent, silent.Round(time.Second), err)
+					}
+					stopAll()
+				}
+			}
+			todo := pending
+			pending = nil
+			for _, r := range todo {
+				r(alive)
+			}
+		}()
+		return true
+	}
 	// pick returns up to opts.Depth chunks to pipeline on one connection (a hedged
 	// re-request is always a single chunk); more=false when the scan is over.
 	pick := func() ([]*fastChunk, bool) {
@@ -396,6 +521,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		defer mu.Unlock()
 		if stopped || doneN == len(chunks) {
 			return nil, false
+		}
+		if time.Now().Before(pauseUntil) {
+			return nil, true // the server delivers nothing: wait before asking again
 		}
 		// a chunk hanging on the server is re-requested before any new chunk: chunks are
 		// ordered by distance to the center, so a straggler near it (possibly holding the
@@ -476,8 +604,39 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		return batch, true
 	}
 
-	// release gives the batch's chunks back after a failure (caller holds mu)
-	release := func(batch []*fastChunk, err error) {
+	// release gives the batch's chunks back after a failure of a request sent at sent
+	// (caller holds mu)
+	var count func(batch []*fastChunk, err error)
+	release := func(batch []*fastChunk, err error, sent time.Time) {
+		if isFinal(err) && !stopped {
+			if fatalErr == nil {
+				fatalErr = err
+			}
+			ds.log(fmt.Sprintf("Fast scan: the server refuses the request: %v", err))
+			stopAll()
+		}
+		if suspect(sent, err, func(alive bool) {
+			if alive {
+				count(batch, err)
+				return
+			}
+			for _, c := range batch { // an outage: count nothing
+				c.copies--
+				if c.copies == 0 {
+					c.stalled = false
+					if !c.done && !stopped {
+						retry = append(retry, c)
+					}
+				}
+			}
+		}) {
+			return
+		}
+		count(batch, err)
+	}
+
+	// count is release for a failure of the request itself (caller holds mu)
+	count = func(batch []*fastChunk, err error) {
 		connFault := isConnFault(err) // a dead connection, not a problem of the chunk
 		for _, c := range batch {
 			c.copies--
@@ -542,10 +701,11 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				}
 				continue
 			}
+			sent := time.Now()
 			conn, err := ds.getConn(ctx)
 			if err != nil {
 				mu.Lock()
-				release(batch, err)
+				release(batch, err, sent)
 				mu.Unlock()
 				if ctx.Err() != nil {
 					return
@@ -602,6 +762,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				p := &parts[owner[i]]
 				if p.lines&255 == 0 {
 					live[owner[i]].lastData.Store(time.Now().UnixNano())
+					gotData()
 				}
 				p.lines++
 				p.bytes += uint64(len(v))
@@ -625,8 +786,12 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				}
 			}
 			if err != nil {
-				release(live, err)
+				release(live, err, sent)
 			} else {
+				recovered()
+				if doneAt == 0 && len(live) > 0 {
+					doneAt = live[0].first
+				}
 				for i, c := range live {
 					c.copies--
 					if c.done {
@@ -732,8 +897,22 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				mu.Unlock()
 				return
 			}
-			p := probes[probeNext]
-			probeNext++
+			if time.Now().Before(pauseUntil) {
+				mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+				continue
+			}
+			var p uint
+			if n := len(probeRetry); n > 0 {
+				p, probeRetry = probeRetry[n-1], probeRetry[:n-1]
+			} else {
+				p = probes[probeNext]
+				probeNext++
+			}
 			if c := chunkAt(p); c != nil && (c.done || c.copies > 0) {
 				mu.Unlock()
 				continue // the scan is already there
@@ -742,17 +921,33 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			status()
 			mu.Unlock()
 
+			sent := time.Now()
+			lost := func(err error) { // a probe lost in an outage is sent again
+				mu.Lock()
+				suspect(sent, err, func(alive bool) {
+					if !alive {
+						probeRetry = append(probeRetry, p)
+					}
+				})
+				mu.Unlock()
+			}
 			conn, err := ds.getConn(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
+				lost(err)
 				continue
 			}
 			var hit uint
 			matcher := newHeaderMatcher(ms.header)
 			stall := time.AfterFunc(opts.StallTimeout, conn.Abort) // a probe must not hang forever either
+			got := false
 			err = conn.HeaderLines("Subject", int(p), int(min(p+opts.ProbeWindow-1, last)), func(num int, v []byte) error {
+				if !got {
+					got = true
+					gotData()
+				}
 				if hit == 0 && matcher.match(v) {
 					hit = uint(num)
 				}
@@ -763,6 +958,9 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 				conn.Close()
 			}
 			ds.pool.Put(conn)
+			if err != nil {
+				lost(err)
+			}
 			if hit != 0 {
 				mu.Lock()
 				if stats.ProbeHit == 0 {
