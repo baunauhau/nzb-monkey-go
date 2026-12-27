@@ -20,6 +20,20 @@ func fakeServer(t *testing.T, srv net.Conn, lines int, truncate bool) {
 }
 
 func fakeServerOpts(t *testing.T, srv net.Conn, lines int, truncate, allowTerminator bool) {
+	fakeServerFaults(t, srv, lines, fakeFaults{truncate: truncate, terminator: allowTerminator})
+}
+
+// fakeFaults: truncate cuts compressed answers covering article 3000 (with TERMINATOR: the
+// stream is flushed after article 2999 and never finished, like the 4,096-byte bug).
+// emptyCut > 0: with TERMINATOR, a range of more than 8 articles containing that article
+// is cut before its first line.
+type fakeFaults struct {
+	truncate, terminator bool
+	emptyCut             int
+}
+
+func fakeServerFaults(t *testing.T, srv net.Conn, lines int, ff fakeFaults) {
+	truncate, allowTerminator := ff.truncate, ff.terminator
 	r := bufio.NewReader(srv)
 	fmt.Fprint(srv, "200 ready\r\n")
 	compressNext, terminator := false, false
@@ -67,15 +81,23 @@ func fakeServerOpts(t *testing.T, srv net.Conn, lines int, truncate, allowTermin
 			if cut {
 				upto = 2999
 			}
+			if e := ff.emptyCut; e > 0 && terminator && a <= e && e <= b && b-a > 8 {
+				cut, upto = true, a-1
+			}
 			text := body(cmd[:4], a, b, upto)
 			if !cut {
 				text += ".\r\n"
 			}
-			if compressNext && terminator { // complete stream incl. terminator, nothing after it
+			if compressNext && terminator { // stream incl. terminator, nothing after it
 				var buf bytes.Buffer
 				w := zlib.NewWriter(&buf)
-				w.Write([]byte(body(cmd[:4], a, b, b) + ".\r\n"))
-				w.Close()
+				if cut {
+					w.Write([]byte(body(cmd[:4], a, b, upto)))
+					w.Flush() // the last block is lost: the stream is never finished
+				} else {
+					w.Write([]byte(body(cmd[:4], a, b, b) + ".\r\n"))
+					w.Close()
+				}
 				fmt.Fprintf(srv, "%s data follows [COMPRESS=GZIP]\r\n", code)
 				srv.Write(buf.Bytes())
 			} else if compressNext {
@@ -234,10 +256,10 @@ func TestCompressedTruncation(t *testing.T) {
 	c.Quit()
 }
 
-// TERMINATOR mode (preferred): complete streams, no sentinel, stream stays in sync.
+// TERMINATOR mode (preferred): complete streams, stream stays in sync.
 func TestTerminatorMode(t *testing.T) {
 	cli, srv := net.Pipe()
-	go fakeServerOpts(t, srv, 5000, true, true) // truncation would only hit the old mode
+	go fakeServerOpts(t, srv, 5000, false, true)
 	c, err := newConn(cli)
 	if err != nil {
 		t.Fatal(err)
@@ -260,8 +282,76 @@ func TestTerminatorMode(t *testing.T) {
 	if err := c.OverviewLines(2500, 3500, func(l []byte) error { n++; return nil }); err != nil || n != 1002 {
 		t.Fatalf("overview: %v %d", err, n)
 	}
+	if _, err := c.Date(); err != nil {
+		t.Fatalf("DATE afterwards: %v", err)
+	}
 	if c.fast.sentinels != 0 {
-		t.Fatal("no sentinel expected in TERMINATOR mode")
+		t.Fatalf("%d sentinels left after DATE", c.fast.sentinels)
+	}
+	c.Quit()
+}
+
+// TestTerminatorCut: a TERMINATOR stream the server never finishes (the 4,096-byte bug)
+// is recognised by the sentinel DATE; the complete lines are kept, the rest is asked for
+// again, and the connection stays in sync, also when pipelining.
+func TestTerminatorCut(t *testing.T) {
+	cli, srv := net.Pipe()
+	go fakeServerFaults(t, srv, 5000, fakeFaults{truncate: true, terminator: true})
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() || !c.CompressionTerminator() {
+		t.Fatal("TERMINATOR mode not enabled")
+	}
+	seen := map[int]int{}
+	if err := c.HeaderLines("Subject", 1, 5000, func(n int, v []byte) error { seen[n]++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 5000 || seen[2999] != 1 || seen[3000] != 1 {
+		t.Fatalf("after the cut: %d articles, 2999 x%d, 3000 x%d", len(seen), seen[2999], seen[3000])
+	}
+	per := map[int]map[int]bool{}
+	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 2000}, {2001, 4000}, {4001, 5000}}, func(i, n int, v []byte) error {
+		if per[i] == nil {
+			per[i] = map[int]bool{}
+		}
+		per[i][n] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(per[0]) != 2000 || len(per[1]) != 2000 || len(per[2]) != 1000 {
+		t.Fatalf("pipelined after the cut: %d %d %d", len(per[0]), len(per[1]), len(per[2]))
+	}
+	n := 0
+	if err := c.OverviewLines(2500, 3500, func(l []byte) error { n++; return nil }); err != nil || n != 1002 {
+		t.Fatalf("overview after the cut: %v %d", err, n)
+	}
+	if _, err := c.Date(); err != nil {
+		t.Fatalf("DATE afterwards: %v", err)
+	}
+	c.Quit()
+}
+
+// TestTerminatorEmptyCut: a cut answer without a single line is asked for again in halves
+// (the same range would be cut the same way); a range that stays cut is given up.
+func TestTerminatorEmptyCut(t *testing.T) {
+	cli, srv := net.Pipe()
+	go fakeServerFaults(t, srv, 5000, fakeFaults{terminator: true, emptyCut: 4000})
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() {
+		t.Fatal("compression not enabled")
+	}
+	got := map[int]bool{}
+	if err := c.HeaderLines("Subject", 3990, 4000, func(n int, v []byte) error { got[n] = true; return nil }); err != nil || len(got) != 11 {
+		t.Fatalf("empty cut answer: %v, %d articles", err, len(got))
+	}
+	if err := c.HeaderLines("Subject", 3900, 4100, func(int, []byte) error { return nil }); err != ErrCompressedTruncated {
+		t.Fatalf("a range still cut after two splits: %v, want ErrCompressedTruncated", err)
 	}
 	if _, err := c.Date(); err != nil {
 		t.Fatalf("DATE afterwards: %v", err)

@@ -35,8 +35,9 @@ type fastState struct {
 	lastStatus string
 	// sentinel DATE answers still to be read (sent after each compressed request)
 	sentinels int
-	// XFEATURE COMPRESS GZIP TERMINATOR: the terminator is inside the compressed stream and
-	// the stream is always finished (fixes the test provider's truncated answers); no sentinel needed
+	// XFEATURE COMPRESS GZIP TERMINATOR: the terminator is inside the compressed stream. The
+	// stream is still not always finished: an answer of exactly n x 4,096 bytes loses its
+	// last block on the test provider, so every request gets its own sentinel DATE too
 	terminator bool
 	// XZHDR / XZVER from CAPABILITIES, used when XFEATURE COMPRESS GZIP is refused (xz.go)
 	xzhdr, xzver bool
@@ -57,9 +58,10 @@ func isCompressible(cmd string) bool {
 
 // sentinelSuffix returns "DATE\r\n" (and counts it) when a compressible command is sent on
 // a compressing connection: its answer is a status line that marks the end of the
-// compressed body unambiguously.
+// compressed body unambiguously, and a stream the server never finished is recognised
+// when DATE's answer arrives inside it (also with TERMINATOR).
 func (c *Conn) sentinelSuffix(cmd string) string {
-	if c.fast == nil || c.fast.terminator || !isCompressible(cmd) || !c.fast.compress && !isXZ(cmd) {
+	if c.fast == nil || !isCompressible(cmd) || !c.fast.compress && !isXZ(cmd) {
 		return ""
 	}
 	c.fast.sentinels++
@@ -106,7 +108,8 @@ func (c *Conn) state() *fastState {
 // (XFEATURE COMPRESS GZIP). It returns false if the server does not support it;
 // the connection keeps working uncompressed in that case.
 func (c *Conn) EnableCompression() bool {
-	// prefer TERMINATOR: complete, self-delimiting streams (plain GZIP truncates on the test provider)
+	// prefer TERMINATOR: self-delimiting streams (plain GZIP truncates on the test provider);
+	// a sentinel DATE still follows every request (the 4,096-byte bug, sentinelSuffix)
 	if _, _, err := c.cmd(290, "XFEATURE COMPRESS GZIP TERMINATOR"); err == nil {
 		c.state().compress = true
 		c.state().terminator = true
@@ -136,35 +139,111 @@ func (c *Conn) CompressionTerminator() bool {
 	return c.fast != nil && c.fast.terminator
 }
 
-// readTerminatedLines: TERMINATOR mode - the zlib/gzip stream contains the whole body incl.
-// the "." line and is always finished; nothing follows it. Go's decompressors stop exactly
-// at the end of a finished stream, so the next answer stays untouched.
+// readTerminatedLines: TERMINATOR mode (and XZ in the zlib format) - the zlib/gzip stream
+// contains the whole body incl. the "." line. Go's decompressors stop exactly at the end of
+// a finished stream, so the next answer stays untouched. With a sentinel DATE pending, a
+// stream the server never finished (the 4,096-byte bug) is recognised when DATE's answer
+// arrives inside it: the complete lines so far are delivered and ErrCompressedTruncated is
+// returned, DATE's answer is left for the sentinel.
 func (c *Conn) readTerminatedLines(fn func([]byte) error) error {
 	head, err := c.r.Peek(2)
 	if err != nil {
 		return err
 	}
+	var src interface {
+		io.Reader
+		io.ByteReader
+	} = c.r
+	var g *dateGuard
+	if c.fast != nil && c.fast.sentinels > 0 {
+		g = &dateGuard{r: c.r}
+		src = g
+	}
+	isGzip := head[0] == 0x1f && head[1] == 0x8b
 	var zr io.ReadCloser
-	if head[0] == 0x1f && head[1] == 0x8b {
-		gz, err := gzip.NewReader(c.r)
+	if isGzip {
+		gz, err := gzip.NewReader(src)
 		if err != nil {
-			return err
+			return c.cutOr(g, err)
 		}
 		gz.Multistream(false)
 		zr = gz
-	} else if zr, err = zlib.NewReader(c.r); err != nil {
-		return err
+	} else if zr, err = zlib.NewReader(src); err != nil {
+		return c.cutOr(g, err)
 	}
 	dr := bufio.NewReaderSize(zr, 256*1024)
-	cbErr := scanBody(dr, fn)
-	if _, err := io.Copy(io.Discard, dr); err != nil { // checksum / end of stream
+	var fnErr error
+	err = scanBody(dr, func(line []byte) error {
+		err := fn(line)
+		if err != nil && fnErr == nil {
+			fnErr = err
+		}
+		return err
+	})
+	sawEnd := err == nil || err == fnErr // the "." line came
+	if sawEnd {
+		_, err = io.Copy(io.Discard, dr) // the rest of the stream and its checksum
+	}
+	if g != nil && g.ended {
+		if fnErr != nil && fnErr != errStopLines {
+			return fnErr
+		}
+		if sawEnd {
+			return nil // all lines came, only the stream's end was lost
+		}
+		return ErrCompressedTruncated
+	}
+	if err != nil && err != fnErr {
 		return err
 	}
 	zr.Close()
-	if cbErr == errStopLines {
+	if fnErr == errStopLines {
 		return nil
 	}
-	return cbErr
+	return fnErr
+}
+
+// cutOr: an error while opening the stream is a cut stream when DATE's answer came instead.
+func (c *Conn) cutOr(g *dateGuard, err error) error {
+	if g != nil && g.ended {
+		return ErrCompressedTruncated
+	}
+	return err
+}
+
+// dateGuard hands the compressed bytes to the decompressor one at a time (flate reads no
+// further than it needs from an io.ByteReader) and ends the stream when the next bytes are
+// the sentinel DATE's answer "111 YYYYMMDDhhmmss\r\n": the server never finished it.
+type dateGuard struct {
+	r     *bufio.Reader
+	ended bool
+}
+
+func (g *dateGuard) ReadByte() (byte, error) {
+	if g.ended {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if p, err := g.r.Peek(1); err == nil && p[0] == '1' {
+		if q, err := g.r.Peek(20); err == nil && isDateLine(q) {
+			g.ended = true
+			return 0, io.ErrUnexpectedEOF
+		}
+	}
+	return g.r.ReadByte()
+}
+
+func (g *dateGuard) Read(p []byte) (int, error) {
+	for i := range p {
+		b, err := g.ReadByte()
+		if err != nil {
+			if i > 0 {
+				return i, nil
+			}
+			return 0, err
+		}
+		p[i] = b
+	}
+	return len(p), nil
 }
 
 // Abort closes the network connection immediately. It is safe to call from another
@@ -421,8 +500,14 @@ func (c *Conn) overviewOnce(begin, end int, fn func(line []byte) error) error {
 }
 
 // withContinuation runs a ranged request and, if the server truncated its compressed
-// answer, requests the remainder after the last article seen (up to 8 times).
+// answer, requests the remainder after the last article seen (up to 8 times). A cut answer
+// without a single line is asked for again in two halves (twice at most): the server cuts
+// by answer size, so the same range would be cut the same way again.
 func (c *Conn) withContinuation(begin, end int, run func(a, b int, seen func(int)) error) error {
+	return c.continueRange(begin, end, run, 2)
+}
+
+func (c *Conn) continueRange(begin, end int, run func(a, b int, seen func(int)) error, splits int) error {
 	a := begin
 	for attempt := 0; ; attempt++ {
 		last := -1
@@ -434,10 +519,20 @@ func (c *Conn) withContinuation(begin, end int, run func(a, b int, seen func(int
 		if err != ErrCompressedTruncated {
 			return err
 		}
-		if last < a || last >= end || attempt >= 8 {
+		switch {
+		case last >= end:
+			return nil // every article came, only the end of the answer was lost
+		case last >= a && attempt < 8:
+			a = last + 1
+		case last < a && splits > 0 && end > a:
+			mid := a + (end-a)/2
+			if err := c.continueRange(a, mid, run, splits-1); err != nil {
+				return err
+			}
+			return c.continueRange(mid+1, end, run, splits-1)
+		default:
 			return err // no progress: give up
 		}
-		a = last + 1
 	}
 }
 
@@ -536,14 +631,17 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 	}
 	verb := c.hdrVerb()
 	xz := verb == "XZHDR"
+	// XZ and TERMINATOR: one DATE per request, so a stream the server never finishes is
+	// recognised at once (xz.go, readTerminatedLines); plain GZIP: one after the batch
+	perReq := xz || c.CompressionTerminator()
 	var b strings.Builder
 	for _, r := range ranges {
 		fmt.Fprintf(&b, "%s %s %d-%d\r\n", verb, header, r[0], r[1])
-		if xz {
-			b.WriteString(c.sentinelSuffix(verb + " ")) // XZ: one DATE per request (xz.go)
+		if perReq {
+			b.WriteString(c.sentinelSuffix(verb + " "))
 		}
 	}
-	if !xz {
+	if !perReq {
 		b.WriteString(c.sentinelSuffix("XHDR ")) // one sentinel after the batch is enough
 	}
 	if _, err := io.WriteString(c.conn, b.String()); err != nil {
@@ -561,7 +659,7 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 			if code != 420 && code != 423 && firstErr == nil {
 				firstErr = Error{code, status}
 			}
-			if xz {
+			if perReq {
 				if err := c.readSentinel(); err != nil {
 					return err
 				}
@@ -590,7 +688,7 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 			return fn(idx, n, line[sp+1:])
 		})
 		// readYEnc consumes the DATE itself when the server cut a line in the middle
-		if xz && (err == nil || err == ErrCompressedTruncated) && c.fast.sentinels == pending {
+		if perReq && (err == nil || err == ErrCompressedTruncated) && c.fast.sentinels == pending {
 			if serr := c.readSentinel(); serr != nil {
 				return serr
 			}
