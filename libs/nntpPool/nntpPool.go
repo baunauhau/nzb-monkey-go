@@ -351,15 +351,22 @@ func (cp *connectionPool) addConn() {
 			// abort and handle error
 			abort()
 			msg := err.Error()
-			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
+			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502") ||
+				// a server that closes a new connection before its greeting while others of
+				// ours are open is refusing it, as with 502 (with none open it is an error)
+				errors.Is(err, nntp.ErrNoGreeting) && cp.conns > 0
 			if busy {
 				// "too many connections": another client of the account (a download, a second
 				// search) holds them. Not a failure: keep retrying every connWaitTime and work
 				// with the connections available; never counted towards maxConnErrors.
 				if cp.maxTooManyConnsErrors > 0 && cp.conns > 0 {
 					cp.tooManyConnsErrors++
-					if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
-						cp.serverLimit = cp.conns
+					// the limit: the connections open or still connecting (connAttempts counts
+					// both, the refused one already taken off). Trying again above it
+					// gets the same answer, and one provider blocks the account for a while
+					// when it is asked too often
+					if limit := cp.connAttempts; cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > limit {
+						cp.serverLimit = limit
 						cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
 					}
 				}

@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -191,17 +193,64 @@ func maybeId(cmd, id string) string {
 	return cmd
 }
 
+// ErrNoGreeting: the server closed the connection before its greeting. One provider does
+// that instead of answering 502 when the account has too many connections.
+var ErrNoGreeting = errors.New("the server closed the connection before its greeting")
+
+// CommandTimeout limits the wait for the greeting and for the status line of a command that
+// is not a data request (login, GROUP, DATE, STAT, HEAD ...): a connection that died in the
+// middle of one blocked until the system gave up on it (about 15.5 minutes on Linux). Data
+// requests are watched by their callers. 0 = no limit.
+var CommandTimeout = 30 * time.Second
+
 func newConn(c net.Conn) (res *Conn, err error) {
 	res = &Conn{
 		conn: c,
 		r:    bufio.NewReaderSize(c, 256*1024),
 	}
+	res.limit(true)
+	line, err := res.r.ReadString('\n')
+	res.limit(false)
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+			err = ErrNoGreeting
+		}
+		return res, err
+	}
+	// 200/201 = ready; 400 and 502 = refused (e.g. too many connections)
+	if line = strings.TrimSpace(line); len(line) >= 3 && (line[0] == '4' || line[0] == '5') {
+		code, _ := strconv.ParseUint(line[:3], 10, 0)
+		msg := ""
+		if len(line) > 4 {
+			msg = line[4:]
+		}
+		return res, Error{uint(code), msg}
+	}
+	return res, nil
+}
 
-	if _, err = res.r.ReadString('\n'); err != nil {
+// limit sets (on) or clears the CommandTimeout deadline of the connection.
+func (c *Conn) limit(on bool) {
+	d, ok := c.conn.(interface{ SetDeadline(time.Time) error })
+	if CommandTimeout <= 0 || !ok {
 		return
 	}
+	if on {
+		d.SetDeadline(time.Now().Add(CommandTimeout))
+	} else {
+		d.SetDeadline(time.Time{})
+	}
+}
 
-	return
+// isDataRequest: commands whose callers watch the answer themselves (no CommandTimeout).
+func isDataRequest(cmd string) bool {
+	u := strings.ToUpper(cmd)
+	for _, p := range []string{"XHDR ", "XZHDR ", "HDR ", "XOVER ", "OVER ", "XZVER ", "LIST", "BODY", "ARTICLE"} {
+		if strings.HasPrefix(u, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // Dial connects to an NNTP server.
@@ -300,6 +349,10 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 		return 0, "", err
 	}
 	command := fmt.Sprintf(format, args...)
+	if !isDataRequest(command) {
+		c.limit(true)
+		defer c.limit(false)
+	}
 	if _, err := io.WriteString(c.conn, command+"\r\n"+c.sentinelSuffix(command)); err != nil {
 		return 0, "", err
 	}

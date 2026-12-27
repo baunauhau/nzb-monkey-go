@@ -51,7 +51,7 @@ func initNntpPool() error {
 		IdleTimeout:           30 * time.Second,
 		HealthCheck:           true,
 		MaxConnErrors:         3,
-		MaxTooManyConnsErrors: 0,
+		MaxTooManyConnsErrors: 1, // a refusal lowers the limit to the connections open
 	}, 0)
 	if err != nil {
 		return err
