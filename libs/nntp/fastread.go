@@ -17,8 +17,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/adler32"
 	"io"
 	"strconv"
 	"strings"
@@ -41,6 +43,8 @@ type fastState struct {
 	terminator bool
 	// XZHDR / XZVER from CAPABILITIES, used when XFEATURE COMPRESS GZIP is refused (xz.go)
 	xzhdr, xzver bool
+	// repeatedSums: duplicate Adler-32 checksums dropped after TERMINATOR streams
+	repeatedSums int
 }
 
 // multiline commands whose answers may come compressed
@@ -144,7 +148,8 @@ func (c *Conn) CompressionTerminator() bool {
 // a finished stream, so the next answer stays untouched. With a sentinel DATE pending, a
 // stream the server never finished (the 4,096-byte bug) is recognised when DATE's answer
 // arrives inside it: the complete lines so far are delivered and ErrCompressedTruncated is
-// returned, DATE's answer is left for the sentinel.
+// returned, DATE's answer is left for the sentinel. A copy of the stream's Adler-32
+// checksum right after it (sent by one provider) is dropped.
 func (c *Conn) readTerminatedLines(fn func([]byte) error) error {
 	head, err := c.r.Peek(2)
 	if err != nil {
@@ -171,7 +176,8 @@ func (c *Conn) readTerminatedLines(fn func([]byte) error) error {
 	} else if zr, err = zlib.NewReader(src); err != nil {
 		return c.cutOr(g, err)
 	}
-	dr := bufio.NewReaderSize(zr, 256*1024)
+	sum := adler32.New()
+	dr := bufio.NewReaderSize(io.TeeReader(zr, sum), 256*1024)
 	var fnErr error
 	err = scanBody(dr, func(line []byte) error {
 		err := fn(line)
@@ -197,6 +203,9 @@ func (c *Conn) readTerminatedLines(fn func([]byte) error) error {
 		return err
 	}
 	zr.Close()
+	if !isGzip {
+		c.dropRepeatedSum(sum.Sum32())
+	}
 	if fnErr == errStopLines {
 		return nil
 	}
@@ -209,6 +218,24 @@ func (c *Conn) cutOr(g *dateGuard, err error) error {
 		return ErrCompressedTruncated
 	}
 	return err
+}
+
+// dropRepeatedSum discards 4 bytes after a finished zlib stream when they repeat its
+// Adler-32 checksum and the sentinel DATE's answer follows them (one provider sends the
+// checksum twice; the copy would stand before the next answer and break the connection).
+func (c *Conn) dropRepeatedSum(sum uint32) {
+	if c.fast == nil || c.fast.sentinels == 0 {
+		return
+	}
+	if p, err := c.r.Peek(4); err != nil || string(p) == "111 " {
+		return // the usual case: DATE's answer follows at once
+	}
+	p, err := c.r.Peek(24)
+	if err != nil || !isDateLine(p[4:24]) || binary.BigEndian.Uint32(p[:4]) != sum {
+		return
+	}
+	c.r.Discard(4)
+	c.state().repeatedSums++
 }
 
 // dateGuard hands the compressed bytes to the decompressor one at a time (flate reads no
@@ -244,6 +271,14 @@ func (g *dateGuard) Read(p []byte) (int, error) {
 		p[i] = b
 	}
 	return len(p), nil
+}
+
+// RepeatedSums: how many duplicate stream checksums were dropped on this connection.
+func (c *Conn) RepeatedSums() int {
+	if c.fast == nil {
+		return 0
+	}
+	return c.fast.repeatedSums
 }
 
 // Abort closes the network connection immediately. It is safe to call from another

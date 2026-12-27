@@ -24,12 +24,13 @@ func fakeServerOpts(t *testing.T, srv net.Conn, lines int, truncate, allowTermin
 }
 
 // fakeFaults: truncate cuts compressed answers covering article 3000 (with TERMINATOR: the
-// stream is flushed after article 2999 and never finished, like the 4,096-byte bug).
+// stream is flushed after article 2999 and never finished, like the 4,096-byte bug);
+// repeatSum sends the Adler-32 checksum of every TERMINATOR stream twice.
 // emptyCut > 0: with TERMINATOR, a range of more than 8 articles containing that article
 // is cut before its first line.
 type fakeFaults struct {
-	truncate, terminator bool
-	emptyCut             int
+	truncate, terminator, repeatSum bool
+	emptyCut                        int
 }
 
 func fakeServerFaults(t *testing.T, srv net.Conn, lines int, ff fakeFaults) {
@@ -97,6 +98,9 @@ func fakeServerFaults(t *testing.T, srv net.Conn, lines int, ff fakeFaults) {
 				} else {
 					w.Write([]byte(body(cmd[:4], a, b, b) + ".\r\n"))
 					w.Close()
+					if ff.repeatSum {
+						buf.Write(buf.Bytes()[buf.Len()-4:])
+					}
 				}
 				fmt.Fprintf(srv, "%s data follows [COMPRESS=GZIP]\r\n", code)
 				srv.Write(buf.Bytes())
@@ -355,6 +359,40 @@ func TestTerminatorEmptyCut(t *testing.T) {
 	}
 	if _, err := c.Date(); err != nil {
 		t.Fatalf("DATE afterwards: %v", err)
+	}
+	c.Quit()
+}
+
+// TestRepeatedChecksum: one provider sends the Adler-32 checksum of every TERMINATOR stream
+// twice; the copy is dropped and the next answers stay readable.
+func TestRepeatedChecksum(t *testing.T) {
+	cli, srv := net.Pipe()
+	go fakeServerFaults(t, srv, 5000, fakeFaults{terminator: true, repeatSum: true})
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() {
+		t.Fatal("compression not enabled")
+	}
+	for i := 0; i < 3; i++ {
+		n := 0
+		if err := c.HeaderLines("Subject", 1, 5000, func(int, []byte) error { n++; return nil }); err != nil || n != 5000 {
+			t.Fatalf("run %d: %v, %d lines", i, err, n)
+		}
+	}
+	per := map[int]int{}
+	if err := c.HeaderLinesPipelined("Subject", [][2]int{{1, 2000}, {2001, 4000}}, func(i, n int, v []byte) error {
+		per[i]++
+		return nil
+	}); err != nil || per[0] != 2000 || per[1] != 2000 {
+		t.Fatalf("pipelined: %v %v", err, per)
+	}
+	if _, err := c.Date(); err != nil {
+		t.Fatalf("DATE afterwards: %v", err)
+	}
+	if c.RepeatedSums() != 5 {
+		t.Fatalf("%d repeated checksums dropped, want 5", c.RepeatedSums())
 	}
 	c.Quit()
 }
