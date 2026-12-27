@@ -572,6 +572,10 @@ func lookupGroup(group string, targets []time.Time, conns int, hooks nntpDirectS
 		p.err = fmt.Errorf("failed to determine the search range in group '%s': %v", group, err)
 		return p
 	}
+	if err := windowBeyondRetention(group, res[0].Low, time.Unix(endDate, 0)); err != nil {
+		p.err = err
+		return p
+	}
 	p.boundaries.FirstMessage = res[0].Low
 	p.boundaries.LastMessage = res[1].High
 	if p.boundaries.LastMessage.Date.IsZero() { // window reaches the newest article
@@ -583,6 +587,19 @@ func lookupGroup(group string, targets []time.Time, conns int, hooks nntpDirectS
 	Log.Debug("Range in '%s': %s to %s", group,
 		FormatNumberWithApostrophe(p.boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(p.boundaries.LastMessage.MessageID))
 	return p
+}
+
+// windowBeyondRetention: the first article at or after the window's start is dated after
+// its end, so the server has nothing from the window in this group - almost always because
+// the link's date is older than the server's header (overview) retention, which is far
+// shorter than its article retention on some providers (seen: back to mid-2023 or 2024).
+// The group is skipped with that explanation instead of being scanned for nothing.
+func windowBeyondRetention(group string, first nntpDirectSearch.BoundariesScannerResultMessage, end time.Time) error {
+	if first.Date.IsZero() || !first.Date.After(end) {
+		return nil
+	}
+	return fmt.Errorf("no headers in '%s' from the search window: the oldest one at or after its start is from %s (the post is probably older than this server's header retention)",
+		group, first.Date.Local().Format("02.01.2006 15:04 MST"))
 }
 
 // narrowSpanMargin: crossposts carry the same articles at the same time; searching the other
@@ -728,6 +745,10 @@ func planGroup(group string) *groupPlan {
 	boundaries, err := scanForBoundaries()
 	if err != nil {
 		p.err = fmt.Errorf("failed to scan for first and last message: %v", err)
+		return p
+	}
+	if err := windowBeyondRetention(group, boundaries.FirstMessage, time.Unix(endDate, 0)); err != nil {
+		p.err = err
 		return p
 	}
 	Log.Info("First message ID set to: %s - Average date: %s", FormatNumberWithApostrophe(boundaries.FirstMessage.MessageID), boundaries.FirstMessage.Date.Local().Format("02.01.2006 15:04 MST"))
