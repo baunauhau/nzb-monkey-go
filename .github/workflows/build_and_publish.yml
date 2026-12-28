@@ -14,6 +14,12 @@ on:
 permissions:
   contents: write
 
+# Static pure-Go binaries: cgo pulls the runner's C toolchain defaults into the
+# binary, which crash on x86-64 CPUs without AVX (upstream issue #69) and make
+# the builds depend on the runner's glibc. Nothing in the tree needs cgo.
+env:
+  CGO_ENABLED: 0
+
 jobs:
   build:
     runs-on: ubuntu-latest
