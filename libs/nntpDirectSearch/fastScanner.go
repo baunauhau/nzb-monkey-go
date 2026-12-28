@@ -382,6 +382,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 
 func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner, first, last uint, opts FastScanOptions, stats *FastScanStats) (map[uint]struct{}, error) {
 	chunks := laneChunks(first, last, opts)
+	twoStarts := opts.Center != 0 && opts.Also > 0 && opts.Also != opts.Center
 	if s := opts.Skip; s[1] >= s[0] && s[1] > 0 { // read before the window was widened
 		kept := chunks[:0]
 		for _, c := range chunks {
@@ -393,7 +394,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 	}
 	if opts.Center == 0 {
 		sort.Slice(chunks, func(i, j int) bool { return chunks[i].first > chunks[j].first })
-	} else if opts.Also > 0 && opts.Also != opts.Center {
+	} else if twoStarts {
 		// two starts at the same pace in time: by the distance in time to the nearer one
 		pos := func(n uint) float64 { return float64(n) }
 		if pts := sortedPoints(opts.Points); len(pts) >= 2 {
@@ -858,6 +859,13 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 						ms.iterationNotifier.Enqueue()
 					}
 					for j, n := range p.hits {
+						if len(hits) == 0 && twoStarts {
+							// the post is at one start: stop the other front and collect it
+							// around the hit (one start does that by itself)
+							twoStarts = false
+							rest := chunks[next:]
+							sort.SliceStable(rest, func(i, j int) bool { return absDiff(chunkMid(rest[i]), n) < absDiff(chunkMid(rest[j]), n) })
+						}
 						hits[n] = struct{}{}
 						seen.add(p.subjects[j])
 					}
@@ -914,6 +922,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 	)
 	// recenter re-orders the chunks not started yet by distance to the hit (caller holds mu)
 	recenter := func(hit uint) {
+		twoStarts = false
 		rest := chunks[next:]
 		sort.SliceStable(rest, func(i, j int) bool { return absDiff(chunkMid(rest[i]), hit) < absDiff(chunkMid(rest[j]), hit) })
 	}

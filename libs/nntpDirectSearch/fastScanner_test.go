@@ -786,3 +786,31 @@ func TestDateAt(t *testing.T) {
 		t.Fatalf("after the last point: %v", d)
 	}
 }
+
+// with two starts, the first hit ends the other front: the post is collected around the hit
+// (seen live: the other front read another 140,000 articles while the post was collected)
+func TestFastScanAlsoCollectsAroundHit(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.hits = map[int]string{}
+	names := []string{"secret.part1.rar", "secret.part2.rar", "secret.par2"}
+	for i := range 5 { // spread over 32,000 articles from the second start upwards
+		f.hits[60010+i*8000] = fmt.Sprintf(`[%d/3] - "%s" yEnc (1/1)`, i%3+1, names[i%3])
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 180000, Also: 60000, StopWhenComplete: true, ChunkSize: 2500,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+		t.Fatalf("want 1 nzb with 3 files, got %d nzbs", len(nzbs))
+	}
+	// around the hit: ~2 x 32,000 plus chunks in flight; with both fronts going on ~2 x that
+	if a := f.xhdrArts.Load(); a > 100000 {
+		t.Fatalf("read %d articles via XHDR: the second front went on after the hit", a)
+	}
+	t.Logf("read %d articles", f.xhdrArts.Load())
+}
