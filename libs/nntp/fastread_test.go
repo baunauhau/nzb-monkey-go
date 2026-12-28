@@ -27,10 +27,11 @@ func fakeServerOpts(t *testing.T, srv net.Conn, lines int, truncate, allowTermin
 // stream is flushed after article 2999 and never finished, like the 4,096-byte bug);
 // repeatSum sends the Adler-32 checksum of every TERMINATOR stream twice.
 // emptyCut > 0: with TERMINATOR, a range of more than 8 articles containing that article
-// is cut before its first line.
+// is cut before its first line. commands, if set, gets every command line received.
 type fakeFaults struct {
 	truncate, terminator, repeatSum bool
 	emptyCut                        int
+	commands                        *[]string
 }
 
 func fakeServerFaults(t *testing.T, srv net.Conn, lines int, ff fakeFaults) {
@@ -54,6 +55,9 @@ func fakeServerFaults(t *testing.T, srv net.Conn, lines int, ff fakeFaults) {
 			return
 		}
 		cmd = strings.TrimSpace(cmd)
+		if ff.commands != nil {
+			*ff.commands = append(*ff.commands, cmd)
+		}
 		switch {
 		case cmd == "XFEATURE COMPRESS GZIP TERMINATOR":
 			if !allowTerminator {
@@ -359,6 +363,53 @@ func TestTerminatorEmptyCut(t *testing.T) {
 	}
 	if _, err := c.Date(); err != nil {
 		t.Fatalf("DATE afterwards: %v", err)
+	}
+	c.Quit()
+}
+
+// TestPipelinedEmptyCutSplitsAtOnce: a pipelined range cut before its first line is not
+// asked for again unchanged (it would be cut again, as the cut depends on the answer's
+// size) but in two halves right away; all its articles still arrive exactly once.
+func TestPipelinedEmptyCutSplitsAtOnce(t *testing.T) {
+	var commands []string
+	cli, srv := net.Pipe()
+	go fakeServerFaults(t, srv, 5000, fakeFaults{terminator: true, emptyCut: 4000, commands: &commands})
+	c, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EnableCompression() {
+		t.Fatal("compression not enabled")
+	}
+	per := map[int]map[int]int{}
+	ranges := [][2]int{{3900, 3989}, {3990, 4000}, {4001, 4100}}
+	if err := c.HeaderLinesPipelined("Subject", ranges, func(i, n int, v []byte) error {
+		if per[i] == nil {
+			per[i] = map[int]int{}
+		}
+		per[i][n]++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range ranges {
+		for n := r[0]; n <= r[1]; n++ {
+			if per[i][n] != 1 {
+				t.Fatalf("range %d, article %d: %d times, want once", i, n, per[i][n])
+			}
+		}
+	}
+	if _, err := c.Date(); err != nil {
+		t.Fatalf("DATE afterwards: %v", err)
+	}
+	asked := 0
+	for _, cmd := range commands {
+		if strings.HasSuffix(cmd, " 3990-4000") {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Fatalf("the cut range was asked for %d times unchanged, want once: %q", asked, commands)
 	}
 	c.Quit()
 }

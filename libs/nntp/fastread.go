@@ -686,7 +686,7 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 		return err
 	}
 	var firstErr error
-	type cont struct{ index, from int }
+	type cont struct{ index, from, to int }
 	var truncated []cont
 	for i := range ranges {
 		code, status, err := c.readStatus()
@@ -736,8 +736,15 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 			if last >= from {
 				from = last + 1
 			}
-			if from <= ranges[i][1] {
-				truncated = append(truncated, cont{i, from})
+			switch to := ranges[i][1]; {
+			case from > to:
+			case last < ranges[i][0] && from < to:
+				// not a single line: the server cuts by answer size, so the same range
+				// would be cut again; ask for it in two halves right away
+				mid := from + (to-from)/2
+				truncated = append(truncated, cont{i, from, mid}, cont{i, mid + 1, to})
+			default:
+				truncated = append(truncated, cont{i, from, to})
 			}
 			continue
 		}
@@ -747,7 +754,7 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 	}
 	for _, t := range truncated { // the stream is in sync again: fetch the missing tails
 		idx := t.index
-		if err := c.HeaderLines(header, t.from, ranges[idx][1], func(n int, v []byte) error {
+		if err := c.HeaderLines(header, t.from, t.to, func(n int, v []byte) error {
 			return fn(idx, n, v)
 		}); err != nil {
 			return err
