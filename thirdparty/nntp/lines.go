@@ -304,10 +304,16 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 		}
 		switch {
 		case errors.Is(bodyErr, errTruncated):
-			// the lines up to the cut were delivered; what is missing is
-			// asked for again after the pipeline, one range at a time
-			if seen < ranges[i][1] {
-				cuts = append(cuts, cut{i, seen + 1, ranges[i][1]})
+			// The lines up to the cut were delivered; what is missing is asked
+			// for again after the pipeline, one range at a time. Halved right
+			// away when nothing arrived at all: the same range would be cut
+			// the same way again, the fault is deterministic by size.
+			spans, ok := recoverSpans(span{ranges[i][0], ranges[i][1]}, seen)
+			for _, s := range spans {
+				cuts = append(cuts, cut{i, s.a, s.b})
+			}
+			if !ok {
+				results[i] = fmt.Errorf("%w: XHDR %s %d", ErrStreamCut, header, ranges[i][0])
 			}
 		case bodyErr != nil:
 			results[i] = bodyErr

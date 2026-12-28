@@ -244,3 +244,43 @@ func TestFaithfulCutSmallAnswers(t *testing.T) {
 		})
 	}
 }
+
+// TestFaithfulCutPipelineHalvesAtOnce: a pipelined range cut before its first
+// line must not be asked for unchanged once more - the same bytes are cut the
+// same way again - but halved right away.
+func TestFaithfulCutPipelineHalvesAtOnce(t *testing.T) {
+	a, b := faithfulStart(t, 1) // 1 block: nothing decompresses before the cut
+	conn, srv := faithfulConn(t)
+	ranges := [][2]int{{a - 50, a - 1}, {a, b}, {b + 1, b + 50}}
+	got := make([][]int, len(ranges))
+	if err := conn.HeaderLinesPipelined("Subject", ranges, func(i, n int, _ []byte) error {
+		got[i] = append(got[i], n)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range ranges {
+		checkInOrder(t, got[i], r[0], r[1])
+	}
+	full := fmt.Sprintf("XHDR Subject %d-%d", a, b)
+	mid := a + (b-a)/2
+	left := fmt.Sprintf("XHDR Subject %d-%d", a, mid)
+	right := fmt.Sprintf("XHDR Subject %d-%d", mid+1, b)
+	var fullN, leftN, rightN int
+	for _, cmd := range srv.commands {
+		switch cmd {
+		case full:
+			fullN++
+		case left:
+			leftN++
+		case right:
+			rightN++
+		}
+	}
+	if fullN != 1 {
+		t.Fatalf("the cut range itself was asked for %d times, want 1 (the pipelined one)", fullN)
+	}
+	if leftN == 0 || rightN == 0 {
+		t.Fatalf("the halves were not asked for: %q", srv.commands)
+	}
+}
