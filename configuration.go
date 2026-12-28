@@ -147,8 +147,8 @@ func loadConfig() {
 		Directsearch: DirectSearch{
 			SkipCheck:                  true, // must stay aligned with the previous behavior of never verifying the certificate.
 			Connections:                20,
-			Hours:                      72,
-			ForwardHours:               72,
+			Hours:                      30,
+			ForwardHours:               12,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,
 			Skip:                       true,

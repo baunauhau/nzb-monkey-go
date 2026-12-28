@@ -39,7 +39,7 @@ const indexWindow = 3_000_000
 
 var noDateWindow bool // no date in the link: window = the last no_date_hours
 
-// probeSpacing: grid spacing for battleship probing, ~5 minutes of the group's volume
+// probeSpacing: grid spacing for battleship probing, ~2.5 minutes of the group's volume
 // (large posts span at least that): some connections read small samples on that grid
 // around the provided date while the others scan, so large posts are hit early and the
 // scan jumps there. 0 = no probing (the range is small enough that the regular scan is
@@ -48,8 +48,15 @@ func probeSpacing(rangeSize uint) uint {
 	if groupRate <= 0 || rangeSize < 250000 {
 		return 0
 	}
-	return max(uint(groupRate*300), 20000)
+	return max(uint(groupRate*probeSecondsOfPost), probeMinSpacing)
 }
+
+// probe grid: ~2.5 minutes of the group's volume, at least 10,000 articles (nzblnk-turbo,
+// simulated on real cases 2026-12: fewer slow outliers than 5 minutes / 20,000)
+const (
+	probeSecondsOfPost = 150
+	probeMinSpacing    = 10_000
+)
 
 // envInt: integer from an environment variable (for tests), else the config value
 func envInt(name string, def int) int {
@@ -68,16 +75,42 @@ func absDiffUint(a, b uint) uint {
 }
 
 // scanCenterUnix: where the outward scan starts. A date given as a whole day
-// (DD.MM.YYYY) means "some time that day": start at midday, not at midnight.
+// (DD.MM.YYYY) means "some time that day": start at dayStart (and dayAlso, alsoUnix).
 func scanCenterUnix() int64 {
 	if !args.IsTimestamp {
-		return args.UnixDate + 12*60*60
+		return args.UnixDate + int64(dayStart/time.Second)
 	}
 	return args.UnixDate
 }
 
-var fastCenter uint   // article at the provided date, from FastBoundaries (0 = unknown)
-var groupRate float64 // articles per second in the search window of the current group
+// alsoUnix: the second start of a link with a day only (0 = none).
+func alsoUnix() int64 {
+	if args.IsTimestamp || noDateWindow {
+		return 0
+	}
+	return args.UnixDate + int64(dayAlso/time.Second)
+}
+
+// alsoArticle places the second start from the date points the lookup relied on, without a
+// lookup of its own (that doubled the date checks in nzblnk-turbo); 0 when not needed or
+// not inside first..last.
+func alsoArticle(points []nntpDirectSearch.DatePoint, first, last uint) uint {
+	t := alsoUnix()
+	if t == 0 || len(points) < 2 {
+		return 0
+	}
+	a, ok := estimateArticle(append([]nntpDirectSearch.DatePoint(nil), points...), time.Unix(t, 0))
+	if !ok || a <= first || a >= last {
+		return 0
+	}
+	return a
+}
+
+var fastCenter uint                         // article at the provided date, from FastBoundaries (0 = unknown)
+var fastAlso uint                           // second start of a link with a day only (0 = none)
+var fastPoints []nntpDirectSearch.DatePoint // date points of the lookup, to rank chunks by time
+var scanGroup string                        // the group being scanned (for the skip range after widening)
+var groupRate float64                       // articles per second in the search window of the current group
 
 var FormatNumberWithApostrophe = func(n uint) string {
 	return nntpDirectSearch.FormatNumberWithApostrophe(n)
@@ -136,10 +169,10 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		conf.Directsearch.Connections = v
 	}
 	if conf.Directsearch.Hours <= 0 {
-		conf.Directsearch.Hours = 72
+		conf.Directsearch.Hours = 30
 	}
 	if conf.Directsearch.ForwardHours < 0 {
-		conf.Directsearch.ForwardHours = 72
+		conf.Directsearch.ForwardHours = 12
 	}
 	if conf.Directsearch.OverviewTimeout <= 0 {
 		conf.Directsearch.OverviewTimeout = 5
@@ -227,12 +260,14 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		}
 	}()
 
-	// search; the user may widen the window when nothing was found
+	// search; when nothing was found the window is widened twice by itself, then the user
+	// may widen it four times more
+	widenFactor, scanned = 1, map[string][2]uint{}
 	for {
 		if searchGroups(name) {
 			return nil
 		}
-		if !askToWidenWindow() {
+		if !widenWindow() {
 			return nil
 		}
 		setSearchWindow()
@@ -407,22 +442,49 @@ func indexPlans(groups []string) []*groupPlan {
 // setSearchWindow derives start and end date of the search from the date and the
 // configured hours (or no_date_hours when the link has no date).
 func setSearchWindow() {
-	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
-	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
+	hour := int64(60 * 60)
+	f := int64(max(widenFactor, 1))
 	if noDateWindow {
-		startDate = args.UnixDate - int64(conf.Directsearch.NoDateHours*60*60)
+		startDate = args.UnixDate - int64(conf.Directsearch.NoDateHours)*hour*f
 		endDate = args.UnixDate
+		return
 	}
-	if !args.IsTimestamp {
-		endDate += 60 * 60 * 24
+	startDate = args.UnixDate - int64(conf.Directsearch.Hours)*hour*f
+	fwd := int64(conf.Directsearch.ForwardHours) * hour * f
+	if args.IsTimestamp {
+		endDate = args.UnixDate + fwd
+		return
 	}
+	// a day only: the whole day, and at most dayAfter (times the widening) after it
+	endDate = args.UnixDate + 24*hour + min(fwd, int64(dayAfter/time.Second)*f)
 }
+
+// A link with a day only (no time) is searched outward from dayStart and dayAlso on that
+// day at once, at the same pace in time, and only dayAfter after its end. Of 59 such links
+// (nzblnk-turbo, 2026-12) none was posted after the day (the forum post follows the
+// upload), most in the afternoon and evening, 11 between 6 and 8:20 in the morning. Live on
+// 20 links: 16:00 alone 585 s in all, 16:00 and 6:00 416 s.
+const (
+	dayStart = 16 * time.Hour
+	dayAlso  = 6 * time.Hour
+	dayAfter = 4 * time.Hour
+)
+
+// widenFactor: how often the configured window has been multiplied (1 = as configured).
+// scanned: per group the article range read completely in an earlier round, not read again
+// after widening.
+var (
+	widenFactor int
+	scanned     map[string][2]uint
+)
 
 // groupPlan: the search range of one group, determined before scanning.
 type groupPlan struct {
 	group      string
 	boundaries nntpDirectSearch.BoundariesScannerResult
 	center     uint
+	also       uint                         // second start (0 = none)
+	points     []nntpDirectSearch.DatePoint // date points of the lookup
 	err        error
 	lazy       bool // not planned yet (single group, header index or date cache order): plan right before scanning
 	fromIndex  bool // window around a position from the header index (no date lookup)
@@ -567,6 +629,7 @@ func (lp *livePlanner) stop() {
 // lookupGroup looks up the search range of one group.
 func lookupGroup(group string, targets []time.Time, conns int, hooks nntpDirectSearch.BoundaryHooks, t0 time.Time) *groupPlan {
 	p := &groupPlan{group: group}
+	hooks.Points = func(pts []nntpDirectSearch.DatePoint) { p.points = pts }
 	res, _, _, err := directSearch.FastBoundariesInGroupWith(group, targets, boundaryTolerance(), conns, hooks)
 	if err != nil {
 		p.err = fmt.Errorf("failed to determine the search range in group '%s': %v", group, err)
@@ -582,6 +645,7 @@ func lookupGroup(group string, targets []time.Time, conns int, hooks nntpDirectS
 		p.boundaries.LastMessage.Date = time.Now()
 	}
 	p.center = res[2].Low.MessageID
+	p.also = alsoArticle(p.points, p.boundaries.FirstMessage.MessageID, p.boundaries.LastMessage.MessageID)
 	Log.Info("  %s: %s (%s articles, %s)", group, describeBoundary(res[2]),
 		FormatNumberWithApostrophe(p.size()), time.Since(t0).Round(100*time.Millisecond))
 	Log.Debug("Range in '%s': %s to %s", group,
@@ -741,7 +805,7 @@ func planGroup(group string) *groupPlan {
 		return p
 	}
 	Log.Info("Scanning for first and last message from %s to %s", time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
-	fastCenter = 0
+	fastCenter, fastPoints = 0, nil
 	boundaries, err := scanForBoundaries()
 	if err != nil {
 		p.err = fmt.Errorf("failed to scan for first and last message: %v", err)
@@ -753,7 +817,8 @@ func planGroup(group string) *groupPlan {
 	}
 	Log.Info("First message ID set to: %s - Average date: %s", FormatNumberWithApostrophe(boundaries.FirstMessage.MessageID), boundaries.FirstMessage.Date.Local().Format("02.01.2006 15:04 MST"))
 	Log.Info("Last message ID set to:  %s - Average date: %s", FormatNumberWithApostrophe(boundaries.LastMessage.MessageID), boundaries.LastMessage.Date.Local().Format("02.01.2006 15:04 MST"))
-	p.boundaries, p.center = boundaries, fastCenter
+	p.boundaries, p.center, p.points = boundaries, fastCenter, fastPoints
+	p.also = alsoArticle(p.points, boundaries.FirstMessage.MessageID, boundaries.LastMessage.MessageID)
 	return p
 }
 
@@ -770,7 +835,8 @@ func searchInGroup(plan *groupPlan) ([]*nzbparser.Nzb, error) {
 		return nil, plan.err
 	}
 	boundaries := plan.boundaries
-	fastCenter = plan.center
+	fastCenter, fastAlso, fastPoints = plan.center, plan.also, plan.points
+	scanGroup = plan.group
 	groupRate = 0
 	if d := boundaries.LastMessage.Date.Sub(boundaries.FirstMessage.Date).Seconds(); d > 0 {
 		groupRate = float64(plan.size()) / d // articles per second, for the probe spacing
@@ -879,7 +945,8 @@ func scanForBoundaries() (nntpDirectSearch.BoundariesScannerResult, error) {
 	// start, end and the provided date in one go: parallel Date probes, galloping from the
 	// newest article; the article at the provided date is where the scan starts
 	var boundaries nntpDirectSearch.BoundariesScannerResult
-	res, err := directSearch.FastBoundaries([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, boundaryTolerance(), iterationFunc)
+	res, err := directSearch.FastBoundariesWith([]time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(scanCenterUnix(), 0)}, boundaryTolerance(), iterationFunc,
+		nntpDirectSearch.BoundaryHooks{Points: func(pts []nntpDirectSearch.DatePoint) { fastPoints = pts }})
 	bar.Finish()
 	fmt.Println()
 	if err != nil {
@@ -931,9 +998,23 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 		center = firstMessageID + uint(frac*float64(lastMessageID-firstMessageID))
 	}
 	Log.Debug("Fast scan: starting at message %s (article at the provided date)", FormatNumberWithApostrophe(center))
+	also := fastAlso
+	if also != 0 {
+		Log.Info("A day without a time: scanning outward from %s and from %s at once",
+			time.Unix(scanCenterUnix(), 0).Format("15:04"), time.Unix(alsoUnix(), 0).Format("15:04"))
+		Log.Debug("Fast scan: second start at message %s (from the date points of the lookup)", FormatNumberWithApostrophe(also))
+	}
+	skip := scanned[scanGroup] // read completely before the window was widened
+	if skip[1] > 0 {
+		Log.Info("Not reading again the %s articles searched before widening", FormatNumberWithApostrophe(skip[1]-skip[0]+1))
+	}
+	complete := false // read every article without a hit: remembered for a wider window
 	nzbFiles, err = directSearch.FastMessageScanner(args.Header, firstMessageID, lastMessageID,
 		nntpDirectSearch.FastScanOptions{
 			Center:           center,
+			Also:             also,
+			Points:           fastPoints,
+			Skip:             skip,
 			StopWhenComplete: conf.Directsearch.StopWhenComplete,
 			// test overrides for throughput experiments (0 = library defaults)
 			ChunkSize:    uint(envInt("NZB_MONKEY_CHUNK", 0)),
@@ -967,6 +1048,7 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 					Log.Warn("%d parts of the range (%s articles) could not be read from the server; the result may be incomplete",
 						s.ChunksFailed, FormatNumberWithApostrophe(s.FailedArticles))
 				}
+				complete = s.ChunksFailed == 0 && s.Hits == 0 && !s.StoppedEarly
 			},
 		}, iterationFunc)
 	bar.ChangeMax64(int64(directSearch.GetLinesRead()))
@@ -974,6 +1056,10 @@ func scanForHeader(boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbp
 	fmt.Println()
 	if err != nil {
 		return nzbFiles, err
+	}
+	if complete && len(nzbFiles) == 0 && scanned != nil {
+		// the old skip range lies inside this one (a window only grows)
+		scanned[scanGroup] = [2]uint{firstMessageID, lastMessageID}
 	}
 
 	return nzbFiles, nil

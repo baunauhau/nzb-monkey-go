@@ -111,21 +111,36 @@ func parseDateHint(text string, now time.Time) (dateHint, error) {
 	return dateHint{}, fmt.Errorf("cannot read '%s'", text)
 }
 
-const widenPromptTimeout = 30 * time.Second
+const widenPromptTimeout = 10 * time.Second
 
-// askToWidenWindow: nothing found - offer to double the search window (30 s, default no).
-func askToWidenWindow() bool {
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return false
-	}
+// autoWidenings: how often the window is doubled without asking when nothing was found.
+const autoWidenings = 2
+
+// widenWindow: nothing found. The window is doubled twice without asking (a link's date can
+// be a day or two off; the parts already read are not read again), then the user is asked
+// whether to widen it four times more (10 s, default no). It returns false to stop.
+func widenWindow() bool {
 	describe := func() string {
 		if noDateWindow {
-			return fmt.Sprintf("the last %d h", conf.Directsearch.NoDateHours)
+			return fmt.Sprintf("the last %d h", conf.Directsearch.NoDateHours*widenFactor)
 		}
-		return fmt.Sprintf("-%d h / +%d h", conf.Directsearch.Hours, conf.Directsearch.ForwardHours)
+		h, fwd := conf.Directsearch.Hours*widenFactor, conf.Directsearch.ForwardHours*widenFactor
+		if !args.IsTimestamp {
+			fwd = min(fwd, int(dayAfter/time.Hour)*widenFactor)
+			return fmt.Sprintf("-%d h before the day / +%d h after it", h, fwd)
+		}
+		return fmt.Sprintf("-%d h / +%d h", h, fwd)
 	}
 	current := describe()
-	fmt.Printf("\n   Not found in %s. Double the search window and search again?\n", current)
+	if widenFactor < 1<<autoWidenings {
+		widenFactor *= 2
+		Log.Info("Not found in %s: widening the search window to %s", current, describe())
+		return true
+	}
+	if widenFactor > 1<<autoWidenings || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return false // asked once already, or nobody to ask
+	}
+	fmt.Printf("\n   Not found in %s. Widen the search window four times and search again?\n", current)
 	fmt.Printf("   [y = yes, Enter or %d s = no, quit]: ", int(widenPromptTimeout.Seconds()))
 	input := make(chan string, 1)
 	go func() {
@@ -143,12 +158,7 @@ func askToWidenWindow() bool {
 		Log.Info("No input within %d s: not widening the search window", int(widenPromptTimeout.Seconds()))
 		return false
 	}
-	if noDateWindow {
-		conf.Directsearch.NoDateHours *= 2
-	} else {
-		conf.Directsearch.Hours *= 2
-		conf.Directsearch.ForwardHours *= 2
-	}
+	widenFactor *= 4
 	Log.Info("Search window widened from %s to %s", current, describe())
 	return true
 }

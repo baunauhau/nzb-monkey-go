@@ -170,12 +170,14 @@ username = ""
 password = ""
 # Number of connections to use for the overview requests (default = 20)
 connections = 20
-# Number of hours to search backward from the provided date (default = 72)
-# (forum dates are often days after the upload; the search starts at the date and
-# stops at the first complete hit, so a wide window only costs time when it is needed)
-hours = 72
-# Number of hours to search forward from the provided date (default = 72)
-forward_hours = 72
+# Number of hours to search backward from the provided date (default = 30)
+# (forum dates follow the upload; the search starts at the date and stops at the first
+# complete hit; when nothing is found the window is doubled twice by itself, and then
+# you are asked whether to widen it four times more)
+hours = 30
+# Number of hours to search forward from the provided date (default = 12; for a link
+# with a day only, at most 4 hours after that day: a forum post follows the upload)
+forward_hours = 12
 # Timeout in seconds for overview requests (default = 5)
 overview_timeout = 5
 # Number of retries for overview requests (default = 3)
