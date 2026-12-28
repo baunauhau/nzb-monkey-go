@@ -161,9 +161,29 @@ func checkArguments() {
 		}
 	}
 
+	// a group name is sent to the news server inside "GROUP <name>": refuse anything
+	// else than a group name, above all a line break, which would add commands of its own
+	if err := checkGroupNames(args.Groups); err != nil {
+		Log.Error("Invalid group: %s", err.Error())
+		exit(1)
+	}
+
 	// unescape title
 	args.Title = html.UnescapeString(args.Title)
 
+}
+
+// groupNameRegex matches the characters a newsgroup name can have.
+var groupNameRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+&-]{0,200}$`)
+
+// checkGroupNames returns an error for the first name that is not a valid group name.
+func checkGroupNames(groups []string) error {
+	for _, group := range groups {
+		if !groupNameRegex.MatchString(group) {
+			return fmt.Errorf("%q is not a valid group name", group)
+		}
+	}
+	return nil
 }
 
 // parsedNzblnk holds the extracted values of a NZBLNK URI.
