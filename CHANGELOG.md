@@ -16,6 +16,8 @@
 - directsearch: split repeatedly failing fast-scan ranges into smaller pieces before dropping coverage, so one broken compressed or backend response does not make a post look incomplete
 - nntpDirectSearch: bound the initial GROUP selection and discard the connection when it fails, matching the timeout handling of later scan commands
 - nntp: drop a duplicated Adler-32 stream checksum that some servers append after compressed answers (would corrupt the next response), and treat a connection closed before the greeting as a refusal - not a failure - when other connections are already open (both quirks documented by nzblnk-turbo)
+- nntp: hand-parse the usual overview date form instead of trying 48 layouts per line - about 60x faster on the common forms, ~20x overall on a large read (nzblnk-turbo)
+- directsearch: the fast scan orders its remaining chunks around the first hit of the scan itself, not only around probe hits - fewer chunks read until a post completes (nzblnk-turbo)
 
 #### v0.4.1
 
