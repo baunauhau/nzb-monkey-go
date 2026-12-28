@@ -1,12 +1,28 @@
 ## Change log
 
-#### turbo (fork, unreleased)
+#### v0.4.0-turbo.3 (fork)
+
+- directsearch: a day without a time is searched from 16:00 and 06:00 at once and only 4 h
+  after the day; default window 30 h back / 12 h forward (was 72 / 72), doubled twice
+  without asking when nothing is found (already read groups are skipped), then one
+  prompt; chunks of 2,500 articles, dead chunks after 8 s, finer probe grid
+- connections: compressed answers of exactly n x 4 KiB and repeated checksums no longer
+  hang or break a read (sentinel DATE after every request); a server that closes before
+  its greeting counts as "too many connections"; a time limit for non-data commands; a
+  server that delivers nothing is waited out for a minute; a window older than the
+  server's header retention is reported; a pipelined range cut before its first line is
+  asked for in two halves at once
+
+#### v0.4.0-turbo.2 (fork, security fix)
 
 - security: a link whose group name holds a line break (`g=a.b.test%0D%0AQUIT`) could send
   NNTP commands of its own over the logged-in connection. Group names are now checked (link
   and `-g`), a header with control characters is refused, title and password lose them; no
   NNTP command with CR, LF or NUL is sent; console and log drop escape sequences, C1
   controls and direction marks from outside text (the program's own colours stay)
+
+#### turbo (fork, up to v0.4.0-turbo.1)
+
 - directsearch: new turbo search: compressed subjects only, outward from the date, early
   stop, probing, hedging, overviews only for the hits (see docs/turbo.md, docs/ideas.md)
 - directsearch: date lookup without rounds, date cache, header index, parallel planning of
@@ -27,15 +43,6 @@
   (default true, as before); the NZBKing credentials are masked in the log; the `a.b.`
   prefix of the cache and index builders is expanded only at the start
 - fix: a large NZB from a search engine no longer fails after 30 s
-- directsearch: a day without a time is searched from 16:00 and 06:00 at once and only 4 h
-  after the day; default window 30 h back / 12 h forward (was 72 / 72), doubled twice
-  without asking when nothing is found (already read groups are skipped), then one
-  prompt; chunks of 2,500 articles, dead chunks after 8 s, finer probe grid
-- connections: compressed answers of exactly n x 4 KiB and repeated checksums no longer
-  hang or break a read (sentinel DATE after every request); a server that closes before
-  its greeting counts as "too many connections"; a time limit for non-data commands; a
-  server that delivers nothing is waited out for a minute; a window older than the
-  server's header retention is reported
 - removed: the classic scanners (full overview of the whole window, boundary search over
   overview windows) and their settings `fast_scan`, `step`, `boundaries_scanner_step`,
   `probing`; unknown keys in an existing config are ignored
