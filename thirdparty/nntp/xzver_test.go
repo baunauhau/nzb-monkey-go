@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"hash/adler32"
 	"hash/crc32"
@@ -411,4 +412,23 @@ func adler32Of(t *testing.T, data string) []byte {
 	t.Helper()
 	sum := adler32.Checksum([]byte(data))
 	return []byte{byte(sum >> 24), byte(sum >> 16), byte(sum >> 8), byte(sum)}
+}
+
+// TestBadCommandNotSent: a command argument with a line break in it (a group
+// name from a crafted link, say) must never reach the wire: the rest of the
+// line would arrive as a command of its own over the logged-in connection.
+func TestBadCommandNotSent(t *testing.T) {
+	conn, commands := xzverTestConn(t, nil)
+	if _, _, _, err := conn.Group("a.b\r\nQUIT"); !errors.Is(err, ErrBadCommand) {
+		t.Fatalf("want ErrBadCommand, got %v", err)
+	}
+	if commands.Len() != 0 {
+		t.Fatalf("the refused command reached the wire: %q", commands.String())
+	}
+	if _, _, _, err := conn.Group("a.b\x00POST"); !errors.Is(err, ErrBadCommand) {
+		t.Fatalf("want ErrBadCommand for NUL, got %v", err)
+	}
+	if commands.Len() != 0 {
+		t.Fatalf("the refused command reached the wire: %q", commands.String())
+	}
 }

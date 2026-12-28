@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -178,6 +179,36 @@ type parsedNzblnk struct {
 	date     string
 }
 
+// reNzblnkGroup: what a newsgroup name holds. Anything else, above all a line
+// break, would reach the news server inside a command (GROUP ...) and could
+// add commands of its own - both cases of letters are allowed, real groups
+// are not consistently lower case.
+var reNzblnkGroup = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+&-]{0,200}$`)
+
+// control: characters no header, title or password from a link needs, and which
+// could change a terminal's output or a command line: C0 and C1 controls, DEL,
+// line and paragraph separators, and the marks that turn the direction of text.
+func control(r rune) bool {
+	return r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f || r == 0x2028 || r == 0x2029 ||
+		r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 || r == 0x200e || r == 0x200f
+}
+
+// hasControl: s holds a control character.
+func hasControl(s string) bool { return strings.IndexFunc(s, control) >= 0 }
+
+// dropControl removes the control characters from s.
+func dropControl(s string) string {
+	if !hasControl(s) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if control(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // parseNzblnk extracts the query parameters of a NZBLNK URI. It returns an
 // error when the URI cannot be parsed at all; a missing 'h' parameter is not
 // treated as an error here so callers can decide how strict to be.
@@ -195,9 +226,12 @@ func parseNzblnk(raw string) (*parsedNzblnk, error) {
 	}
 	link := &parsedNzblnk{
 		header:   strings.TrimSpace(query.Get("h")),
-		title:    strings.TrimSpace(query.Get("t")),
-		password: strings.TrimSpace(query.Get("p")),
+		title:    dropControl(strings.TrimSpace(query.Get("t"))),
+		password: dropControl(strings.TrimSpace(query.Get("p"))),
 		date:     strings.TrimSpace(query.Get("d")),
+	}
+	if hasControl(link.header) {
+		return nil, errors.New("control character in the NZBLNK header")
 	}
 	for _, group := range query["g"] {
 		if strings.Contains(group, ",") || strings.Contains(group, ";") || strings.Contains(group, " ") {
@@ -209,6 +243,11 @@ func parseNzblnk(raw string) (*parsedNzblnk, error) {
 			}
 		} else if group = strings.TrimSpace(group); group != "" {
 			link.groups = append(link.groups, group)
+		}
+	}
+	for _, group := range link.groups {
+		if !reNzblnkGroup.MatchString(group) {
+			return nil, errors.New("characters that do not belong in a group name")
 		}
 	}
 	return link, nil

@@ -208,6 +208,10 @@ func maybeId(cmd, id string) string {
 	return cmd
 }
 
+// ErrBadCommand: a command that would hold a line break or NUL is not sent:
+// the rest of the line would reach the server as a command of its own.
+var ErrBadCommand = errors.New("nntp: a line break in a command: not sent")
+
 // ErrNoGreeting marks a server that closed the connection before sending its
 // greeting. Some servers do this instead of answering 502 when an account has
 // too many connections open, so the pool treats it as a refusal rather than a
@@ -375,7 +379,16 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 		}
 		c.br = nil
 	}
-	if _, err := fmt.Fprintf(c.conn, format+"\r\n", args...); err != nil {
+	// One command per line, always: a line break or NUL inside the command (a
+	// group name from a crafted link, say) would reach the server as commands
+	// of its own over this logged-in connection. The refusal names only the
+	// command word - the rest may be a password.
+	cmdLine := fmt.Sprintf(format, args...)
+	if strings.ContainsAny(cmdLine, "\r\n\x00") {
+		word, _, _ := strings.Cut(cmdLine, " ")
+		return 0, "", fmt.Errorf("%w (%.20q)", ErrBadCommand, word)
+	}
+	if _, err := fmt.Fprint(c.conn, cmdLine+"\r\n"); err != nil {
 		return 0, "", err
 	}
 	c.dropRepeatedSum()

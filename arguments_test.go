@@ -246,3 +246,49 @@ func TestCheckArgumentsHelperProcess(t *testing.T) {
 	checkArguments()
 	os.Exit(0) // checkArguments must not return on failure paths
 }
+
+// TestParseNzblnkRejectsCommandInjection: a group name with an encoded line
+// break (g=a.b%0D%0AQUIT) would reach the news server inside GROUP and run the
+// injected command over the logged-in connection - the link is refused, as is
+// a control character in the header.
+func TestParseNzblnkRejectsCommandInjection(t *testing.T) {
+	for _, raw := range []string{
+		"nzblnk://?h=subject&g=a.b%0D%0AQUIT",
+		"nzblnk://?h=subject&g=a.b%0ASTAT",
+		"nzblnk://?h=subject&g=a.b%00POST",
+		"nzblnk://?h=subject&g=a.b%09c.d", // a tab is no group character and no divider
+		"nzblnk://?h=sub%0Dject&g=a.b",    // control character in the header
+		"nzblnk://?h=sub%1Bject&g=a.b",    // escape in the header
+	} {
+		if _, err := parseNzblnk(raw); err == nil {
+			t.Errorf("parseNzblnk(%q) succeeded, want refusal", raw)
+		}
+	}
+}
+
+// TestParseNzblnkDropsControlCharacters: title and password lose their control
+// characters instead of being refused (terminal output, file names).
+func TestParseNzblnkDropsControlCharacters(t *testing.T) {
+	link, err := parseNzblnk("nzblnk://?h=subject&t=title%1B[31mred&p=pw%07&g=a.b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.title != "title[31mred" {
+		t.Errorf("title %q, control characters not dropped", link.title)
+	}
+	if link.password != "pw" {
+		t.Errorf("password %q, control characters not dropped", link.password)
+	}
+}
+
+// TestParseNzblnkAcceptsMixedCaseGroups: real group names are not consistently
+// lower case; valid names in both cases are accepted.
+func TestParseNzblnkAcceptsMixedCaseGroups(t *testing.T) {
+	link, err := parseNzblnk("nzblnk://?h=subject&g=alt.Binaries.Test,alt.binaries.other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(link.groups) != 2 {
+		t.Fatalf("want 2 groups, got %v", link.groups)
+	}
+}
