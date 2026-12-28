@@ -2,6 +2,8 @@
 
 #### Unreleased
 
+- directsearch: subject scans that may stop early now read in 2500-article chunks instead of 5000; measurements against a latency model fitted from a real provider show this roughly halves the subject traffic per search (in-flight chunks read past the post dominate the waste), while full scans keep the larger request size that suits them
+
 - security: reject links whose group names carry command-injection characters (a line break in g= could run commands over the logged-in connection), and refuse to send any command holding a line break or NUL at the wire; control characters are dropped from link titles and passwords
 
 - synced with upstream v0.4.0: category resolution now happens per target with strict modes - configured per-target categories only apply with `categorize = "default"` (previously they were silently applied as fallback in any mode), and a category given as argument now applies to all targets including EXECUTE category folders
