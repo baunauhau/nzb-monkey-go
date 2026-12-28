@@ -10,6 +10,10 @@ on:
         description: 'Release tag: build only the macOS apps of this tag and add them to its release (empty: test build of the branch)'
         required: false
         default: ''
+      runner:
+        description: 'macOS runner for the app job (macos-15-intel or macos-15 for Apple silicon; both build both apps)'
+        required: false
+        default: 'macos-15-intel'
 
 jobs:
   build:
@@ -102,8 +106,9 @@ jobs:
   build-macos-app:
     # one Intel job builds both apps: hosted macOS arm64 runners were often not available
     # (jobs cancelled after hours in the queue), and a single job waits for one runner
-    # instead of two; clang and go build for arm64 there, the app is the same
-    runs-on: macos-15-intel
+    # instead of two; clang and go build for arm64 there, the app is the same. A manual run
+    # can pick the Apple silicon runner instead when the Intel ones are busy
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
