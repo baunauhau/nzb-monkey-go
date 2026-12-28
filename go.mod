@@ -4,12 +4,17 @@ go 1.26.0
 
 require (
 	github.com/Tensai75/fslock v0.0.0-20160525022230-4d5c94c67b4b
+	github.com/Tensai75/nntp v0.1.6
 	github.com/Tensai75/nntpDirectSearch v0.2.3
 	github.com/Tensai75/nntpPool v0.1.4
 	github.com/Tensai75/nzbparser v0.1.0
+	github.com/Tensai75/subjectparser v0.1.1
 	github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d
 	github.com/alexflint/go-arg v1.6.1
 	github.com/atotto/clipboard v0.1.4
+	github.com/aws/aws-sdk-go-v2 v1.51.2
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
 	github.com/dustin/go-humanize v1.1.0
 	github.com/fatih/color v1.19.0
 	github.com/nilsocket/svach v0.0.2
@@ -21,10 +26,29 @@ require (
 	gopkg.in/ini.v1 v1.68.0
 )
 
+// Vendored copies of the Tensai75 NNTP libraries (MIT/BSD licensed).
+// thirdparty/nntp adds XZVER compressed overview support, compressed header
+// line readers and a close path that performs no reads on the shared
+// bufio.Reader. thirdparty/nntpPool reduces avoidable health-check round
+// trips and negotiates response compression for the fast scanner.
+// thirdparty/nntpDirectSearch adds the subject-first fast scanner.
+replace (
+	github.com/Tensai75/nntp => ./thirdparty/nntp
+	github.com/Tensai75/nntpDirectSearch => ./thirdparty/nntpDirectSearch
+	github.com/Tensai75/nntpPool => ./thirdparty/nntpPool
+)
+
 require (
-	github.com/Tensai75/nntp v0.1.6 // indirect
-	github.com/Tensai75/subjectparser v0.1.1 // indirect
 	github.com/alexflint/go-scalar v1.2.0 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.2 // indirect
+	github.com/aws/smithy-go v1.32.0 // indirect
 	github.com/juju/fslock v0.0.0-20160525022230-4d5c94c67b4b // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
