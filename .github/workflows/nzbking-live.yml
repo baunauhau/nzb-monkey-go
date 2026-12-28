@@ -1,0 +1,33 @@
+name: NZBKing live integration
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nzbking-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NZBKING_TEST_USERNAME: ${{ secrets.NZBKING_TEST_USERNAME }}
+      NZBKING_TEST_PASSWORD: ${{ secrets.NZBKING_TEST_PASSWORD }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Run live NZBKing integration test
+        run: |
+          if [ -z "$NZBKING_TEST_USERNAME" ] || [ -z "$NZBKING_TEST_PASSWORD" ]; then
+            echo "::notice::NZBKING_TEST_USERNAME/NZBKING_TEST_PASSWORD secrets are not configured; skipping live integration test"
+            exit 0
+          fi
+          go test -count=1 -run TestNZBKingLiveIntegration -v ./

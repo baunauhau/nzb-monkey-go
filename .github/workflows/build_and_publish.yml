@@ -5,6 +5,14 @@ on:
     types:
       - published
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to rebuild and upload to; empty = test build"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -29,19 +37,23 @@ jobs:
             arch: arm64
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod' # Use the Go version specified in go.mod
       - name: Set Ref Name Variable
         run: |
-          if [ "$GITHUB_EVENT_NAME" != "release" ]; then
-            # Use Git commit SHA as the reference when manually triggered
-            ref_name=${GITHUB_SHA::7}
-          else
+          if [ "$GITHUB_EVENT_NAME" == "release" ]; then
             ref_name=${{ github.ref_name }}
+          elif [ -n "${{ inputs.tag }}" ]; then
+            ref_name=${{ inputs.tag }}
+          else
+            # Use Git commit SHA as the reference when manually triggered without a tag
+            ref_name=${GITHUB_SHA::7}
           fi
           echo "REF_NAME=${ref_name}" >> "$GITHUB_ENV"
       - name: Build for ${{ matrix.os-arch.name }}
@@ -58,7 +70,7 @@ jobs:
           # Makeing deb packages for linux and darwin
           if [ "${{ matrix.os-arch.os }}" == "linux"  ] || [ "${{ matrix.os-arch.os }}" == "darwin"  ]; then
             mkdir -p builds/${{ matrix.os-arch.name }}/DEBIAN
-            VERSION=$(echo "${{ github.ref_name }}" | sed 's/^v//')
+            VERSION=$(echo "$REF_NAME" | sed 's/^v//')
             if [ "${{ matrix.os-arch.os }}" == "darwin" ]; then
               ARCH=${{ matrix.os-arch.os }}-${{ matrix.os-arch.arch }}
             else
@@ -72,59 +84,75 @@ jobs:
             dpkg-deb --root-owner-group --build builds/${{ matrix.os-arch.name }} nzb-monkey-go_${{ env.REF_NAME }}-${{ matrix.os-arch.os }}-${{ matrix.os-arch.arch }}.deb
           fi
       - name: Upload Release Assets
-        if: github.event_name == 'release' # Only on release
-        uses: softprops/action-gh-release@v1
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             nzb-monkey-go_*.zip
             nzb-monkey-go_*.deb
+      - name: Upload Release Assets for manual rebuild
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=()
+          for file in nzb-monkey-go_*.zip nzb-monkey-go_*.deb; do
+            [ -e "$file" ] && files+=("$file")
+          done
+          gh release upload "${{ inputs.tag }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
 
   build-macos-app:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - name: macOS-amd64
-            arch: amd64
-            runner: macos-15-intel
-          - name: macOS-arm64
-            arch: arm64
-            runner: macos-15
+    # Build both packages in one Intel macOS job. GitHub often withholds the
+    # arm64 runners, and even a second Intel runner can sit in the queue while
+    # the first one is released. Packaging is architecture-independent; the Go
+    # compiler and clang still target the selected macOS architecture.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
       - name: Set Ref Name Variable
         run: |
-          if [ "$GITHUB_EVENT_NAME" != "release" ]; then
-            ref_name=${GITHUB_SHA::7}
-          else
+          if [ "$GITHUB_EVENT_NAME" == "release" ]; then
             ref_name=${{ github.ref_name }}
+          elif [ -n "${{ inputs.tag }}" ]; then
+            ref_name=${{ inputs.tag }}
+          else
+            ref_name=${GITHUB_SHA::7}
           fi
           echo "REF_NAME=${ref_name}" >> "$GITHUB_ENV"
 
-      - name: Build macOS app for ${{ matrix.name }}
+      - name: Build macOS apps
         run: |
-          mkdir -p "builds/${{ matrix.name }}"
-          GOARCH=${{ matrix.arch }} GOOS=darwin go build \
-            -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
-            -o "builds/${{ matrix.name }}/nzb-monkey-go"
-          scripts/package_macos_app.sh \
-            "builds/${{ matrix.name }}/nzb-monkey-go" \
-            "${{ env.REF_NAME }}" \
-            "${{ matrix.arch }}" \
-            "builds/${{ matrix.name }}"
-          ditto -c -k --keepParent \
-            "builds/${{ matrix.name }}/NZBMonkeyGo.app" \
-            "nzb-monkey-go_${{ env.REF_NAME }}-darwin-${{ matrix.arch }}.app.zip"
+          for arch in amd64 arm64; do
+            mkdir -p "builds/macos-${arch}"
+            GOARCH=${arch} GOOS=darwin go build \
+              -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
+              -o "builds/macos-${arch}/nzb-monkey-go"
+            scripts/package_macos_app.sh \
+              "builds/macos-${arch}/nzb-monkey-go" \
+              "${{ env.REF_NAME }}" \
+              "${arch}" \
+              "builds/macos-${arch}"
+            ditto -c -k --keepParent \
+              "builds/macos-${arch}/NZBMonkeyGo.app" \
+              "nzb-monkey-go_${{ env.REF_NAME }}-darwin-${arch}.app.zip"
+          done
 
       - name: Upload Release Asset
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: nzb-monkey-go_*.app.zip
+      - name: Upload Release Asset for manual rebuild
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.tag }}" nzb-monkey-go_*.app.zip --clobber --repo "${{ github.repository }}"

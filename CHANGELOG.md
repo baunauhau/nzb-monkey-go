@@ -1,5 +1,23 @@
 ## Change log
 
+#### Unreleased
+
+- synced with upstream v0.4.0: category resolution now happens per target with strict modes - configured per-target categories only apply with `categorize = "default"` (previously they were silently applied as fallback in any mode), and a category given as argument now applies to all targets including EXECUTE category folders
+- nzb validation: NZBs with zero total segments or negative byte sizes are rejected as invalid instead of being processed with tolerance guards
+- upstream v0.4.0 also brings macOS App bundle support, per-server connection validation and the merged versions of the pull requests #52-#65 series
+- nzbking: add support for authenticated searches after NZBKing became login-only
+- directsearch: optional subject-first fast scanner (`fast_scan`, `stop_when_complete` in section DIRECTSEARCH) adapted from nzblnk-turbo: date-positioned parallel window lookup, compressed subject scanning outward from the NZBLNK date, early completion detection, duplicated slow requests and full overview fetches only for matching articles
+- directsearch: normalized header matching now tolerates whitespace differences and non-ASCII characters dropped or mangled by posting tools, in both fast and cached/classic scan paths
+- nntp: support compressed XHDR/XOVER line streaming via XFEATURE COMPRESS GZIP TERMINATOR, larger read buffers, fewer pool health-check round trips, correct parsing of Date headers with trailing zone comments and a read-free idempotent QUIT close path
+- nntpPool: fix cancellation of one caller closing the shared connection pool and blocking forever while waiting for a new connection
+- directsearch: fast-scan results participate in the exact-result cache when `cache` is enabled; corrupt result objects are treated as misses and decompressed result objects are size-capped
+- directsearch: harden fast scanning against cancellation stalls, permanently unavailable connections and probe retries that must not affect scan coverage
+- directsearch: ignore implausibly spread or date-inconsistent partial posts when narrowing later groups, and reject impossible file/segment counters during fast-scan completion detection
+- directsearch: split repeatedly failing fast-scan ranges into smaller pieces before dropping coverage, so one broken compressed or backend response does not make a post look incomplete
+- nntpDirectSearch: bound the initial GROUP selection and discard the connection when it fails, matching the timeout handling of later scan commands
+
+#### v0.4.1
+
 #### v0.4.0
 
 - categorize: resolve categories per target and add a default categorization mode
@@ -8,6 +26,21 @@
 - searchengines: add support for authenticated NZBKing search
 - directsearch: several improvements and fixes for better handling of overview timeouts and cancellation
 - general: update dependencies and Go version to 1.26.0
+- service: new `--serve` web service mode with embedded single-page UI and JSON API (SERVE config section): accepts NZBLNK URIs and runs each job as a subprocess through the regular pipeline
+- service: SABnzbd integration - the SABnzbd queue is paused while a directsearch job runs (sabnzbd_pause) and the resulting NZB is pushed via the SABnzbd API; authentication reuses the SABnzbd web UI login when available, with an optional static token (sabnzbd_auth, token)
+- browser: Violentmonkey userscript for sending NZBLNK links or selected NZBLNK text directly to the web service via a right-click menu, with configurable service URL/access token and manual completion of missing group/date parameters
+- config: sabnzbd.ini import (`ini`, `use_server_credentials` in section SABNZBD): credentials of all enabled usenet servers (in priority order) and the SABnzbd API settings fill unset configuration fields
+- directsearch: multi-server fallback - when several servers are configured (e.g. all enabled servers imported from sabnzbd.ini), a miss or failure on one server retries the search on the next; each server keeps its own connection limit and cache namespace
+- deploy: generic systemd unit template with JoinsNamespaceOf support so the service can run in the same network namespace as SABnzbd
+- directsearch: fix missing GROUP selection and pool poisoning on cancellation in the overview cache path, fix `~` expansion for cache_path
+- directsearch: new optional local overview cache (`cache`, `cache_path`, `cache_size` in section DIRECTSEARCH): scanned message ranges are stored gzip compressed and skipped on subsequent searches, for any search term and for partially overlapping ranges
+- searchengines: generic Newznab support - any Newznab indexer can be registered via the NEWZNAB config section and weighted in SEARCHENGINES
+- directsearch: compressed overview fetches via XZVER in the cached scanner (`compression` in section DIRECTSEARCH, default on) - cuts transferred overview data roughly 3-8x on supporting servers, supports the Astraweb yEnc-deflate and Diablo zlib-stream variants, and falls back to plain requests when compression is unsupported or broken
+- directsearch: result cache - each finished search stores its outcome (hit lines or miss marker) per server+group+header+date-window; an identical search is answered instantly for 24h, skipping even the boundary scan
+- new `--no-wait` flag to skip the end-of-program countdown (used automatically by jobs submitted via the web interface)
+- directsearch: fix panic on connection close during in-flight overview reads - vendored nntp/nntpPool now close sockets without reading the QUIT reply (bufio.Reader is unsafe for concurrent use)
+- various bug fixes, stability improvements and extended test coverage including full pipeline integration tests
+- CI: GitHub Actions workflow running gofmt, go vet, race-enabled tests and cross-platform builds; dependabot enabled
 
 #### v0.3.3
 
