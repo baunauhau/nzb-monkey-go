@@ -59,8 +59,9 @@ With `fast_scan = true`:
 2. **Subject scan** - only `XHDR Subject` data is read, in chunks ordered by
    their distance to the article closest to the NZBLNK date. Large windows are
    additionally sampled on a coarse grid so a large post far from that date is
-   found early. Slow chunks are duplicated instead of letting one stalled
-   response dominate the scan.
+   found early. A chunk that goes silent is duplicated so one stalled
+   response cannot dominate the scan, and every copy continues after the
+   articles the copies before it already read instead of starting over.
 3. **Early stop** - with `stop_when_complete = true`, subject counters such as
    `[3/13]` and `(12/40)` are tracked and the scan stops once one complete post
    is known.
