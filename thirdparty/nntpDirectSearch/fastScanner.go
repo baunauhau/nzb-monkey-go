@@ -65,6 +65,12 @@ const (
 )
 
 // fastItem is one range to read: a chunk of the scan, a probe, or a range of overviews.
+//
+// Coverage tracking follows baunauhau/nzblnk-turbo internal/search/scan.go (MIT):
+// every copy records the span it read, coverage is the part of first..last the spans
+// reach without a gap, and a bit per article makes the sink see it exactly once -
+// so a copy sent again (a hedge, a retry, a rescue piece) starts after what the
+// copies before it already delivered instead of reading the whole range again.
 type fastItem struct {
 	first, last uint
 	probe       bool
@@ -75,11 +81,63 @@ type fastItem struct {
 	fails       int
 	reqs        []*fastReq // copies in flight
 	sent        time.Time  // when the newest copy was sent
+	// coverage, all under q.mu: the last line any copy received, the delivered
+	// articles one bit each (lazy), the spans of the copies that ended
+	lastData time.Time
+	seen     []uint64
+	finished [][2]uint
 }
 
-// fastReq is one request in flight on one connection.
+// bit reports whether the article was already delivered to the sink. Holds q.mu.
+func (it *fastItem) bit(n uint) bool {
+	if it.seen == nil {
+		return false
+	}
+	i := n - it.first
+	return it.seen[i/64]&(1<<(i%64)) != 0
+}
+
+// set marks the article as delivered. Holds q.mu.
+func (it *fastItem) set(n uint) {
+	if it.seen == nil {
+		it.seen = make([]uint64, (it.last-it.first+64)/64)
+	}
+	i := n - it.first
+	it.seen[i/64] |= 1 << (i % 64)
+}
+
+// covered is the end of the part read without a gap from first, by all copies
+// together: the union of the spans of the copies that ended and of the copies
+// still reading. A copy that completed its range spans it whole - the articles
+// the server does not have are covered then although no line for them exists.
+// Holds q.mu.
+func (it *fastItem) covered() uint {
+	spans := make([][2]uint, 0, len(it.finished)+len(it.reqs))
+	spans = append(spans, it.finished...)
+	for _, r := range it.reqs {
+		for j, x := range r.items {
+			if x == it {
+				spans = append(spans, [2]uint{r.starts[j], r.readTos[j]})
+			}
+		}
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	end := it.first - 1
+	for _, s := range spans {
+		if s[0] <= end+1 && s[1] > end {
+			end = s[1]
+		}
+	}
+	return end
+}
+
+// fastReq is one request in flight on one connection. starts/readTos are indexed
+// like items: the position after the already covered articles this copy was sent
+// for, and the last line it received (both q.mu).
 type fastReq struct {
 	items     []*fastItem
+	starts    []uint
+	readTos   []uint
 	conn      *nntpPool.NNTPConn
 	cancelled bool // another copy finished first, or the scan stopped
 }
@@ -111,15 +169,26 @@ const (
 	fastRescueMin   = 100
 )
 
-// splitFastItem returns the range of it as pieces queued for another attempt.
-func splitFastItem(it *fastItem) []*fastItem {
-	span := int(it.last - it.first + 1)
+// splitFastItem returns the unread rest from..last of it as pieces queued for
+// another attempt. The pieces inherit the parent's delivered bits: a copy of the
+// parent still in flight must not deliver their articles a second time. Holds q.mu.
+func splitFastItem(it *fastItem, from uint) []*fastItem {
+	if from > it.last {
+		return nil
+	}
+	span := int(it.last - from + 1)
 	size := max(fastRescueMin, (span+fastRescueParts-1)/fastRescueParts)
 	var out []*fastItem
-	for a := it.first; a <= it.last; {
+	for a := from; a <= it.last; {
 		remaining := it.last - a + 1
 		n := min(uint(size), remaining)
-		out = append(out, &fastItem{first: a, last: a + n - 1, piece: true, queued: true})
+		p := &fastItem{first: a, last: a + n - 1, piece: true, queued: true}
+		for m := a; m < a+n; m++ {
+			if it.bit(m) {
+				p.set(m)
+			}
+		}
+		out = append(out, p)
 		if n == remaining {
 			break
 		}
@@ -157,11 +226,19 @@ func (q *fastQueue) take(n int) []*fastItem {
 			it.sent = now
 			batch = append(batch, it)
 		}
-		// a copy of the oldest slow request
+		// a copy of the oldest silent request: one that received nothing for
+		// fastHedge (a copy reading along fine is not doubled, however slow it is)
 		var slow *fastItem
 		for r := range q.inFlight {
 			for _, it := range r.items {
-				if !it.done && !it.hedged && len(it.reqs) < fastCopies && now.Sub(it.sent) > fastHedge && (slow == nil || it.sent.Before(slow.sent)) {
+				if it.done || it.hedged || len(it.reqs) >= fastCopies {
+					continue
+				}
+				quiet := now.Sub(it.sent)
+				if it.lastData.After(it.sent) {
+					quiet = now.Sub(it.lastData)
+				}
+				if quiet > fastHedge && (slow == nil || it.sent.Before(slow.sent)) {
 					slow = it
 				}
 			}
@@ -221,7 +298,20 @@ func (q *fastQueue) start(r *fastReq) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.inFlight[r] = struct{}{}
-	for _, it := range r.items {
+	r.starts = make([]uint, len(r.items))
+	r.readTos = make([]uint, len(r.items))
+	for j, it := range r.items {
+		// after the articles the copies before this one already covered: the copy
+		// reads every article of the range once even when it is a hedge or a retry.
+		// Measured here, not when the range was picked: coverage may have grown
+		// while the connection was acquired. A range already covered whole reads
+		// only its last article again (clamped), it ends at once.
+		start := it.covered() + 1
+		if start > it.last {
+			start = it.last
+		}
+		r.starts[j] = start
+		r.readTos[j] = start - 1
 		it.reqs = append(it.reqs, r)
 	}
 	if q.stopped {
@@ -275,7 +365,17 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 		if it.done {
 			continue
 		}
+		// the span this copy certainly read: its whole range when it ended complete
+		// (the articles the server does not have are covered then although no line
+		// for them exists), up to the last line it delivered otherwise
+		end := r.readTos[i]
 		if ok[i] {
+			end = it.last
+		}
+		it.finished = append(it.finished, [2]uint{r.starts[i], end})
+		if it.covered() >= it.last {
+			// coverage complete: the first copy to close the range wins - even one
+			// that failed, when the copies before it had already read the rest
 			it.done = true
 			q.open--
 			if !it.probe {
@@ -286,18 +386,21 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			}
 			continue
 		}
+		if !ok[i] && !r.cancelled && r.readTos[i] < r.starts[i] {
+			// only a copy that read nothing counts against the range: one that
+			// delivered a part left a smaller rest, not a failure of the whole
+			it.fails++
+		}
 		if len(it.reqs) > 0 || it.queued {
 			continue // another copy is still running, or it is already queued again
 		}
-		if !r.cancelled {
-			it.fails++
-		}
 		if it.fails > q.retries {
+			cov := it.covered()
 			// A range the server keeps failing is first read again in pieces:
 			// different bounds produce a different compressed stream and often a
 			// different backend request. Only a piece that fails as well is given up.
-			if !it.probe && !it.piece && it.last-it.first+1 > fastRescueMin {
-				pieces := splitFastItem(it)
+			if !it.probe && !it.piece && it.last-cov > fastRescueMin {
+				pieces := splitFastItem(it, cov+1)
 				it.done = true
 				q.open--
 				q.coverageOpen--
@@ -306,20 +409,21 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 					q.coverageOpen++
 					q.retry = append(q.retry, piece)
 				}
-				log(fmt.Sprintf("Fast scan: splitting articles %d-%d into %d pieces after %d failures: %v", it.first, it.last, len(pieces), it.fails, err))
+				log(fmt.Sprintf("Fast scan: splitting the unread rest %d-%d of articles %d-%d into %d pieces after %d failures: %v", cov+1, it.last, it.first, it.last, len(pieces), it.fails, err))
 				continue
 			}
 			// give the range up and go on: one range the server keeps failing must not cost
-			// the whole search. Probes are only an acceleration hint: their articles are
-			// still covered by the regular chunks, so they do not count as dropped coverage.
+			// the whole search. Only the articles no copy delivered count as dropped
+			// coverage. Probes are only an acceleration hint: their articles are still
+			// covered by the regular chunks, so they do not count as dropped coverage.
 			it.done = true
 			q.open--
 			if !it.probe {
 				q.failed++
-				q.failedArticles += uint64(it.last - it.first + 1)
+				q.failedArticles += uint64(it.last - cov)
 				q.coverageOpen--
 			}
-			log(fmt.Sprintf("Fast scan: giving up articles %d-%d after %d failures: %v", it.first, it.last, it.fails, err))
+			log(fmt.Sprintf("Fast scan: giving up the unread rest %d-%d of articles %d-%d after %d failures: %v", cov+1, it.last, it.first, it.last, it.fails, err))
 			continue
 		}
 		it.queued = true
@@ -359,7 +463,7 @@ func (q *fastQueue) recenter(c uint) {
 
 // work runs requests until the queue is done. read sends one request for the ranges and
 // reports which of them were read completely.
-func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int, read func(conn *nntpPool.NNTPConn, items []*fastItem, ok []bool) error) {
+func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int, read func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error) {
 	var wg sync.WaitGroup
 	for range int(ds.config.Connections) {
 		wg.Go(func() {
@@ -396,7 +500,7 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				q.start(r)
 				conn.SetReadDeadline(time.Now().Add(fastStall))
 				stop := closeOnCancel(ctx, conn)
-				err = read(conn, items, ok)
+				err = read(conn, r, ok)
 				stop()
 				if ctx.Err() != nil {
 					q.stop()
@@ -547,17 +651,38 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	recentered := false
 	ms := ds.messageScanner
 
-	ds.fastWorkers(ctx, q, fastDepth, func(conn *nntpPool.NNTPConn, items []*fastItem, ok []bool) error {
+	ds.fastWorkers(ctx, q, fastDepth, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
+		items := r.items
 		matcher := newHeaderMatcher(header)
 		ranges := make([][2]int, len(items))
 		for i, it := range items {
-			ranges[i] = [2]int{int(it.first), int(it.last)}
+			ranges[i] = [2]int{int(r.starts[i]), int(it.last)}
 		}
 		lines := 0
 		results, callErr := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
 			if lines++; lines%500 == 0 {
 				conn.SetReadDeadline(time.Now().Add(fastStall))
 			}
+			it := items[i]
+			nu := uint(n)
+			q.mu.Lock()
+			if r.cancelled || it.done || nu < r.starts[i] || nu > it.last {
+				// a line of a copy another copy already won, or outside the part
+				// this copy was sent for: nothing it could still add
+				q.mu.Unlock()
+				return nil
+			}
+			if r.readTos[i] < nu {
+				r.readTos[i] = nu
+			}
+			it.lastData = time.Now()
+			if it.bit(nu) {
+				// another copy delivered this article already: the sink sees it once
+				q.mu.Unlock()
+				return nil
+			}
+			it.set(nu)
+			q.mu.Unlock()
 			ms.messagesRead.Add(1)
 			ms.bytesRead.Add(uint64(len(v)))
 			ms.iterationNotifier.Enqueue()
@@ -639,10 +764,10 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
 	var mu sync.Mutex
 	seen := map[uint]struct{}{} // a line that arrives twice (two copies) is used once
-	ds.fastWorkers(ctx, q, 1, func(conn *nntpPool.NNTPConn, items []*fastItem, ok []bool) error {
+	ds.fastWorkers(ctx, q, 1, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		lines := 0
 		var batch []string
-		err := conn.OverviewLines(int(items[0].first), int(items[0].last), func(l []byte) error {
+		err := conn.OverviewLines(int(r.starts[0]), int(r.items[0].last), func(l []byte) error {
 			if lines++; lines%500 == 0 {
 				conn.SetReadDeadline(time.Now().Add(fastStall))
 			}

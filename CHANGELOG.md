@@ -2,6 +2,8 @@
 
 #### Unreleased
 
+- directsearch: hedged, retried and rescue copies of a scan chunk now continue after the articles the copies before them already delivered instead of reading the whole range again, and every article is delivered exactly once even when overlapping copies race (coverage tracking adapted from nzblnk-turbo). A stalled chunk's extra copy now costs only the unread rest - in the measurement harness 1500 instead of 2500 articles for a chunk whose first copy stopped after 1000 of 2500 lines - and copies making progress are hedged only when they go silent, not merely because they are slow
+
 - pool: a connection cut in the middle of an answer keeps its dial slot for 3 s so the server has time to stop counting it before a replacement is attempted, and a 482/502 refusal within 10 s of an own cut is treated as settling - retried shortly without lowering the connection limit - instead of evidence of a smaller account plan
 
 - directsearch: subject scans that may stop early now read in 2500-article chunks instead of 5000; measurements against a latency model fitted from a real provider show this roughly halves the subject traffic per search (in-flight chunks read past the post dominate the waste), while full scans keep the larger request size that suits them

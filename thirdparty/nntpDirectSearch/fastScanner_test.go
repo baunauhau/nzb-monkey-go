@@ -40,12 +40,20 @@ type fakeNNTP struct {
 	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
 	noCompress     bool     // the server rejects XFEATURE COMPRESS
 	xzCaps         bool     // like noCompress, but CAPABILITIES lists XZHDR/XZVER and those commands work compressed
-	compressed     atomic.Int64
-	xzReqs         atomic.Int64 // XZHDR/XZVER requests
-	plainReads     atomic.Int64 // plain XHDR/XOVER requests (0 on an xz-only server)
-	xoverReqs      atomic.Int64
-	xhdrCalls      atomic.Int64
-	xhdrArts       atomic.Int64
+	// subjectHook, if set, injects faults into XHDR Subject answers: refuse
+	// answers 503 at once; otherwise lines >= 0 sends that many lines, then the
+	// connection either drops (closeIt) or goes silent without closing (a stall) -
+	// or, with a gate, waits for it to close and then finishes the answer normally.
+	// lines < 0: answer normally
+	subjectHook   func(a, b int) (lines int, refuse, closeIt bool, gate <-chan struct{})
+	subjectMu     sync.Mutex
+	subjectRanges [][2]int // XHDR Subject ranges in the order they arrived
+	compressed    atomic.Int64
+	xzReqs        atomic.Int64 // XZHDR/XZVER requests
+	plainReads    atomic.Int64 // plain XHDR/XOVER requests (0 on an xz-only server)
+	xoverReqs     atomic.Int64
+	xhdrCalls     atomic.Int64
+	xhdrArts      atomic.Int64
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -94,6 +102,14 @@ func (f *fakeNNTP) dateRanges() [][2]int {
 	defer f.dateRequestsMu.Unlock()
 	out := make([][2]int, len(f.dateRequests))
 	copy(out, f.dateRequests)
+	return out
+}
+
+func (f *fakeNNTP) subjectRequests() [][2]int {
+	f.subjectMu.Lock()
+	defer f.subjectMu.Unlock()
+	out := make([][2]int, len(f.subjectRanges))
+	copy(out, f.subjectRanges)
 	return out
 }
 
@@ -189,11 +205,67 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			var a, b int
 			fmt.Sscanf(cmd[2], "%d-%d", &a, &b)
 			f.xhdrCalls.Add(1)
+			f.xhdrArts.Add(int64(b - a + 1)) // requested coverage, answered or not
 			isDate := strings.EqualFold(cmd[1], "Date")
 			if isDate {
 				f.dateRequestsMu.Lock()
 				f.dateRequests = append(f.dateRequests, [2]int{a, b})
 				f.dateRequestsMu.Unlock()
+			} else {
+				f.subjectMu.Lock()
+				f.subjectRanges = append(f.subjectRanges, [2]int{a, b})
+				f.subjectMu.Unlock()
+			}
+			if f.subjectHook != nil && !isDate {
+				linesBeforeFault, refuse, closeIt, gate := f.subjectHook(a, b)
+				if refuse {
+					fmt.Fprint(w, "503 internal error\r\n")
+					w.Flush()
+					continue
+				}
+				if linesBeforeFault >= 0 {
+					var sb strings.Builder
+					for n := a; n <= b && n <= f.total && n < a+linesBeforeFault; n++ {
+						fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
+					}
+					if compress {
+						// the provider fault, faithfully: a compressed stream that
+						// ends or stalls in the middle, the valid lines included
+						f.compressed.Add(1)
+						var buf bytes.Buffer
+						z := zlib.NewWriter(&buf)
+						z.Write([]byte(sb.String()))
+						z.Flush()
+						fmt.Fprint(w, "221 ok [COMPRESS=GZIP]\r\n")
+						w.Write(buf.Bytes())
+						w.Flush()
+						z.Close() // keep the deflate state valid for the bytes already sent
+					} else {
+						fmt.Fprintf(w, "221 Subject follows\r\n%s", sb.String())
+						w.Flush()
+					}
+					if closeIt {
+						return // the connection drops in the middle of the answer
+					}
+					if gate != nil {
+						<-gate
+						var rest strings.Builder
+						for n := a + linesBeforeFault; n <= b && n <= f.total; n++ {
+							fmt.Fprintf(&rest, "%d %s\r\n", n, f.subject(n))
+						}
+						if compress {
+							// the stream broke off at the gate: it cannot continue validly,
+							// so the rest never arrives (the client recovers or retries)
+							io.Copy(io.Discard, r)
+							return
+						}
+						fmt.Fprintf(w, "%s.\r\n", rest.String())
+						w.Flush()
+						continue
+					}
+					io.Copy(io.Discard, r) // a stall: silent until the client gives up
+					return
+				}
 			}
 			if f.badChunk != 0 && a == f.badChunk && !isDate {
 				fmt.Fprint(w, "503 internal error\r\n")
@@ -237,7 +309,6 @@ func (f *fakeNNTP) handle(c net.Conn) {
 					fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
 				}
 			}
-			f.xhdrArts.Add(int64(b - a + 1))
 			if xz {
 				sendXZ("221", sb.String())
 			} else {
@@ -437,6 +508,14 @@ func TestFastMessageScanner(t *testing.T) {
 
 // a chunk the server keeps failing is read again in pieces; only the piece
 // with the same failing request bounds is given up, the rest is searched
+// finishReq runs a queue-driven request through its lifecycle without a server:
+// started like a real copy, then ended with the given per-item results.
+func finishReq(q *fastQueue, items []*fastItem, ok []bool, err error) {
+	r := &fastReq{items: items}
+	q.start(r)
+	q.finish(r, ok, err, func(string) {})
+}
+
 func TestFastScanSplitsFailingChunk(t *testing.T) {
 	f := newFakeNNTP()
 	f.hangChunk = 0
@@ -460,7 +539,7 @@ func TestFastQueueSplitsFailingChunk(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("take returned %d items", len(items))
 	}
-	q.finish(&fastReq{items: items}, make([]bool, len(items)), fmt.Errorf("chunk failed"), func(string) {})
+	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("chunk failed"))
 
 	if !chunk.done {
 		t.Fatal("failed parent chunk is still open")
@@ -490,7 +569,7 @@ func TestFastQueueSplitsFailingChunk(t *testing.T) {
 		if len(batch) != 1 {
 			t.Fatalf("rescue take returned %d items", len(batch))
 		}
-		q.finish(&fastReq{items: batch}, []bool{false}, fmt.Errorf("piece failed"), func(string) {})
+		finishReq(q, batch, []bool{false}, fmt.Errorf("piece failed"))
 	}
 	if q.failed != fastRescueParts || q.failedArticles != 1000 {
 		t.Fatalf("dropped coverage: %d ranges, %d articles", q.failed, q.failedArticles)
@@ -567,7 +646,7 @@ func TestFastQueueProbeFailureIsNotDroppedCoverage(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("take returned %d items", len(items))
 	}
-	q.finish(&fastReq{items: items}, make([]bool, len(items)), fmt.Errorf("probe failed"), func(string) {})
+	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("probe failed"))
 	if q.failed != 0 {
 		t.Fatalf("failed probe counted as dropped coverage: %d", q.failed)
 	}
@@ -578,7 +657,7 @@ func TestFastQueueProbeFailureIsNotDroppedCoverage(t *testing.T) {
 	chunk := &fastItem{first: 1, last: 100}
 	q = newFastQueue([]*fastItem{chunk}, nil, 0)
 	items = q.take(1)
-	q.finish(&fastReq{items: items}, make([]bool, len(items)), fmt.Errorf("chunk failed"), func(string) {})
+	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("chunk failed"))
 	if q.failed != 1 {
 		t.Fatalf("failed chunk not counted as dropped coverage: %d", q.failed)
 	}
@@ -825,5 +904,427 @@ func TestFastChunkSweep(t *testing.T) {
 		}
 		t.Logf("full scan, chunk %5d: scan %6.1fs, XHDR reqs %d, articles %d",
 			chunk, elapsed.Seconds(), f.xhdrCalls.Load(), f.xhdrArts.Load())
+	}
+}
+
+// A copy that stalls after delivering part of its chunk is hedged after the
+// articles already received, not at the chunk start; the overlapping copies
+// deliver every article exactly once.
+func TestFastScanHedgeResumesAfterReceived(t *testing.T) {
+	quickTimes(t, 500*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	var stalled atomic.Bool
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		if a == 1 && b == 2500 && stalled.CompareAndSwap(false, true) {
+			return 1000, false, false, nil // 1000 lines, then silence
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// exactly once: 2500 articles exist, overlapping copies delivered 2500 lines
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects, want exactly 2500", got)
+	}
+	// the hedge copied only the unread rest: 2500 + 1500 requested, not 2500 + 2500
+	if got := f.xhdrArts.Load(); got != 4000 {
+		t.Fatalf("server was asked for %d articles, want 4000 (2500 + resumed 1500)", got)
+	}
+	var hedgeRange [2]int
+	for _, r := range f.subjectRequests() {
+		if r[0] != 1 {
+			hedgeRange = r
+		}
+	}
+	if hedgeRange != [2]int{1001, 2500} {
+		t.Fatalf("hedge read %v, want [1001 2500]", hedgeRange)
+	}
+}
+
+// A copy whose connection drops after delivering part of its chunk is retried
+// after the articles already received, at the beginning, middle and end of a chunk.
+func TestFastScanRetryResumesAfterFailure(t *testing.T) {
+	quickTimes(t, 500*time.Millisecond, 20*time.Second)
+	for _, dropAfter := range []int{0, 1250, 2499} {
+		t.Run("", func(t *testing.T) {
+			f := newFakeNNTP()
+			f.hangChunk = 0
+			f.noCompress = true // plain answers are not recovered inside the library
+			var dropped atomic.Bool
+			f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+				if a == 1 && b == 2500 && dropped.CompareAndSwap(false, true) {
+					return dropAfter, false, true, nil // some lines, then the connection drops
+				}
+				return -1, false, false, nil
+			}
+			ds, done := newTestSearch(t, f)
+			defer done()
+			_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ds.GetLinesRead(); got != 2500 {
+				t.Fatalf("read %d subjects, want exactly 2500", got)
+			}
+			wantStart := 1 + dropAfter
+			reqs := f.subjectRequests()
+			if len(reqs) < 2 {
+				t.Fatalf("drop after %d: only %d requests, want the dropped one and a retry", dropAfter, len(reqs))
+			}
+			if reqs[0] != [2]int{1, 2500} {
+				t.Fatalf("drop after %d: first request %v, want [1 2500]", dropAfter, reqs[0])
+			}
+			if reqs[1] != [2]int{wantStart, 2500} {
+				t.Fatalf("drop after %d: retry read %v, want [%d 2500]", dropAfter, reqs[1], wantStart)
+			}
+			for _, r := range reqs[2:] {
+				if r[0] < wantStart {
+					t.Fatalf("drop after %d: request %v re-reads already received articles", dropAfter, r)
+				}
+			}
+		})
+	}
+}
+
+// A chunk whose copies first deliver a part and then fail outright is split
+// after the articles already received: the rescue pieces read only the unread
+// rest, and coverage completes through them.
+func TestFastScanRescueSplitsOnlyUnreadRest(t *testing.T) {
+	quickTimes(t, 500*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.noCompress = true
+	var mu atomic.Int64 // overlapping requests: first drops with progress, the next four refuse
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		if a >= 1 && b <= 2500 {
+			switch n := mu.Add(1); {
+			case n == 1:
+				return 1000, false, true, nil // 1000 lines, then the connection drops
+			case n <= 5:
+				return 0, true, false, nil // then no answer at all, four times
+			}
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects, want exactly 2500", got)
+	}
+	// after the partial copy the failing retries never read anything: the chunk is
+	// split into pieces that start after the received prefix, never before it
+	var pieceReqs [][2]int
+	for _, r := range f.subjectRequests() {
+		if r[1]-r[0]+1 < 1500 { // the pieces are smaller than the unread rest was
+			pieceReqs = append(pieceReqs, r)
+		}
+	}
+	if len(pieceReqs) == 0 {
+		t.Fatal("no rescue piece requests at all")
+	}
+	for _, r := range pieceReqs {
+		if r[0] < 1001 {
+			t.Fatalf("piece %v re-reads already received articles", r)
+		}
+	}
+	// the pieces tile the unread rest exactly: starting at 1001 (after the
+	// received prefix), without gaps, together ending at 2500
+	seen := map[[2]int]bool{}
+	var distinct [][2]int
+	for _, r := range pieceReqs {
+		if !seen[r] {
+			seen[r] = true
+			distinct = append(distinct, r)
+		}
+	}
+	for i := 1; i < len(distinct); i++ { // insertion sort by start
+		for j := i; j > 0 && distinct[j][0] < distinct[j-1][0]; j-- {
+			distinct[j], distinct[j-1] = distinct[j-1], distinct[j]
+		}
+	}
+	if distinct[0][0] != 1001 {
+		t.Fatalf("first piece starts at %d, want 1001 (after the received prefix)", distinct[0][0])
+	}
+	coveredEnd := 1000
+	for _, r := range distinct {
+		if r[0] != coveredEnd+1 {
+			t.Fatalf("piece %v does not continue after %d", r, coveredEnd)
+		}
+		coveredEnd = r[1]
+	}
+	if coveredEnd != 2500 {
+		t.Fatalf("pieces cover up to %d, want 2500", coveredEnd)
+	}
+	t.Logf("requests: %v", f.subjectRequests())
+}
+
+// the coverage union: spans of ended and of in-flight copies merge only without a gap
+func TestFastItemCovered(t *testing.T) {
+	newItem := func() *fastItem { return &fastItem{first: 1, last: 2500} }
+
+	t.Run("no copies", func(t *testing.T) {
+		if got := newItem().covered(); got != 0 {
+			t.Fatalf("covered %d, want 0", got)
+		}
+	})
+	t.Run("finished spans merge contiguously", func(t *testing.T) {
+		it := newItem()
+		it.finished = [][2]uint{{1, 1000}, {1001, 2000}}
+		if got := it.covered(); got != 2000 {
+			t.Fatalf("covered %d, want 2000", got)
+		}
+	})
+	t.Run("a gap is not covered", func(t *testing.T) {
+		it := newItem()
+		it.finished = [][2]uint{{1001, 2500}} // the head is missing
+		if got := it.covered(); got != 0 {
+			t.Fatalf("covered %d, want 0 (the gap at the head covers nothing)", got)
+		}
+		it.finished = [][2]uint{{1, 500}, {501, 1000}, {1002, 2500}} // gap at 1001
+		if got := it.covered(); got != 1000 {
+			t.Fatalf("covered %d, want 1000 (the span behind the gap does not count)", got)
+		}
+	})
+	t.Run("in-flight copies count up to their last line", func(t *testing.T) {
+		it := newItem()
+		r := &fastReq{items: []*fastItem{it}, starts: []uint{1001}, readTos: []uint{1800}}
+		it.reqs = []*fastReq{r}
+		it.finished = [][2]uint{{1, 1000}}
+		if got := it.covered(); got != 1800 {
+			t.Fatalf("covered %d, want 1800", got)
+		}
+	})
+	t.Run("a completed copy covers the articles the server does not have", func(t *testing.T) {
+		it := newItem()
+		// copy read [1, 2500] completely: the span closes the range although the
+		// articles 2000-2500 did not exist and no line for them ever arrived
+		it.finished = [][2]uint{{1, 2500}}
+		if got := it.covered(); got != 2500 {
+			t.Fatalf("covered %d, want 2500", got)
+		}
+	})
+}
+
+// cancellation while several copies of a chunk are in flight (run with -race)
+func TestFastScanCancelWithHedgesInFlight(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.noCompress = true
+	// every chunk stalls after a few lines: the scan hedges, and cancellation
+	// hits requests in flight everywhere
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		return 100, false, false, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ds, done := newTestSearchContext(t, f, ctx)
+	defer done()
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := ds.FastMessageScanner("SECRET", 1, 20000, FastScanOptions{Center: 10000}, nil)
+		finished <- err
+	}()
+	time.Sleep(700 * time.Millisecond) // hedges are out by then
+	cancel()
+
+	select {
+	case err := <-finished:
+		if !errors.Is(err, ErrMessageScannerCancelled) {
+			t.Fatalf("scan returned %v, want cancellation", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scan was not interrupted by cancellation")
+	}
+}
+
+// a compressed stream that drops in the middle: the lines before the drop count
+// as received (the connection is dead, there is nothing to recover with), and the
+// retry continues after them instead of reading the whole chunk again
+func TestFastScanCompressedDropResumesAfterReceived(t *testing.T) {
+	quickTimes(t, 500*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	var dropped atomic.Bool
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		if a == 1 && b == 2500 && dropped.CompareAndSwap(false, true) {
+			return 1000, false, true, nil // a compressed stream cut after 1000 lines
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects, want exactly 2500", got)
+	}
+	reqs := f.subjectRequests()
+	if len(reqs) < 2 {
+		t.Fatalf("only %d requests, want the cut one and a retry", len(reqs))
+	}
+	// the retry starts after the last line delivered before the cut, not at 1:
+	// compression buffering may cost a few lines at the cut edge, but never hundreds
+	if reqs[1][0] <= 1 || reqs[1][0] > 1001 {
+		t.Fatalf("retry starts at %d, want within (1, 1001]", reqs[1][0])
+	}
+	if reqs[1][1] != 2500 {
+		t.Fatalf("retry reads up to %d, want 2500", reqs[1][1])
+	}
+	t.Logf("requests: %v", reqs)
+}
+
+// exactly once, deterministically: the stalled first copy continues while the
+// hedge is still reading, so both deliver the overlap at the same time; the
+// sink still sees every article exactly once
+func TestFastScanOverlappingCopiesDeliverExactlyOnce(t *testing.T) {
+	quickTimes(t, 300*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.noCompress = true // gated continuations are plain
+	gateA := make(chan struct{})
+	gateB := make(chan struct{})
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		switch a {
+		case 1:
+			return 1000, false, false, gateA // the original stalls after 1000 lines
+		case 1001:
+			return 500, false, false, gateB // the hedge stalls after its first 500
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+		finished <- err
+	}()
+	// wait for the hedge to be out: two requests, the second starting at 1001
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		reqs := f.subjectRequests()
+		if len(reqs) >= 2 {
+			if reqs[1] != [2]int{1001, 2500} {
+				t.Fatalf("hedge read %v, want [1001 2500]", reqs[1])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no hedge copy was sent, requests: %v", reqs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// the hedge is parked after 1001-1500; the original now continues and reads
+	// the chunk whole: 1001-1500 arrives a second time while the hedge is parked
+	close(gateA)
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scan did not finish after the original copy continued")
+	}
+	close(gateB) // release the parked server handler
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects, want exactly 2500 although both copies delivered the overlap", got)
+	}
+}
+
+// a copy that delivered the rest of its chunk but whose connection dropped before
+// the end of the answer still completes the chunk: the copies before it had read
+// the head, so nothing is read again
+func TestFastScanCoverageCompleteDespiteCopyFailure(t *testing.T) {
+	quickTimes(t, 300*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.noCompress = true
+	var once atomic.Bool
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		switch {
+		case a == 1:
+			return 1000, false, false, nil // the original stalls after 1000 lines
+		case a == 1001 && once.CompareAndSwap(false, true):
+			return 1500, false, true, nil // the hedge delivers the whole rest, then drops
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan did not finish")
+	}
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects, want exactly 2500", got)
+	}
+	// exactly the original and the hedge: coverage completed although the hedge's
+	// answer never terminated, so no third request re-reads anything
+	if reqs := f.subjectRequests(); len(reqs) != 2 {
+		t.Fatalf("%d requests %v, want exactly 2 (coverage completes despite the copy failure)", len(reqs), reqs)
+	}
+}
+
+// dropped coverage counts only the articles no copy delivered: a chunk given up
+// after its first 1000 articles were read drops 1500, not the whole 2500
+func TestFastQueueFailedArticlesCountOnlyUnread(t *testing.T) {
+	chunk := &fastItem{first: 1, last: 2500, piece: true} // a piece is given up, not split again
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+
+	// a copy reads 1-1000, then fails: its span covers the prefix
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+	q.mu.Lock()
+	r.readTos[0] = 1000
+	it := batch[0]
+	it.set(500) // delivered bits, as the scan callback would record them
+	it.set(1000)
+	q.mu.Unlock()
+	q.finish(r, []bool{false}, fmt.Errorf("dropped"), func(string) {})
+
+	// the copy delivered a part, so its failure does not count and the chunk is retried
+	if chunk.done {
+		t.Fatal("chunk was given up although its copy made progress")
+	}
+	if q.failedArticles != 0 {
+		t.Fatalf("failedArticles %d before any give-up, want 0", q.failedArticles)
+	}
+
+	// the retry starts at 1001 and reads nothing: now the failure counts, and
+	// with retries = 0 the chunk is given up - but only the unread rest counts
+	batch = q.take(1)
+	r = &fastReq{items: batch}
+	q.start(r)
+	if r.starts[0] != 1001 {
+		t.Fatalf("retry starts at %d, want 1001", r.starts[0])
+	}
+	q.finish(r, []bool{false}, fmt.Errorf("dropped"), func(string) {})
+	if !chunk.done {
+		t.Fatal("chunk was not given up")
+	}
+	if q.failedArticles != 1500 {
+		t.Fatalf("failedArticles %d, want 1500 (2500 minus the 1000 read)", q.failedArticles)
 	}
 }
