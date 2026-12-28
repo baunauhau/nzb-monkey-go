@@ -2,6 +2,9 @@
 
 #### Unreleased
 
+- nntp: a pipelined range whose compressed answer was cut no longer counts as read when the pipeline dies before the missing tail could be re-asked - the articles of the tail were silently skipped before, now the scan keeps only what truly arrived
+
+
 - directsearch: hedged, retried and rescue copies of a scan chunk now continue after the articles the copies before them already delivered instead of reading the whole range again, and every article is delivered exactly once even when overlapping copies race (coverage tracking adapted from nzblnk-turbo). A stalled chunk's extra copy now costs only the unread rest - in the measurement harness 1500 instead of 2500 articles for a chunk whose first copy stopped after 1000 of 2500 lines - and copies making progress are hedged only when they go silent, not merely because they are slow
 
 - pool: a connection cut in the middle of an answer keeps its dial slot for 3 s so the server has time to stop counting it before a replacement is attempted, and a 482/502 refusal within 10 s of an own cut is treated as settling - retried shortly without lowering the connection limit - instead of evidence of a smaller account plan
