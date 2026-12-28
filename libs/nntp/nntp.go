@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -281,6 +282,24 @@ func (c *Conn) Authenticate(username, password string) error {
 	return err
 }
 
+// ErrBadCommand: a command with a line break or NUL in it is not sent. The rest of the
+// line would reach the server as a command of its own (a group name from a link such as
+// "a.b.test\r\nQUIT"). The connection stays usable.
+var ErrBadCommand = errors.New("nntp: a line break or NUL in a command, not sent")
+
+// checkCommand refuses a command that is more than one line. The error names only the
+// command word, never the rest, which may be a password (AUTHINFO PASS ...).
+func checkCommand(command string) error {
+	if !strings.ContainsAny(command, "\r\n\x00") {
+		return nil
+	}
+	word := command
+	if i := strings.IndexAny(word, " \r\n\x00"); i >= 0 {
+		word = word[:i]
+	}
+	return fmt.Errorf("%w (%.20q)", ErrBadCommand, word)
+}
+
 // cmd executes an NNTP command:
 // It sends the command given by the format and arguments, and then
 // reads the response line. If expectCode > 0, the status code on the
@@ -300,6 +319,9 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 		return 0, "", err
 	}
 	command := fmt.Sprintf(format, args...)
+	if err := checkCommand(command); err != nil {
+		return 0, "", err
+	}
 	if _, err := io.WriteString(c.conn, command+"\r\n"+c.sentinelSuffix(command)); err != nil {
 		return 0, "", err
 	}

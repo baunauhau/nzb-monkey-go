@@ -534,6 +534,9 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 	if err := c.consumeSentinels(); err != nil {
 		return err
 	}
+	if err := checkCommand(header); err != nil {
+		return err
+	}
 	verb := c.hdrVerb()
 	xz := verb == "XZHDR"
 	var b strings.Builder

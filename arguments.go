@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -98,6 +99,10 @@ func checkArguments() {
 				args.Groups[i] = "alt.binaries." + strings.TrimPrefix(group, "a.b.")
 			}
 		}
+		if err := checkGroups(args.Groups); err != nil {
+			Log.Error("Invalid group: %s", err)
+			exit(1)
+		}
 		return
 	}
 
@@ -132,8 +137,20 @@ func checkArguments() {
 				isNzblnk = true
 				args.Date = link.date
 			}
+		} else if errors.Is(err, errUnsafeLink) {
+			// not searched: a group name with a line break would send commands of its own
+			Log.Error("Invalid NZBLNK URI: %s", err)
+			exit(1)
 		}
 	}
+
+	// the same rules for values given as options (and for the link's, a second time)
+	if hasControl(args.Header) {
+		Log.Error("Invalid header: it contains control characters (%q)", args.Header)
+		exit(1)
+	}
+	args.Title = strings.TrimSpace(dropControl(args.Title))
+	args.Password = strings.TrimSpace(dropControl(args.Password))
 
 	// make sure a header/subject was provided
 	// (covers NZBLNK URIs that could not be parsed at all)
@@ -180,9 +197,13 @@ func checkArguments() {
 			args.Groups[i] = "alt.binaries." + strings.TrimPrefix(group, "a.b.")
 		}
 	}
+	if err := checkGroups(args.Groups); err != nil {
+		Log.Error("Invalid group: %s", err)
+		exit(1)
+	}
 
-	// unescape title
-	args.Title = html.UnescapeString(args.Title)
+	// unescape title (an entity such as &#10; can be a control character as well)
+	args.Title = dropControl(html.UnescapeString(args.Title))
 
 }
 
@@ -216,6 +237,11 @@ func parseNzblnk(raw string) (*parsedNzblnk, error) {
 		password: strings.TrimSpace(query.Get("p")),
 		date:     strings.TrimSpace(query.Get("d")),
 	}
+	if hasControl(link.header) {
+		return nil, fmt.Errorf("%w: control characters in the header (%q)", errUnsafeLink, link.header)
+	}
+	link.title = dropControl(link.title)
+	link.password = dropControl(link.password)
 	for _, group := range query["g"] {
 		if strings.Contains(group, ",") || strings.Contains(group, ";") || strings.Contains(group, " ") {
 			divider := regexp.MustCompile(` *[,; ] *`)
@@ -228,8 +254,15 @@ func parseNzblnk(raw string) (*parsedNzblnk, error) {
 			link.groups = append(link.groups, group)
 		}
 	}
+	if err := checkGroups(link.groups); err != nil {
+		return nil, fmt.Errorf("%w: %s", errUnsafeLink, err)
+	}
 	return link, nil
 }
+
+// errUnsafeLink: a link with characters that do not belong in it (a line break in a
+// group name, a control character in the header). It is refused, not searched.
+var errUnsafeLink = errors.New("characters that do not belong in a link")
 
 func writeUsage(parser *parser.Parser) {
 	var buf bytes.Buffer

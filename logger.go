@@ -69,7 +69,9 @@ func logDebug(logText string, vars ...interface{}) {
 }
 
 func logEntry(logType string, logText string, vars ...interface{}) {
-	message := fmt.Sprintf(logText, vars...)
+	// without control characters from outside (titles, subjects, server answers): only
+	// the program's own colours, line breaks and tabs reach the terminal and the log file
+	message := printable(fmt.Sprintf(logText, vars...))
 
 	// open the log file on first use
 	if args.Debug {
