@@ -25,8 +25,8 @@ search engines to the configured target, including the directsearch cache.
 
 There is also an opt-in live NZBKing check in `nzbking_integration_test.go`. It
 requires real account credentials in `NZBKING_TEST_USERNAME` and
-`NZBKING_TEST_PASSWORD` and verifies the current sign-in, authenticated result
-parsing and NZB download flow:
+`NZBKING_TEST_PASSWORD` and verifies the current sign-in, a stable Big Buck
+Bunny result in `alt.binaries.test`, and the NZB download flow:
 
 ```bash
 NZBKING_TEST_USERNAME='...' NZBKING_TEST_PASSWORD='...' go test -count=1 -run TestNZBKingLiveIntegration -v ./

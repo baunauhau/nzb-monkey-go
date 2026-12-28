@@ -186,9 +186,19 @@ NZBKing requires a free account before it exposes NZB download links.
 Create one through the "Create a free account" link on NZBKing's sign-in page.
 Without configured credentials the engine reports that an account is required;
 set `nzbking = 0` in `[SEARCHENGINES]` to disable it instead. The credentials
-are used only to sign in to NZBKing. The authenticated session is reused while
-the process is running; web-service jobs run as separate subprocesses and sign
-in independently.
+are used only to sign in to NZBKing. By default, the signed-in session and
+active rate-limit backoff are kept in an owner-only state file under the OS
+user cache directory. The path is keyed by the configuration file, so separate
+configs do not share NZBKing sessions. This also lets web-service subprocess
+jobs reuse the same state. The file stores the auth cookie and a credential
+fingerprint; changing the username or password invalidates it. Session cookies
+without a server expiry are reused until NZBKing rejects them.
+
+Set `persist_session = false` to keep the old process-local behavior and remove
+state previously created by nzb-monkey-go. Use `session_path` to choose a
+different file; relative paths are resolved next to the config file and `~/` is
+supported. The cookie in this file is a bearer token, so keep it readable only
+by the service account.
 
 NZBKing does not offer password recovery. Accounts expire after 30 days without
 authenticated activity.
@@ -197,6 +207,8 @@ authenticated activity.
 | --- | ------- | ----------- |
 | `username` | `""` | NZBKing username. |
 | `password` | `""` | NZBKing password. |
+| `persist_session` | `true` | Reuse the signed-in session and rate-limit backoff between runs. |
+| `session_path` | `""` | Optional state file path; empty uses the per-config user-cache location. |
 
 ## [EASYNEWS]
 

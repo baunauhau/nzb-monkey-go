@@ -21,7 +21,8 @@ func TestNZBKingLiveIntegration(t *testing.T) {
 	}
 
 	setupNZBKingTest(t)
-	conf.Nzbking = NZBKing{Username: username, Password: password}
+	conf.Nzbking.Username = username
+	conf.Nzbking.Password = password
 
 	sanitize := func(err error) error {
 		if err == nil {
@@ -36,7 +37,10 @@ func TestNZBKingLiveIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot derive NZBKing base URL: %v", err)
 	}
-	searchURL := fmt.Sprintf(engine.searchURL, url.QueryEscape(engine.cleanSearchString("test")))
+	searchURL := fmt.Sprintf(
+		engine.searchURL,
+		url.QueryEscape(`"Big Buck Bunny 1080p part nzb" "BBB"`),
+	) + "&gr=alt.binaries.test&from=2024-09-19&to=2024-09-19"
 	body, err := getNZBKingAuthenticated(&sharedNZBKingSession, baseURL, searchURL, username, password)
 	if err != nil {
 		t.Fatalf("authenticated NZBKing search failed: %v", sanitize(err))
@@ -45,6 +49,10 @@ func TestNZBKingLiveIntegration(t *testing.T) {
 	resultID, err := extractNZBKingResultID(string(body))
 	if err != nil {
 		t.Fatalf("authenticated NZBKing result extraction failed: %v", err)
+	}
+	const expectedResultID = "6742f6ae3a65439434dbce4d"
+	if resultID != expectedResultID {
+		t.Fatalf("NZBKing result ID = %q, want stable result %q", resultID, expectedResultID)
 	}
 
 	downloadURL := fmt.Sprintf(engine.downloadURL, url.PathEscape(resultID))

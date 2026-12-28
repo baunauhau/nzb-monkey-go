@@ -10,8 +10,11 @@ nzb-monkey-go --serve --config /path/to/config
 
 Each job executes as a subprocess of the same binary, so the configuration file is
 re-read for every job - configuration changes take effect without restarting the
-service. Account-backed engines such as NZBKing also authenticate once per job
-process; their sessions are not shared between jobs.
+service. NZBKing jobs still run independently, but share the signed-in session and
+rate-limit state through the per-config `session_path`/user-cache file when
+`persist_session = true` (the default). For a service config under `/etc`, set
+`session_path = "/var/lib/nzb-monkey-go/nzbking-session.json"` so the token-bearing
+file stays in the service-owned state directory.
 
 ## Configuration
 

@@ -19,7 +19,7 @@ BindsTo=<netns-provider>.service
 [Service]
 Type=simple
 # create the state dir writable by the service user
-ExecStartPre=/usr/bin/install -d -o sabnzbd /var/lib/nzb-monkey-go
+ExecStartPre=/usr/bin/install -d -m 0700 -o sabnzbd /var/lib/nzb-monkey-go
 #
 # Join the SABnzbd network namespace. Pick ONE of these mechanisms:
 #
