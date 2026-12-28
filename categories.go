@@ -54,7 +54,7 @@ func checkCategories(target string, defaultConfig string) string {
 				fmt.Printf("   Please select category:\n")
 				color.Set(color.FgCyan)
 				for i, category := range categories {
-					fmt.Printf("             %d - %s\n", i+1, category)
+					fmt.Printf("             %d - %s\n", i+1, printable(category))
 				}
 				fmt.Printf("             X - no category\n")
 				color.Unset()

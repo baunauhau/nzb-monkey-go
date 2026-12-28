@@ -2,6 +2,11 @@
 
 #### turbo (fork, unreleased)
 
+- security: a link whose group name holds a line break (`g=a.b.test%0D%0AQUIT`) could send
+  NNTP commands of its own over the logged-in connection. Group names are now checked (link
+  and `-g`), a header with control characters is refused, title and password lose them; no
+  NNTP command with CR, LF or NUL is sent; console and log drop escape sequences, C1
+  controls and direction marks from outside text (the program's own colours stay)
 - directsearch: new turbo search: compressed subjects only, outward from the date, early
   stop, probing, hedging, overviews only for the hits (see docs/turbo.md, docs/ideas.md)
 - directsearch: date lookup without rounds, date cache, header index, parallel planning of

@@ -664,6 +664,9 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 	if err := c.consumeSentinels(); err != nil {
 		return err
 	}
+	if err := checkCommand(header); err != nil {
+		return err
+	}
 	verb := c.hdrVerb()
 	xz := verb == "XZHDR"
 	// XZ and TERMINATOR: one DATE per request, so a stream the server never finishes is
