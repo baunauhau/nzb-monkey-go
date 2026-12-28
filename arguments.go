@@ -28,6 +28,8 @@ type Args struct {
 	Config      string   `arg:"--config" help:"path to the config file"`
 	Debug       bool     `arg:"--debug" help:"logs output to log file"`
 	Register    bool     `arg:"--register" help:"register the NZBLNK protocol"`
+	Serve       bool     `arg:"--serve" help:"run as web service accepting NZBLNK URIs via a web page and API"`
+	NoWait      bool     `arg:"--no-wait" help:"exit immediately without the countdown pause (for non-interactive use)"`
 }
 
 // version information
@@ -122,6 +124,7 @@ func checkArguments() {
 		Log.Error("You must provide either --subject or a valid NZBLNK URI")
 		exit(1)
 	}
+
 	// date argument needs to be parsed because it can have two formats
 	if args.Date != "" {
 		dateRegexDate := regexp.MustCompile(`^[0-3]\d\.[0-1]\d\.(?:19|20)\d\d$`)

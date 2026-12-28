@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -21,18 +20,40 @@ type Logger struct {
 	Debug func(string, ...interface{})
 }
 
+// fileWriter serializes writes to the log file so that logClose can
+// safely close it while another goroutine (e.g. the signal handler)
+// may still be writing
+type fileWriter struct {
+	mu     sync.Mutex
+	f      *os.File
+	closed bool
+}
+
+func (w *fileWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	return w.f.Write(b)
+}
+
+func (w *fileWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	return w.f.Close()
+}
+
 // global error logger variables
 var (
-	loggerFile *os.File
-	// starts as a discard logger so writes before initialization or after
-	// close (e.g. from the signal handler during shutdown) never panic
-	logger = log.New(io.Discard, "", 0)
-	// loggerMu synchronizes initialization, close and the publication of the
-	// logger variables; without it a shutdown during the first log write
-	// races with the lazy initialization
-	loggerMu  sync.Mutex
-	logClosed bool
-	Log       = Logger{
+	loggerFile  *os.File
+	logWriter   *fileWriter
+	logWriterMu sync.Mutex
+	logClosed   bool
+	logger      *log.Logger
+	logInitOnce sync.Once
+	Log         = Logger{
 		Error: logError,
 		Warn:  logWarn,
 		Info:  logInfo,
@@ -67,7 +88,11 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 	// init logger once if debug is enabled
 	if args.Debug {
-		ensureLogger()
+		logInitOnce.Do(func() {
+			if loggerFile == nil {
+				initLogger(logFile)
+			}
+		})
 	}
 
 	// log error
@@ -115,39 +140,31 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 
 }
 
-// initLogger returns its error instead of exiting itself: it runs while
-// ensureLogger holds loggerMu, and exit() calls logClose() which takes
-// loggerMu again - exiting here would deadlock the program
-func initLogger(file string) error {
+func initLogger(file string) {
+	var err error
 	// Make sure path to log file exists
 	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-		return fmt.Errorf("fatal error while creating log file directory '%s': %s", filepath.Dir(file), err.Error())
-	}
-	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return fmt.Errorf("fatal error while opening log file '%s': %s", file, err.Error())
-	}
-	loggerFile = f
-	logger = log.New(loggerFile, "", log.Ldate|log.Ltime)
-	logger.Printf("INFO: %s %s started", appName, appVersion)
-	return nil
-}
-
-// ensureLogger initializes the log file on first use. The mutex makes the
-// nil check and the initialization atomic, so two concurrent first writers
-// cannot both open the file (leaking one handle) or race on the variables.
-func ensureLogger() {
-	loggerMu.Lock()
-	var err error
-	if loggerFile == nil && !logClosed {
-		err = initLogger(logFile)
-	}
-	loggerMu.Unlock()
-	if err != nil {
-		// report and exit only after the unlock: exit() closes the log,
-		// which takes loggerMu again
 		color.Set(color.FgRed)
-		fmt.Printf("   ERROR: %s\n", err)
+		fmt.Printf("   ERROR: Fatal error while creating log file directory '%s': %s\n", filepath.Dir(file), err.Error())
+		color.Unset()
+		exit(1)
+	}
+	if loggerFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+		writer := &fileWriter{f: loggerFile}
+		logWriterMu.Lock()
+		closeWriter := logClosed
+		if !closeWriter {
+			logWriter = writer
+		}
+		logWriterMu.Unlock()
+		if closeWriter {
+			writer.Close()
+		}
+		logger = log.New(writer, "", log.Ldate|log.Ltime)
+		logger.Printf("INFO: %s %s started", appName, appVersion)
+	} else {
+		color.Set(color.FgRed)
+		fmt.Printf("   ERROR: Fatal error while opening log file '%s': %s\n", file, err.Error())
 		color.Unset()
 		exit(1)
 	}
@@ -155,10 +172,11 @@ func ensureLogger() {
 
 func logClose() {
 	// clean up
-	loggerMu.Lock()
-	defer loggerMu.Unlock()
+	logWriterMu.Lock()
 	logClosed = true
-	if loggerFile != nil {
-		loggerFile.Close()
+	writer := logWriter
+	logWriterMu.Unlock()
+	if writer != nil {
+		writer.Close()
 	}
 }

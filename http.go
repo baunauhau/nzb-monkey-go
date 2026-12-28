@@ -76,6 +76,23 @@ func doRequest(client *http.Client, method string, rawURL string, body io.Reader
 	return responseBody, resp.Header, nil
 }
 
+// redactSecrets removes the raw and URL-escaped forms of secret values from
+// a message. Errors of net/http embed the full request URL, which for the
+// target APIs carries keys and passwords in the query string - they must not
+// end up in logs or console output.
+func redactSecrets(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, secret, "***")
+		if escaped := url.QueryEscape(secret); escaped != secret {
+			text = strings.ReplaceAll(text, escaped, "***")
+		}
+	}
+	return text
+}
+
 // request builds and executes an HTTP request for a target, constructing the URL from the
 // provided config struct (accessed via reflection) and applying optional headers, query
 // parameters, body, and content type.
@@ -89,7 +106,7 @@ func request(conf any, httpMethod string, path string, headers map[string]string
 	if values.FieldByName("Ssl").Bool() {
 		scheme = "https://"
 		if values.FieldByName("SkipCheck").Bool() {
-			transportCfg.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+			transportCfg.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 - intentionally configurable via skip_check option
 		}
 	} else {
 		scheme = "http://"
@@ -131,6 +148,17 @@ func request(conf any, httpMethod string, path string, headers map[string]string
 	} else {
 		client.Timeout = defaultTimeout
 	}
-	responseBody, _, err := doRequest(client, httpMethod, u.String(), body, contentType, allHeaders)
-	return responseBody, err
+	response, _, err := doRequest(client, httpMethod, u.String(), body, contentType, allHeaders)
+	if err != nil {
+		// the extraction password travels in the query string of the
+		// SABnzbd addfile call - it is not part of the target config struct
+		secrets := []string{args.Password}
+		for _, field := range []string{"Nzbkey", "BasicauthPassword", "Password"} {
+			if v := values.FieldByName(field); v.IsValid() && v.Kind() == reflect.String {
+				secrets = append(secrets, v.String())
+			}
+		}
+		return nil, fmt.Errorf("%s", redactSecrets(err.Error(), secrets...))
+	}
+	return response, nil
 }

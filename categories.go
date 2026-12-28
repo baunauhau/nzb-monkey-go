@@ -90,14 +90,18 @@ func checkCategories(target string, defaultConfig string) string {
 	return ""
 }
 
+// shared stdin reader - a new bufio.Reader per call would discard input
+// already buffered by the previous reader, losing typed-ahead or piped input
+// between the prompts of the manual category selection
+var stdinReader = bufio.NewReader(os.Stdin)
+
 func inputReader() string {
-	reader := bufio.NewReader(os.Stdin)
-	input, err := reader.ReadString('\n')
+	input, err := stdinReader.ReadString('\n')
 	if err != nil {
 		if errors.Is(err, io.EOF) { // prefered way by GoLang doc
 			os.Exit(0)
 		}
-		Log.Warn("An error occurred while reading input. Please try again")
+		Log.Warn("An error occurred while reading input. Please try again: %s", err)
 		return ""
 	}
 	return strings.TrimSpace(input)

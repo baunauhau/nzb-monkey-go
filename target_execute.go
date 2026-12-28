@@ -36,6 +36,8 @@ func execute_push(nzb string) error {
 	}
 
 	if conf.Execute.Category_folder && category != "" {
+		// category names end up in the file system - they must not
+		// escape the save directory
 		if !filepath.IsLocal(category) {
 			return fmt.Errorf("invalid category folder %q: path must be relative to the save directory", category)
 		}
@@ -152,9 +154,15 @@ func writeFile(path string, fileName string, file string, compress bool, zipFile
 }
 
 func execute_cleanup(path string) {
+	if conf.Execute.CleanUpMaxAge < 0 {
+		Log.Warn("Invalid negative clean_up_max_age - skipping cleanup")
+		return
+	}
 	Log.Info("Cleaning up nzb folder '%s'", path)
 	if files, err := os.ReadDir(path); err == nil {
 		delete_files(files, path, 0)
+	} else {
+		Log.Warn("Error reading nzb folder during cleanup: %v", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"strings"
 	"testing"
@@ -65,5 +66,86 @@ func TestCheckCategoriesModes(t *testing.T) {
 				t.Errorf("warnings = %v, want warning containing %q", warnings, test.warning)
 			}
 		})
+	}
+}
+
+// consecutive manual selections for different targets must consume successive
+// stdin lines independently - category names may differ per target
+func TestCheckCategoriesManualPerTarget(t *testing.T) {
+	oldTargets, oldArgs, oldMode, oldStdin := targets, args, conf.General.Categorize, stdinReader
+	t.Cleanup(func() { targets, args, conf.General.Categorize, stdinReader = oldTargets, oldArgs, oldMode, oldStdin })
+
+	targets["FAKEA"] = Target{name: "FakeA", getCategories: func() (Categories, error) { return Categories{"a-one", "a-two"}, nil }}
+	targets["FAKEB"] = Target{name: "FakeB", getCategories: func() (Categories, error) { return Categories{"b-one", "b-two"}, nil }}
+	defer delete(targets, "FAKEA")
+	defer delete(targets, "FAKEB")
+	args.Category = ""
+	conf.General.Categorize = "manual"
+	stdinReader = bufio.NewReader(strings.NewReader("1\n2\n"))
+
+	if got := checkCategories("FAKEA", ""); got != "a-one" {
+		t.Errorf("FAKEA category = %q, want %q", got, "a-one")
+	}
+	if got := checkCategories("FAKEB", ""); got != "b-two" {
+		t.Errorf("FAKEB category = %q, want %q", got, "b-two")
+	}
+}
+
+// selecting X leaves the target without a category
+func TestCheckCategoriesManualNoCategory(t *testing.T) {
+	oldTargets, oldArgs, oldMode, oldStdin := targets, args, conf.General.Categorize, stdinReader
+	t.Cleanup(func() { targets, args, conf.General.Categorize, stdinReader = oldTargets, oldArgs, oldMode, oldStdin })
+
+	targets["FAKEA"] = Target{name: "FakeA", getCategories: func() (Categories, error) { return Categories{"a-one"}, nil }}
+	defer delete(targets, "FAKEA")
+	args.Category = ""
+	conf.General.Categorize = "manual"
+	stdinReader = bufio.NewReader(strings.NewReader("x\n"))
+
+	if got := checkCategories("FAKEA", ""); got != "" {
+		t.Errorf("checkCategories() = %q, want empty", got)
+	}
+}
+
+// an invalid regex must be skipped, not abort the whole check
+func TestCheckCategoriesInvalidRegex(t *testing.T) {
+	oldArgs, oldMode, oldCategories := args, conf.General.Categorize, conf.Categories
+	t.Cleanup(func() { args, conf.General.Categorize, conf.Categories = oldArgs, oldMode, oldCategories })
+	args.Category = ""
+	args.Title = "Some.Movie.x264"
+	conf.General.Categorize = "auto"
+	conf.Categories = []CategorySettings{
+		{name: "broken", regex: "([unclosed"},
+		{name: "movies", regex: "x264"},
+	}
+
+	if got := checkCategories("SABNZBD", ""); got != "movies" {
+		t.Errorf("checkCategories() = %q, want movies", got)
+	}
+}
+
+// consecutive reads must not lose input already buffered by a previous
+// call (regression test: a fresh bufio.Reader per call discarded buffered
+// input, e.g. when pasting multiple lines at once)
+func TestInputReaderBufferedInput(t *testing.T) {
+	old := stdinReader
+	defer func() { stdinReader = old }()
+	stdinReader = bufio.NewReader(strings.NewReader("1\nx\n"))
+
+	if got := inputReader(); got != "1" {
+		t.Errorf("inputReader() = %q, want %q", got, "1")
+	}
+	if got := inputReader(); got != "x" {
+		t.Errorf("second inputReader() = %q, want %q", got, "x")
+	}
+}
+
+func TestInputReaderTrimsSpace(t *testing.T) {
+	old := stdinReader
+	defer func() { stdinReader = old }()
+	stdinReader = bufio.NewReader(strings.NewReader("  2  \r\n"))
+
+	if got := inputReader(); got != "2" {
+		t.Errorf("inputReader() = %q, want %q", got, "2")
 	}
 }

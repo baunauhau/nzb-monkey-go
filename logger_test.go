@@ -60,6 +60,60 @@ func TestInitLoggerWritesToConfiguredPath(t *testing.T) {
 	}
 }
 
+// debug logging must initialize the log file exactly once, even from
+// concurrent goroutines (regression test for the init data race; run
+// with -race to verify)
+func TestLoggerConcurrentInit(t *testing.T) {
+	// redirect the log file into a temp dir and reset globals
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false; logClose() }()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			Log.Debug("concurrent debug %d", n)
+			Log.Info("concurrent info %d", n)
+		}(i)
+	}
+	wg.Wait()
+
+	if loggerFile == nil {
+		t.Fatal("log file was not initialized")
+	}
+	if _, err := os.Stat(logFile); err != nil {
+		t.Errorf("log file %q does not exist: %v", logFile, err)
+	}
+}
+
+// with debug disabled nothing is written to a file
+func TestLoggerDebugDisabled(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = false
+
+	Log.Debug("should not be logged")
+	Log.Info("console only")
+
+	if loggerFile != nil {
+		t.Error("log file was initialized despite debug being disabled")
+	}
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Error("log file exists despite debug being disabled")
+	}
+}
+
 func captureLogs(t *testing.T, write func()) (string, string) {
 	t.Helper()
 	originalArgs := args
@@ -67,6 +121,7 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 	originalLogFile := logFile
 	originalLogger := logger
 	originalLoggerFile := loggerFile
+	originalLogWriter := logWriter
 	console, err := os.CreateTemp(t.TempDir(), "console")
 	if err != nil {
 		t.Fatal(err)
@@ -77,12 +132,14 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 		logFile = originalLogFile
 		logger = originalLogger
 		loggerFile = originalLoggerFile
+		logWriter = originalLogWriter
 		console.Close()
 	}()
 	var debug bytes.Buffer
 	args.Debug = true
 	os.Stdout = console
 	loggerFile = console // Prevent initLogger from opening the user's real log.
+	logWriter = nil
 	logger = log.New(&debug, "", 0)
 
 	write()
@@ -96,54 +153,94 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 	return stdout.String(), debug.String()
 }
 
-// closing the log concurrent with the first lazy initialization must not
-// race - before the fix both the variable publication and the double open
-// raced in this scenario
-func TestLoggerConcurrentInitAndClose(t *testing.T) {
-	originalArgs, originalLogger, originalLoggerFile, originalLogFile, originalClosed := args, logger, loggerFile, logFile, logClosed
-	t.Cleanup(func() {
-		loggerMu.Lock()
-		args = originalArgs
-		logger = originalLogger
-		loggerFile = originalLoggerFile
-		logFile = originalLogFile
-		logClosed = originalClosed
-		loggerMu.Unlock()
-	})
-
-	args.Debug = true
-	loggerMu.Lock()
+// closing the log while another goroutine writes must not race on the
+// underlying *os.File (regression test for the signal-handler logClose;
+// run with -race to verify)
+func TestLoggerConcurrentClose(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
 	loggerFile = nil
+	logWriter = nil
 	logClosed = false
-	loggerMu.Unlock()
-	logFile = filepath.Join(t.TempDir(), "race.log")
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false }()
 
+	Log.Debug("init")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			Log.Debug("write %d", i)
+		}
+	}()
+
+	logClose()
+	<-done
+
+	// writes after close must not panic - the guarded writer returns
+	// os.ErrClosed which the log package discards
+	Log.Debug("after close")
+}
+
+// closing while the first lazy initialization is still publishing the
+// writer must not race (run with -race to verify)
+func TestLoggerConcurrentCloseDuringInit(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false; logClose() }()
+
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			Log.Info("concurrent message")
-		}()
-	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		logClose()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				logClose()
+			}
+		}
 	}()
+
+	initLogger(logFile)
+	close(stop)
 	wg.Wait()
 }
 
-// initLogger must return its error instead of exiting: it runs while
-// ensureLogger holds loggerMu and exit() takes loggerMu again via logClose,
-// so exiting inside initLogger deadlocked the program (regression test)
-func TestInitLoggerReturnsError(t *testing.T) {
-	// a log path whose directory component is a file cannot be created
-	blocker := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(blocker, nil, 0600); err != nil {
-		t.Fatal(err)
+// a close that wins the shutdown race prevents later lazy initialization
+// from leaving a new log file open behind the shutdown path
+func TestLogCloseBeforeInit(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false }()
+
+	logClose()
+	initLogger(logFile)
+	if logWriter != nil {
+		t.Fatal("writer was published despite logging being closed")
 	}
-	if err := initLogger(filepath.Join(blocker, "nzb-monkey-go.log")); err == nil {
-		t.Error("expected an error for an uncreatable log path")
-	}
+	Log.Debug("write after close")
+}
+
+// logClose without an initialized logger must be a no-op
+func TestLogCloseUninitialized(t *testing.T) {
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	logClose()
 }
