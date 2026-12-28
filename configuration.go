@@ -101,8 +101,10 @@ type Easynews struct {
 }
 
 type NZBKing struct {
-	Username string `ini:"username"`
-	Password string `ini:"password"`
+	Username       string `ini:"username"`
+	Password       string `ini:"password"`
+	PersistSession bool   `ini:"persist_session"`
+	SessionPath    string `ini:"session_path"`
 }
 
 type DirectSearch struct {
@@ -218,6 +220,9 @@ func loadConfig() {
 		Sabnzbd: SABnzbd{
 			UseServerCreds: true,
 		},
+		Nzbking: NZBKing{
+			PersistSession: true,
+		},
 		Serve: Serve{
 			Listen:       "127.0.0.1:8085",
 			SabnzbdAuth:  true,
@@ -240,6 +245,7 @@ func loadConfig() {
 		exit(1)
 	}
 	resetNZBKingSession()
+	cleanupNZBKingSessionState()
 
 	// fill unset fields from the sabnzbd.ini if configured
 	if conf.Sabnzbd.Ini != "" {

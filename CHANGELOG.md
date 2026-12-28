@@ -6,6 +6,9 @@
 - nzb validation: NZBs with zero total segments or negative byte sizes are rejected as invalid instead of being processed with tolerance guards
 - upstream v0.4.0 also brings macOS App bundle support, per-server connection validation and the merged versions of the pull requests #52-#65 series
 - nzbking: add support for authenticated searches after NZBKing became login-only
+- nzbking: persist the authenticated session and rate-limit backoff per config so web-service jobs do not sign in repeatedly (`persist_session`, `session_path` in section NZBKING)
+- nzbking: honor capped `Retry-After` delays on authenticated searches/downloads and avoid treating NZB content containing the sign-in notice as a login page
+- nzbking: make the opt-in live integration test use a stable Big Buck Bunny result instead of the first hit for a generic query
 - directsearch: optional subject-first fast scanner (`fast_scan`, `stop_when_complete` in section DIRECTSEARCH) adapted from nzblnk-turbo: date-positioned parallel window lookup, compressed subject scanning outward from the NZBLNK date, early completion detection, duplicated slow requests and full overview fetches only for matching articles
 - directsearch: normalized header matching now tolerates whitespace differences and non-ASCII characters dropped or mangled by posting tools, in both fast and cached/classic scan paths
 - nntp: support compressed XHDR/XOVER line streaming via XFEATURE COMPRESS GZIP TERMINATOR, larger read buffers, fewer pool health-check round trips, correct parsing of Date headers with trailing zone comments and a read-free idempotent QUIT close path

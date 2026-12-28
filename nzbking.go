@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/Tensai75/nzbparser"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
 )
 
 const (
@@ -43,10 +46,13 @@ var (
 )
 
 type nzbKingSession struct {
-	mu            sync.Mutex
-	client        *http.Client
-	backoffUntil  time.Time
-	backoffReason string
+	mu                sync.Mutex
+	client            *http.Client
+	backoffUntil      time.Time
+	backoffReason     string
+	stateLoaded       bool
+	authCookieValue   string
+	authCookieExpires time.Time
 }
 
 var sharedNZBKingSession nzbKingSession
@@ -80,9 +86,12 @@ func resetNZBKingSession() {
 	sharedNZBKingSession.client = nil
 	sharedNZBKingSession.backoffUntil = time.Time{}
 	sharedNZBKingSession.backoffReason = ""
+	sharedNZBKingSession.stateLoaded = false
+	sharedNZBKingSession.authCookieValue = ""
+	sharedNZBKingSession.authCookieExpires = time.Time{}
 }
 
-func (s *nzbKingSession) invalidate() {
+func (s *nzbKingSession) invalidate(baseURL, username, password string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.client != nil {
@@ -91,6 +100,9 @@ func (s *nzbKingSession) invalidate() {
 	s.client = nil
 	s.backoffUntil = time.Time{}
 	s.backoffReason = ""
+	s.authCookieValue = ""
+	s.authCookieExpires = time.Time{}
+	s.saveStateLocked(baseURL, username, password)
 }
 
 func (s *nzbKingSession) clientLocked() (*http.Client, error) {
@@ -119,64 +131,69 @@ func (s *nzbKingSession) ensureAuthenticated(baseURL, username, password string)
 	if err != nil {
 		return fmt.Errorf("error creating HTTP client: %w", err)
 	}
+	s.loadStateLocked(baseURL, username, password)
+	if time.Now().Before(s.backoffUntil) {
+		if s.backoffReason != "" {
+			return fmt.Errorf("NZBKing requests temporarily suspended after previous failure: %s", s.backoffReason)
+		}
+		return errors.New("NZBKing requests temporarily suspended after a previous failure")
+	}
 	if hasNZBKingAuthCookie(client, baseURL) {
 		return nil
 	}
-	if time.Now().Before(s.backoffUntil) {
-		if s.backoffReason != "" {
-			return fmt.Errorf("sign-in retry temporarily suspended after previous failure: %s", s.backoffReason)
-		}
-		return errors.New("sign-in retry temporarily suspended after a previous failure")
-	}
 
-	if err := signInNZBKing(client, baseURL, username, password); err != nil {
+	authCookie, err := signInNZBKing(client, baseURL, username, password)
+	if err != nil {
 		var rateLimit *nzbKingRateLimitError
 		if errors.As(err, &rateLimit) {
-			backoff := rateLimit.retryAfter
-			if backoff <= 0 {
-				backoff = nzbKingAuthBackoff
-			}
-			if backoff > nzbKingMaxAuthBackoff {
-				backoff = nzbKingMaxAuthBackoff
-			}
-			s.backoffUntil = time.Now().Add(backoff)
-			s.backoffReason = err.Error()
+			s.setBackoffLocked(baseURL, username, password, rateLimit.retryAfter, err.Error())
 		} else if errors.Is(err, errNZBKingInvalidCredentials) || errors.Is(err, errNZBKingServiceUnavailable) || errors.Is(err, errNZBKingMissingAuthCookie) {
-			s.backoffUntil = time.Now().Add(nzbKingAuthBackoff)
-			s.backoffReason = err.Error()
+			s.setBackoffLocked(baseURL, username, password, 0, err.Error())
 		}
 		return err
 	}
 	s.backoffUntil = time.Time{}
 	s.backoffReason = ""
+	if authCookie != nil {
+		s.authCookieValue = authCookie.Value
+		s.authCookieExpires = nzbKingCookieExpiry(authCookie, time.Now())
+	}
+	s.saveStateLocked(baseURL, username, password)
 	return nil
 }
 
-func signInNZBKing(client *http.Client, baseURL, username, password string) error {
+func nzbKingBackoffDuration(retryAfter time.Duration) time.Duration {
+	if retryAfter <= 0 {
+		return nzbKingAuthBackoff
+	}
+	return min(retryAfter, nzbKingMaxAuthBackoff)
+}
+
+func signInNZBKing(client *http.Client, baseURL, username, password string) (*http.Cookie, error) {
 	signinPageURL := baseURL + "/signin.html"
 	signinAPIURL := baseURL + "/signin/"
 
 	body, resp, err := nzbKingRequest(client, http.MethodGet, signinPageURL, nil, "", nil, nzbKingMaxSigninSize)
 	if err != nil {
-		return fmt.Errorf("error loading sign-in page: %w", err)
+		return nil, fmt.Errorf("error loading sign-in page: %w", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return &nzbKingRateLimitError{retryAfter: parseNZBKingRetryAfter(resp.Header.Get("Retry-After"))}
+		return nil, &nzbKingRateLimitError{retryAfter: parseNZBKingRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return errNZBKingServiceUnavailable
+		return nil, errNZBKingServiceUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to load sign-in page (HTTP %d)", resp.StatusCode)
+		return nil, fmt.Errorf("failed to load sign-in page (HTTP %d)", resp.StatusCode)
 	}
 
 	csrfToken, err := extractNZBKingCSRFToken(string(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	formData, contentType, err := makeNZBKingSigninForm(csrfToken, username, password)
 	if err != nil {
-		return fmt.Errorf("error creating sign-in form: %w", err)
+		return nil, fmt.Errorf("error creating sign-in form: %w", err)
 	}
 	headers := map[string]string{
 		"Origin":           baseURL,
@@ -185,36 +202,41 @@ func signInNZBKing(client *http.Client, baseURL, username, password string) erro
 	}
 	body, resp, err = nzbKingRequest(client, http.MethodPost, signinAPIURL, formData, contentType, headers, nzbKingMaxSigninSize)
 	if err != nil {
-		return fmt.Errorf("sign-in request failed: %w", err)
+		return nil, fmt.Errorf("sign-in request failed: %w", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return &nzbKingRateLimitError{retryAfter: parseNZBKingRetryAfter(resp.Header.Get("Retry-After"))}
+		return nil, &nzbKingRateLimitError{retryAfter: parseNZBKingRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return errNZBKingServiceUnavailable
+		return nil, errNZBKingServiceUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("sign-in request failed (HTTP %d)", resp.StatusCode)
+		return nil, fmt.Errorf("sign-in request failed (HTTP %d)", resp.StatusCode)
 	}
 
 	var result struct {
 		Status int `json:"status"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return errors.New("sign-in returned an invalid response")
+		return nil, errors.New("sign-in returned an invalid response")
 	}
 	switch result.Status {
 	case 0, 1:
 		// successful sign-in or already signed in
 	case 3:
-		return errNZBKingServiceUnavailable
+		return nil, errNZBKingServiceUnavailable
 	default:
-		return errNZBKingInvalidCredentials
+		return nil, errNZBKingInvalidCredentials
 	}
-	if !hasNZBKingAuthCookie(client, baseURL) {
-		return errNZBKingMissingAuthCookie
+	jarCookie := nzbKingJarAuthCookie(client, baseURL)
+	if jarCookie == nil {
+		return nil, errNZBKingMissingAuthCookie
 	}
-	return nil
+	authCookie := nzbKingResponseAuthCookie(resp)
+	if authCookie == nil || authCookie.Value == "" || authCookie.Value != jarCookie.Value {
+		authCookie = &http.Cookie{Name: nzbKingAuthCookie, Value: jarCookie.Value}
+	}
+	return authCookie, nil
 }
 
 func makeNZBKingSigninForm(csrfToken, username, password string) (*bytes.Buffer, string, error) {
@@ -276,34 +298,51 @@ func extractNZBKingCSRFToken(body string) (string, error) {
 	return token, nil
 }
 
-func hasNZBKingAuthCookie(client *http.Client, baseURL string) bool {
+func nzbKingJarAuthCookie(client *http.Client, baseURL string) *http.Cookie {
 	if client == nil || client.Jar == nil {
-		return false
+		return nil
 	}
 	parsedURL, err := url.Parse(baseURL + "/")
 	if err != nil {
-		return false
+		return nil
 	}
 	for _, cookie := range client.Jar.Cookies(parsedURL) {
-		if cookie.Name == nzbKingAuthCookie {
-			return true
+		if cookie.Name == nzbKingAuthCookie && cookie.Value != "" {
+			return cookie
 		}
 	}
-	return false
+	return nil
+}
+
+func hasNZBKingAuthCookie(client *http.Client, baseURL string) bool {
+	return nzbKingJarAuthCookie(client, baseURL) != nil
 }
 
 func parseNZBKingRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
-		if seconds < 0 {
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
 			return 0
 		}
+		const maxSeconds = int64(nzbKingMaxAuthBackoff / time.Second)
+		if seconds > maxSeconds {
+			return nzbKingMaxAuthBackoff
+		}
 		return time.Duration(seconds) * time.Second
+	} else {
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) && errors.Is(numErr.Err, strconv.ErrRange) {
+			if strings.HasPrefix(value, "-") {
+				return 0
+			}
+			return nzbKingMaxAuthBackoff
+		}
 	}
 	if retryTime, err := http.ParseTime(value); err == nil {
-		return max(time.Until(retryTime), 0)
+		return min(max(time.Until(retryTime), 0), nzbKingMaxAuthBackoff)
 	}
 	return 0
 }
@@ -355,18 +394,127 @@ func readNZBKingResponse(body io.Reader, maxSize int64) ([]byte, error) {
 	return responseBody, nil
 }
 
-func isNZBKingAuthRequired(resp *http.Response, body []byte) bool {
-	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
-		path := resp.Request.URL.Path
-		if path == "/signin.html" || path == "/signin/" {
-			return true
+func isNZBKingSigninResponse(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return false
+	}
+	path := resp.Request.URL.Path
+	return path == "/signin.html" || path == "/signin/"
+}
+
+func isNZBKingSearchResponse(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return false
+	}
+	path := resp.Request.URL.Path
+	return (path == "/" || path == "/search/") && resp.Request.URL.Query().Get("q") != ""
+}
+
+func looksLikeNZBKingNZB(body []byte) bool {
+	probe := bytes.TrimSpace(body)
+	probe = bytes.TrimPrefix(probe, []byte{0xEF, 0xBB, 0xBF})
+	if len(probe) == 0 {
+		return false
+	}
+	if len(probe) > 64<<10 {
+		probe = probe[:64<<10]
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(probe))
+	decoder.CharsetReader = charset.NewReaderLabel
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			return start.Name.Local == "nzb"
 		}
 	}
+}
+
+func isNZBKingHTMLResponse(resp *http.Response, body []byte) bool {
+	contentType := ""
+	if resp != nil {
+		contentType = strings.TrimSpace(resp.Header.Get("Content-Type"))
+	}
+	sniff := func() string {
+		return http.DetectContentType(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}))
+	}
+	if contentType == "" {
+		contentType = sniff()
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil && resp != nil && strings.TrimSpace(resp.Header.Get("Content-Type")) != "" {
+		mediaType, _, err = mime.ParseMediaType(sniff())
+	}
+	return err == nil && (mediaType == "text/html" || mediaType == "application/xhtml+xml")
+}
+
+func appendNZBKingText(node *html.Node, text *strings.Builder) {
+	if node.Type == html.TextNode {
+		text.WriteString(node.Data)
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		appendNZBKingText(child, text)
+	}
+}
+
+func hasNZBKingAuthRequiredMarker(body []byte) bool {
 	probe := body
 	if len(probe) > 256<<10 {
 		probe = probe[:256<<10]
 	}
-	return bytes.Contains(bytes.ToLower(probe), []byte(nzbKingAuthRequiredText))
+	if !bytes.Contains(bytes.ToLower(probe), []byte(nzbKingAuthRequiredText)) {
+		return false
+	}
+	document, err := html.Parse(bytes.NewReader(probe))
+	if err != nil {
+		return false
+	}
+	var found bool
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if found {
+			return
+		}
+		if node.Type == html.ElementNode {
+			paywallMarker := false
+			for _, attr := range node.Attr {
+				if attr.Key != "class" {
+					continue
+				}
+				for _, className := range strings.Fields(attr.Val) {
+					if className == "paywall-muted" {
+						paywallMarker = true
+						break
+					}
+				}
+			}
+			if paywallMarker {
+				var text strings.Builder
+				appendNZBKingText(node, &text)
+				if strings.Contains(strings.ToLower(text.String()), nzbKingAuthRequiredText) {
+					found = true
+					return
+				}
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(document)
+	return found
+}
+
+func isNZBKingAuthRequired(resp *http.Response, body []byte) bool {
+	if isNZBKingSigninResponse(resp) {
+		return true
+	}
+	if looksLikeNZBKingNZB(body) || (!isNZBKingHTMLResponse(resp, body) && !isNZBKingSearchResponse(resp)) {
+		return false
+	}
+	return hasNZBKingAuthRequiredMarker(body)
 }
 
 func getNZBKingAuthenticated(session *nzbKingSession, baseURL, rawURL, username, password string) ([]byte, error) {
@@ -382,12 +530,15 @@ func getNZBKingAuthenticated(session *nzbKingSession, baseURL, rawURL, username,
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || isNZBKingAuthRequired(resp, body) {
-			session.invalidate()
-			continue
-		}
+		session.updateAuthCookieFromResponse(baseURL, username, password, resp)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, errors.New("NZBKing rate limited the request, try again later")
+			reason := "NZBKing rate limited the request, try again later"
+			session.setBackoff(baseURL, username, password, parseNZBKingRetryAfter(resp.Header.Get("Retry-After")), reason)
+			return nil, errors.New(reason)
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || isNZBKingAuthRequired(resp, body) {
+			session.invalidate(baseURL, username, password)
+			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("NZBKing returned %s", resp.Status)

@@ -183,6 +183,13 @@ directsearch = 5
 username = ""
 # Your NZBKing password
 password = ""
+# Reuse the signed-in NZBKing session and rate-limit backoff between runs
+# (default = true)
+persist_session = true
+# Optional path for the NZBKing session state file (default = a per-config
+# file in the user cache directory); the file contains an auth token and is
+# written readable only by this user
+session_path = ""
 
 # Settings for the Easynews search
 [EASYNEWS]
@@ -195,13 +202,6 @@ password = ""
 subject_search_only = false
 # Use oldest result instead of newest result (default = false)
 oldest_result = false
-
-# Settings for the NZBKing search
-[NZBKING]
-# Your NZBKing user name
-username = ""
-# Your NZBKing password
-password = ""
 
 # Settings for the nzb direct search
 [DIRECTSEARCH]
