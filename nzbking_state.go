@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,14 +16,21 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/argon2"
 )
 
 const (
-	nzbKingStateFormat   = "nzb-monkey-go-nzbking-session"
-	nzbKingStateVersion  = 1
-	nzbKingMaxStateSize  = 1 << 20
-	nzbKingStateDirPerms = 0700
-	nzbKingStatePerm     = 0600
+	nzbKingStateFormat          = "nzb-monkey-go-nzbking-session"
+	nzbKingStateVersion         = 1
+	nzbKingMaxStateSize         = 1 << 20
+	nzbKingStateDirPerms        = 0700
+	nzbKingStatePerm            = 0600
+	nzbKingCredentialTime       = 2
+	nzbKingCredentialMemory     = 19 * 1024
+	nzbKingCredentialThreads    = 1
+	nzbKingCredentialKeyLength  = 32
+	nzbKingCredentialSaltLength = 32
 )
 
 type nzbKingStateFile struct {
@@ -70,14 +79,42 @@ func nzbKingSessionStatePath() string {
 	return filepath.Join(cacheDir, "nzb-monkey-go", "nzbking", hex.EncodeToString(sum[:])+".json")
 }
 
-func nzbKingCredentialFingerprint(baseURL, username, password string) string {
-	hash := sha256.New()
-	io.WriteString(hash, baseURL)
-	hash.Write([]byte{0})
-	io.WriteString(hash, username)
-	hash.Write([]byte{0})
-	io.WriteString(hash, password)
-	return hex.EncodeToString(hash.Sum(nil))
+func newNZBKingCredentialFingerprint(baseURL, username, password string) (string, error) {
+	salt := make([]byte, nzbKingCredentialSaltLength)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	credential := make([]byte, 0, len(baseURL)+len(username)+len(password)+2)
+	credential = append(credential, baseURL...)
+	credential = append(credential, 0)
+	credential = append(credential, username...)
+	credential = append(credential, 0)
+	credential = append(credential, password...)
+	key := argon2.IDKey(credential, salt, nzbKingCredentialTime, nzbKingCredentialMemory, nzbKingCredentialThreads, nzbKingCredentialKeyLength)
+	return hex.EncodeToString(salt) + ":" + hex.EncodeToString(key), nil
+}
+
+func nzbKingCredentialFingerprintMatches(fingerprint, baseURL, username, password string) bool {
+	saltHex, keyHex, found := strings.Cut(fingerprint, ":")
+	if !found {
+		return false
+	}
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil || len(salt) != nzbKingCredentialSaltLength {
+		return false
+	}
+	storedKey, err := hex.DecodeString(keyHex)
+	if err != nil || len(storedKey) != nzbKingCredentialKeyLength {
+		return false
+	}
+	credential := make([]byte, 0, len(baseURL)+len(username)+len(password)+2)
+	credential = append(credential, baseURL...)
+	credential = append(credential, 0)
+	credential = append(credential, username...)
+	credential = append(credential, 0)
+	credential = append(credential, password...)
+	key := argon2.IDKey(credential, salt, nzbKingCredentialTime, nzbKingCredentialMemory, nzbKingCredentialThreads, nzbKingCredentialKeyLength)
+	return subtle.ConstantTimeCompare(key, storedKey) == 1
 }
 
 func readNZBKingState(path string) (*nzbKingStateFile, error) {
@@ -253,7 +290,7 @@ func (s *nzbKingSession) loadStateLocked(baseURL, username, password string) {
 		}
 		return
 	}
-	if state.BaseURL != baseURL || state.CredentialFingerprint != nzbKingCredentialFingerprint(baseURL, username, password) {
+	if state.BaseURL != baseURL || !nzbKingCredentialFingerprintMatches(state.CredentialFingerprint, baseURL, username, password) {
 		return
 	}
 
@@ -321,9 +358,14 @@ func (s *nzbKingSession) saveStateLocked(baseURL, username, password string) {
 		}
 		return
 	}
+	fingerprint, err := newNZBKingCredentialFingerprint(baseURL, username, password)
+	if err != nil {
+		Log.Warn("Unable to fingerprint NZBKing credentials: %v", err)
+		return
+	}
 	state := nzbKingStateFile{
 		BaseURL:               baseURL,
-		CredentialFingerprint: nzbKingCredentialFingerprint(baseURL, username, password),
+		CredentialFingerprint: fingerprint,
 		CookieValue:           s.authCookieValue,
 		BackoffReason:         s.backoffReason,
 	}

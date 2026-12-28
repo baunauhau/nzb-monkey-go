@@ -12,6 +12,50 @@ import (
 	"time"
 )
 
+func mustNZBKingCredentialFingerprint(t *testing.T, baseURL, username, password string) string {
+	t.Helper()
+	fingerprint, err := newNZBKingCredentialFingerprint(baseURL, username, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fingerprint
+}
+
+func TestNZBKingCredentialFingerprintUsesSaltedKDF(t *testing.T) {
+	baseURL := "https://nzbking.test"
+	first := mustNZBKingCredentialFingerprint(t, baseURL, nzbKingTestUser, nzbKingTestPassword)
+	second := mustNZBKingCredentialFingerprint(t, baseURL, nzbKingTestUser, nzbKingTestPassword)
+	if first == second {
+		t.Fatal("credential fingerprints did not use a random salt")
+	}
+	for _, fingerprint := range []string{first, second} {
+		if !nzbKingCredentialFingerprintMatches(fingerprint, baseURL, nzbKingTestUser, nzbKingTestPassword) {
+			t.Fatal("credential fingerprint did not match the original credentials")
+		}
+		if strings.Contains(fingerprint, nzbKingTestPassword) {
+			t.Fatal("credential fingerprint contains the raw password")
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		fingerprint string
+		baseURL     string
+		username    string
+		password    string
+	}{
+		{"malformed", "fingerprint", baseURL, nzbKingTestUser, nzbKingTestPassword},
+		{"base URL", first, "https://other.test", nzbKingTestUser, nzbKingTestPassword},
+		{"username", first, baseURL, "other-user", nzbKingTestPassword},
+		{"password", first, baseURL, nzbKingTestUser, "other-password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if nzbKingCredentialFingerprintMatches(tc.fingerprint, tc.baseURL, tc.username, tc.password) {
+				t.Fatal("credential fingerprint unexpectedly matched")
+			}
+		})
+	}
+}
+
 func TestNZBKingStateReusesSessionAcrossProcesses(t *testing.T) {
 	setupNZBKingTest(t)
 	fake := newNZBKingFake(t, nzbKingFakeOptions{})
@@ -161,7 +205,7 @@ func TestNZBKingStateBackoffIsClampedOnLoad(t *testing.T) {
 	baseURL := "https://nzbking.test"
 	state := nzbKingStateFile{
 		BaseURL:               baseURL,
-		CredentialFingerprint: nzbKingCredentialFingerprint(baseURL, nzbKingTestUser, nzbKingTestPassword),
+		CredentialFingerprint: mustNZBKingCredentialFingerprint(t, baseURL, nzbKingTestUser, nzbKingTestPassword),
 		BackoffUntilUnixNano:  time.Now().Add(24 * time.Hour).UnixNano(),
 		BackoffReason:         "rate limited",
 	}
@@ -261,7 +305,7 @@ func TestNZBKingStateExpiredCookieIsNotReused(t *testing.T) {
 	defer fake.close()
 	state := nzbKingStateFile{
 		BaseURL:               fake.server.URL,
-		CredentialFingerprint: nzbKingCredentialFingerprint(fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
+		CredentialFingerprint: mustNZBKingCredentialFingerprint(t, fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
 		CookieValue:           "expired-cookie",
 		CookieExpiresUnix:     time.Now().Add(-time.Hour).Unix(),
 	}
@@ -305,7 +349,7 @@ func TestNZBKingStateFarFutureCookieIsReused(t *testing.T) {
 	defer fake.close()
 	state := nzbKingStateFile{
 		BaseURL:               fake.server.URL,
-		CredentialFingerprint: nzbKingCredentialFingerprint(fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
+		CredentialFingerprint: mustNZBKingCredentialFingerprint(t, fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
 		CookieValue:           nzbKingTestAuthValue,
 		CookieExpiresUnix:     time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC).Unix(),
 	}
@@ -329,7 +373,7 @@ func TestNZBKingStateDisabledIgnoresAndDoesNotWrite(t *testing.T) {
 	defer fake.close()
 	state := nzbKingStateFile{
 		BaseURL:               fake.server.URL,
-		CredentialFingerprint: nzbKingCredentialFingerprint(fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
+		CredentialFingerprint: mustNZBKingCredentialFingerprint(t, fake.server.URL, nzbKingTestUser, nzbKingTestPassword),
 		CookieValue:           "stale-cookie",
 	}
 	statePath := conf.Nzbking.SessionPath
