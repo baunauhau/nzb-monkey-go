@@ -15,6 +15,7 @@
 - directsearch: ignore implausibly spread or date-inconsistent partial posts when narrowing later groups, and reject impossible file/segment counters during fast-scan completion detection
 - directsearch: split repeatedly failing fast-scan ranges into smaller pieces before dropping coverage, so one broken compressed or backend response does not make a post look incomplete
 - nntpDirectSearch: bound the initial GROUP selection and discard the connection when it fails, matching the timeout handling of later scan commands
+- nntp: drop a duplicated Adler-32 stream checksum that some servers append after compressed answers (would corrupt the next response), and treat a connection closed before the greeting as a refusal - not a failure - when other connections are already open (both quirks documented by nzblnk-turbo)
 
 #### v0.4.1
 
