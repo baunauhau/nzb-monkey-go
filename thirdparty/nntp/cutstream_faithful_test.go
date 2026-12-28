@@ -284,3 +284,64 @@ func TestFaithfulCutPipelineHalvesAtOnce(t *testing.T) {
 		t.Fatalf("the halves were not asked for: %q", srv.commands)
 	}
 }
+
+// A pipelined range whose answer is cut is re-asked after the pipeline - unless
+// the connection dies before that: then the range must report an error, not
+// success with its tail missing.
+func TestCutRecoveryNotAbandonedWhenPipelineDies(t *testing.T) {
+	a, b := faithfulStart(t, 1)
+	// a server that answers the first range (cut) and its sentinel, then vanishes
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	go func() {
+		r := bufio.NewReader(srv)
+		fmt.Fprint(srv, "200 ready\r\n")
+		answered := 0
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			cmd := strings.TrimSpace(line)
+			switch {
+			case cmd == "XFEATURE COMPRESS GZIP TERMINATOR":
+				fmt.Fprint(srv, "290 ok\r\n")
+			case strings.HasPrefix(cmd, "XHDR"):
+				answered++
+				if answered > 1 {
+					srv.Close() // dies before the second answer
+					return
+				}
+				fmt.Fprint(srv, "221 data follows [COMPRESS=GZIP]\r\n")
+				var x, y int
+				fmt.Sscanf(strings.Fields(cmd)[len(strings.Fields(cmd))-1], "%d-%d", &x, &y)
+				cuts := 0
+				srv.Write(faithfulCompress(faithfulAnswer(x, y, false), &cuts))
+			case cmd == "DATE":
+				fmt.Fprint(srv, "111 20261205010203\r\n")
+			default:
+				fmt.Fprint(srv, "500 what\r\n")
+			}
+		}
+	}()
+	conn, err := newConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !conn.EnableCompression() {
+		t.Fatal("test server refused compression")
+	}
+	ranges := [][2]int{{a, b}, {b + 1, b + 30}}
+	results, err := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results[0] == nil {
+		t.Fatal("range 0 was cut and never recovered, but reports success: its tail articles are silently missing")
+	}
+	if results[1] == nil {
+		t.Fatal("range 1 got no answer at all, but reports success")
+	}
+}

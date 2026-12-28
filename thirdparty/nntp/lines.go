@@ -245,6 +245,16 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 		a, b int
 	}
 	var cuts []cut
+	var syncErr error
+	// the pipeline ending early leaves the cut ranges without their recovery:
+	// they are no success then, their tails are missing
+	abandon := func(err error) {
+		for _, ct := range cuts {
+			if results[ct.i] == nil {
+				results[ct.i] = fmt.Errorf("the cut answer was not recovered: %w", err)
+			}
+		}
+	}
 	desynced := false
 	for i := range ranges {
 		code, status, err := c.readStatus()
@@ -252,6 +262,7 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 			for j := i; j < len(ranges); j++ {
 				results[j] = err
 			}
+			abandon(err)
 			return results, nil
 		}
 		seen := ranges[i][0] - 1
@@ -298,6 +309,7 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 				for j := i; j < len(ranges); j++ {
 					results[j] = serr
 				}
+				syncErr = serr
 				desynced = true
 				break
 			}
@@ -320,10 +332,12 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 			for j := i + 1; j < len(ranges); j++ {
 				results[j] = bodyErr
 			}
+			abandon(bodyErr)
 			return results, nil
 		}
 	}
 	if desynced {
+		abandon(syncErr)
 		return results, nil
 	}
 	for _, ct := range cuts {
