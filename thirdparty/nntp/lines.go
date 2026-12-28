@@ -50,10 +50,89 @@ func (c *Conn) Compressed() bool { return c.compress }
 // so a caller can skip a GROUP command for a connection already in that group.
 func (c *Conn) CurrentGroup() string { return c.group }
 
-// HeaderLines streams one header field (e.g. "Subject", "Date") of articles begin..end to
-// fn as (article number, value). An empty range (420/423) is not an error.
+// HeaderLines streams one header field (e.g. "Subject", "Date") of articles begin..end
+// to fn as (article number, value), in ascending order and exactly once per article. An
+// empty range (420/423) is not an error. A compressed answer the server never
+// finishes is recovered transparently (see OverviewLines and fence.go).
 func (c *Conn) HeaderLines(header string, begin, end int, fn func(number int, value []byte) error) error {
-	return c.HeaderLinesPipelined(header, [][2]int{{begin, end}}, func(_ int, n int, v []byte) error { return fn(n, v) })
+	return c.headerLinesRanged(header, begin, end, fn)
+}
+
+// headerLinesRanged reads one header field of a range and recovers cut
+// compressed answers: the missing tail is asked for again at a different size,
+// or the range is halved when nothing arrived at all.
+func (c *Conn) headerLinesRanged(header string, begin, end int, fn func(number int, value []byte) error) error {
+	if begin > end {
+		return nil
+	}
+	todo := []span{{begin, end}}
+	recoveries := 0
+	for len(todo) > 0 {
+		s := todo[0]
+		todo = todo[1:]
+		seen := s.a - 1
+		err := c.headerLinesOnce(header, s.a, s.b, func(n int, v []byte) error {
+			if n <= seen || n > s.b {
+				return nil // out of order or already delivered
+			}
+			seen = n
+			return fn(n, v)
+		})
+		if !errors.Is(err, errTruncated) {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if recoveries++; recoveries > maxRecoveries {
+			return fmt.Errorf("%w: %d times in XHDR %s %d-%d", ErrStreamCut, recoveries, header, begin, end)
+		}
+		spans, ok := recoverSpans(s, seen)
+		if !ok {
+			return fmt.Errorf("%w: XHDR %s %d", ErrStreamCut, header, s.a)
+		}
+		todo = append(spans, todo...)
+	}
+	return nil
+}
+
+// headerLinesOnce reads one header field of one range in a single request.
+func (c *Conn) headerLinesOnce(header string, begin, end int, fn func(number int, value []byte) error) error {
+	if err := c.writeRanged(fmt.Sprintf("XHDR %s %d-%d", header, begin, end)); err != nil {
+		return err
+	}
+	code, status, err := c.readStatus()
+	if err != nil {
+		return err
+	}
+	var bodyErr error
+	switch {
+	case code == 221:
+		bodyErr = c.readLines(status, func(line []byte) error {
+			sp := bytes.IndexByte(line, ' ')
+			if sp <= 0 {
+				return nil
+			}
+			n, err := strconv.Atoi(string(line[:sp]))
+			if err != nil {
+				return nil
+			}
+			return fn(n, line[sp+1:])
+		})
+	case code == 420 || code == 423:
+		// no articles in this range
+	default:
+		bodyErr = Error{code, status}
+	}
+	if c.compress {
+		if serr := c.consumeSentinel(); serr != nil {
+			return serr
+		}
+	}
+	if code == 420 || code == 423 {
+		return nil
+	}
+	return bodyErr
 }
 
 // HeaderLinesPipelined sends one XHDR per range at once (pipelining, RFC 3977 3.5) and
@@ -91,11 +170,22 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 	var b strings.Builder
 	for _, r := range ranges {
 		fmt.Fprintf(&b, "XHDR %s %d-%d\r\n", header, r[0], r[1])
+		if c.compress {
+			// a DATE after every compressed request: its answer ends a stream
+			// the server cut, so the cut is recognised at once (see fence.go)
+			b.WriteString("DATE\r\n")
+		}
 	}
 	if _, err := io.WriteString(c.conn, b.String()); err != nil {
 		return nil, err
 	}
 	results := make([]error, len(ranges))
+	type cut struct {
+		i    int
+		a, b int
+	}
+	var cuts []cut
+	desynced := false
 	for i := range ranges {
 		code, status, err := c.readStatus()
 		if err != nil {
@@ -104,61 +194,178 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 			}
 			return results, nil
 		}
-		if code == 420 || code == 423 {
-			continue // no articles in this range
-		}
-		if code != 221 {
+		seen := ranges[i][0] - 1
+		var bodyErr error
+		switch {
+		case code == 420 || code == 423:
+			// no articles in this range
+		case code != 221:
 			results[i] = Error{code, status}
-			continue
+		default:
+			idx := i
+			bodyErr = c.readLines(status, func(line []byte) error {
+				sp := bytes.IndexByte(line, ' ')
+				if sp <= 0 {
+					return nil
+				}
+				n, err := strconv.Atoi(string(line[:sp]))
+				if err != nil {
+					return nil
+				}
+				if n <= seen || n > ranges[idx][1] {
+					return nil // out of order or already delivered
+				}
+				seen = n
+				return fn(idx, n, line[sp+1:])
+			})
 		}
-		idx := i
-		err = c.readLines(status, func(line []byte) error {
-			sp := bytes.IndexByte(line, ' ')
-			if sp <= 0 {
-				return nil
+		if c.compress {
+			if serr := c.consumeSentinel(); serr != nil {
+				// the connection is out of sync: the answers behind this one
+				// can no longer be read
+				for j := i; j < len(ranges); j++ {
+					results[j] = serr
+				}
+				desynced = true
+				break
 			}
-			n, err := strconv.Atoi(string(line[:sp]))
-			if err != nil {
-				return nil
+		}
+		switch {
+		case errors.Is(bodyErr, errTruncated):
+			// the lines up to the cut were delivered; what is missing is
+			// asked for again after the pipeline, one range at a time
+			if seen < ranges[i][1] {
+				cuts = append(cuts, cut{i, seen + 1, ranges[i][1]})
 			}
-			return fn(idx, n, line[sp+1:])
-		})
-		if err != nil {
-			results[i] = err
+		case bodyErr != nil:
+			results[i] = bodyErr
 			for j := i + 1; j < len(ranges); j++ {
-				results[j] = err
+				results[j] = bodyErr
 			}
 			return results, nil
+		}
+	}
+	if desynced {
+		return results, nil
+	}
+	for _, ct := range cuts {
+		idx := ct.i
+		if err := c.headerLinesRanged(header, ct.a, ct.b, func(n int, v []byte) error {
+			return fn(idx, n, v)
+		}); err != nil {
+			results[idx] = err
 		}
 	}
 	return results, nil
 }
 
 // OverviewLines streams the overview lines of articles begin..end to fn, raw (tab
-// separated, see ParseOverviewLine). OVER is tried once per connection; a server that
-// rejects it gets XOVER directly afterwards, saving a round trip per request.
+// separated, see ParseOverviewLine), in ascending order and exactly once per
+// article. OVER is tried once per connection; a server that rejects it gets
+// XOVER directly afterwards, saving a round trip per request. A compressed
+// answer the server never finishes (the 4,096-byte fault, see fence.go) is
+// recovered transparently: the missing tail is asked for again at a different
+// size, or the range is halved when nothing arrived at all.
 func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
-	if !c.noOver {
-		code, status, err := c.cmd(224, "OVER %d-%d", begin, end)
-		if err == nil {
-			return c.readLines(status, fn)
+	if begin > end {
+		return nil
+	}
+	todo := []span{{begin, end}}
+	recoveries := 0
+	for len(todo) > 0 {
+		s := todo[0]
+		todo = todo[1:]
+		seen := s.a - 1
+		err := c.overviewLinesOnce(s.a, s.b, func(line []byte) error {
+			n, ok := leadingNumber(line)
+			if !ok || n <= seen || n > s.b {
+				return nil // not ours, out of order or already delivered
+			}
+			seen = n
+			return fn(line)
+		})
+		if !errors.Is(err, errTruncated) {
+			if err != nil {
+				return err
+			}
+			continue
 		}
-		if code == 420 || code == 423 {
-			return nil
+		if recoveries++; recoveries > maxRecoveries {
+			return fmt.Errorf("%w: %d times in XOVER %d-%d", ErrStreamCut, recoveries, begin, end)
 		}
-		if code != 500 && code != 400 { // 400: wrong answer of some providers for "unknown"
+		spans, ok := recoverSpans(s, seen)
+		if !ok {
+			return fmt.Errorf("%w: XOVER %d", ErrStreamCut, s.a)
+		}
+		todo = append(spans, todo...)
+	}
+	return nil
+}
+
+// overviewLinesOnce reads the overview of one range in a single request. OVER
+// is tried once per connection; a server that rejects it gets XOVER directly
+// afterwards.
+func (c *Conn) overviewLinesOnce(begin, end int, fn func(line []byte) error) error {
+	for {
+		command := "XOVER"
+		if !c.noOver {
+			command = "OVER"
+		}
+		if err := c.writeRanged(fmt.Sprintf("%s %d-%d", command, begin, end)); err != nil {
 			return err
 		}
-		c.noOver = true
-	}
-	code, status, err := c.cmd(224, "XOVER %d-%d", begin, end)
-	if err != nil {
+		code, status, err := c.readStatus()
+		if err != nil {
+			return err
+		}
+		var bodyErr error
+		switch {
+		case code == 224:
+			bodyErr = c.readLines(status, fn)
+		case code == 420 || code == 423:
+			// no articles in this range
+		default:
+			bodyErr = Error{code, status}
+		}
+		if c.compress {
+			if serr := c.consumeSentinel(); serr != nil {
+				return serr
+			}
+		}
+		if !c.noOver && (code == 500 || code == 400) {
+			// 400: wrong answer of some providers for "unknown"
+			c.noOver = true
+			continue
+		}
 		if code == 420 || code == 423 {
 			return nil
 		}
-		return err
+		return bodyErr
 	}
-	return c.readLines(status, fn)
+}
+
+// writeRanged writes a ranged request in a single write, followed by DATE when
+// compression is in use: the DATE answer ends a stream the server cut, so the
+// cut is recognised at once instead of after a stall timeout (see fence.go).
+func (c *Conn) writeRanged(cmdline string) error {
+	if c.isClosed() {
+		return ProtocolError("connection closed")
+	}
+	if c.br != nil {
+		if err := c.br.discard(); err != nil {
+			return err
+		}
+		c.br = nil
+	}
+	if strings.ContainsAny(cmdline, "\r\n\x00") {
+		word, _, _ := strings.Cut(cmdline, " ")
+		return fmt.Errorf("%w (%.20q)", ErrBadCommand, word)
+	}
+	if c.compress {
+		cmdline += "\r\nDATE"
+	}
+	_, err := io.WriteString(c.conn, cmdline+"\r\n")
+	return err
 }
 
 // readStatus reads one status line (like cmd, without sending anything).
@@ -189,23 +396,33 @@ func (c *Conn) readLines(status string, fn func([]byte) error) error {
 	if err != nil {
 		return err
 	}
+	// the guard feeds the stream to the decompressor byte by byte - flate then
+	// reads no further than its stream, so the next answer stays in c.r - and
+	// stops where the pipelined DATE answer begins if the server cut the stream
+	g := &guard{r: c.r}
+	defer g.sync() // the bytes handed out leave c.r before anyone reads on
 	var zr io.ReadCloser
 	if head[0] == 0x1f && head[1] == 0x8b {
-		gz, err := gzip.NewReader(c.r)
+		gz, err := gzip.NewReader(g)
 		if err != nil {
 			return err
 		}
 		gz.Multistream(false)
 		zr = gz
-	} else if zr, err = zlib.NewReader(c.r); err != nil {
+	} else if zr, err = zlib.NewReader(g); err != nil {
 		return err
 	}
-	// Go's decompressors stop exactly at the end of a finished stream, so the next answer
-	// stays in c.r
 	sum := adler32.New() // of the decompressed data, to know a doubled checksum (see Conn.lastSum)
 	dr := bufio.NewReaderSize(io.TeeReader(zr, sum), 256*1024)
 	cbErr := scanBody(dr, fn)
+	if g.hit {
+		// a cut stream: the partial last line is dropped, the rest was delivered
+		return errTruncated
+	}
 	if _, err := io.Copy(io.Discard, dr); err != nil { // checksum, end of stream
+		if g.hit {
+			return errTruncated
+		}
 		return err
 	}
 	zr.Close()

@@ -44,3 +44,20 @@ func TestGetCancelledWhileWaiting(t *testing.T) {
 		t.Fatal("Get did not unblock after context cancellation")
 	}
 }
+
+// TestRetryWait covers the retry delay after refused connections: a refusal by
+// closing before the greeting is probed far less often than a 502/482 answer,
+// because the provider blocks the account for a while and immediate redials
+// make the block longer.
+func TestRetryWait(t *testing.T) {
+	pool := &connectionPool{connWaitTime: 10 * time.Second}
+	if got := pool.retryWait(false); got != 10*time.Second {
+		t.Fatalf("busy refusal retry wait = %v, want connWaitTime", got)
+	}
+	if got := pool.retryWait(true); got != silentRefusalWait {
+		t.Fatalf("silent refusal retry wait = %v, want %v", got, silentRefusalWait)
+	}
+	if silentRefusalWait < time.Minute {
+		t.Fatalf("silent refusal wait %v is too short for a 15-30 minute account block", silentRefusalWait)
+	}
+}

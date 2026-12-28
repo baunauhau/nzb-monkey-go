@@ -72,6 +72,24 @@ type Config struct {
 // healthCheckGrace: connections idle for less than this are not pinged on Get.
 const healthCheckGrace = 5 * time.Second
 
+// silentRefusalWait is the retry delay after a provider refused a connection by
+// closing it before the greeting. One provider answering that way blocks the
+// account for 15-30 minutes afterwards, and dialing again at once extends the
+// block - so unlike a 502/482 answer, which is retried every connWaitTime, a
+// silent refusal is probed only once a minute.
+const silentRefusalWait = 60 * time.Second
+
+// retryWait is the delay before the next connection attempt. A silent refusal
+// gets a longer wait than a 502/482 answer: the provider blocks the account
+// for a while after closing connections without a greeting, and dialing again
+// at once makes the block longer.
+func (cp *connectionPool) retryWait(silentRefusal bool) time.Duration {
+	if silentRefusal {
+		return silentRefusalWait
+	}
+	return cp.connWaitTime
+}
+
 // commandSetupTimeout bounds authentication and compression negotiation.
 const commandSetupTimeout = 30 * time.Second
 
@@ -402,10 +420,12 @@ func (cp *connectionPool) addConn() {
 				}
 			}
 			cp.connsMutex.Unlock()
-			// retry to connect
+			// retry to connect - a silent refusal gets a longer wait (see
+			// retryWait)
+			wait := cp.retryWait(silentRefusal)
 			go func() {
-				cp.debug(fmt.Sprintf("waiting %v seconds for next connection retry", cp.connWaitTime))
-				time.Sleep(cp.connWaitTime)
+				cp.debug(fmt.Sprintf("waiting %v seconds for next connection retry", wait))
+				time.Sleep(wait)
 				cp.addConn()
 			}()
 			return

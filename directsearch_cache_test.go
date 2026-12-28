@@ -54,6 +54,12 @@ type fakeNNTPServer struct {
 	// atomic because tests may grow the high-water mark mid-scan
 	groupLow  atomic.Int64
 	groupHigh atomic.Int64
+	// xzverCutOnce, when true, truncates the compressed stream of the next
+	// XZVER response the way the 4,096-byte fault does: the final deflate
+	// block and the checksum never arrive, but the server stays alive and
+	// answers the next command at once (unlike fakeXZVERTruncatedZlib,
+	// which drops the connection)
+	xzverCutOnce atomic.Bool
 	// overResponder, when set, takes over writing the OVER response
 	// completely (including the terminator) - used to simulate broken
 	// transfers
@@ -217,7 +223,11 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 				writeFakeTruncatedZlibXZVER(conn, lines)
 				return
 			default:
-				writeFakeDiabloXZVER(conn, lines)
+				if s.xzverCutOnce.Swap(false) {
+					writeFakeCutZlibXZVER(conn, lines)
+				} else {
+					writeFakeDiabloXZVER(conn, lines)
+				}
 			}
 		case strings.HasPrefix(upper, "OVER ") || strings.HasPrefix(upper, "XOVER "):
 			// a real server requires a selected group before overview queries
@@ -284,6 +294,26 @@ func writeFakeDiabloXZVER(w io.Writer, lines []string) {
 	}
 	fmt.Fprintf(zw, ".\r\n")
 	zw.Close()
+}
+
+// writeFakeCutZlibXZVER writes a compressed response whose stream ends
+// halfway: the final deflate block and the Adler-32 never arrive. The writer
+// returns normally - like the server with the 4,096-byte fault, which
+// considers the answer done and answers the next command at once.
+func writeFakeCutZlibXZVER(w io.Writer, lines []string) {
+	fmt.Fprintf(w, "224 Overview Information Follows [COMPRESS=GZIP]\r\n")
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	for _, line := range lines {
+		fmt.Fprintf(zw, "%s\r\n", line)
+	}
+	fmt.Fprintf(zw, ".\r\n")
+	zw.Close()
+	data := compressed.Bytes()
+	if len(data) > 4 {
+		data = data[:len(data)/2]
+	}
+	w.Write(data)
 }
 
 func writeFakeTruncatedZlibXZVER(w io.Writer, lines []string) {
@@ -1426,5 +1456,36 @@ func TestNormalizedScanContainsEntityEscapedSubject(t *testing.T) {
 	ms := newCachedScan(context.Background(), nil, "alt.binaries.test", nil, "", "", 0, "A&B", 0, 0, 0, false, nil)
 	if !ms.normalizedScanContains("A&amp;B-file.rar") {
 		t.Fatal("entity-escaped subject did not match")
+	}
+}
+
+// TestFetchBlockCompressionCutStreamRecovery verifies the 4,096-byte fault
+// handling: a compressed answer the server never finishes (but after which it
+// answers the next command at once) is recovered in place - the missing tail
+// is asked for again at a different size - instead of disabling compression
+// for the rest of the scan.
+func TestFetchBlockCompressionCutStreamRecovery(t *testing.T) {
+	needles := map[int]string{
+		150: "fb-needle [01/01] - \"fb-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	server.xzver.Store(true)
+	server.xzverCutOnce.Store(true)
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "fb-needle", 4, 1, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("cut-stream scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 {
+		t.Fatalf("expected the needle after the cut-stream recovery, got %+v", nzbFiles)
+	}
+	if got := server.xzverCalls.Load(); got < 2 {
+		t.Fatalf("expected the initial request plus at least one recovery request, got %d XZVER calls", got)
+	}
+	if !scan.compressOK.Load() {
+		t.Fatal("compression must survive a recoverable cut stream")
 	}
 }

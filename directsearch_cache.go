@@ -444,55 +444,125 @@ func (ms *cachedScan) fetchBlockOnce(block uint64) error {
 		}
 	}
 
-	var reader *bufio.Reader
-	compressed := false
-	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
-		var err error
-		if ms.compressOK.Load() {
-			reader, err = conn.OverviewReaderCompressed(int(fetchFirst), int(fetchLast))
-			if err == nil {
-				compressed = true
-				return nil
-			}
-			// Any compressed-request failure disables compression for this scan.
-			// A clean NNTP refusal leaves the connection synchronized, so plain
-			// OVER can be retried immediately. A stream-level failure may leave
-			// unread response bytes behind; drop that conn via the caller's error
-			// path and let the retry use an uncompressed request on a fresh conn.
-			ms.compressOK.Store(false)
-			var nntpErr nntp.Error
-			if !errors.As(err, &nntpErr) {
-				return err
-			}
-		}
-		reader, err = conn.OverviewReader(int(fetchFirst), int(fetchLast))
-		return err
-	}); err != nil {
+	lines, err := ms.fetchOverviewLines(conn, int(fetchFirst), int(fetchLast))
+	if err != nil {
 		return err
 	}
-	largeReader := bufio.NewReaderSize(reader, 128*1024)
 
+	// commit staged lines first - publication is best effort afterwards
+	ms.dispatchStaged(lines, false)
+	if cacheable {
+		if err := ms.publishBlock(block, advisoryDate(lines), lines); err != nil {
+			Log.Warn("Failed to publish cache block %d: %v", block, err)
+		}
+	}
+	return nil
+}
+
+// errTransferStopped ends a compressed fetch whose consumer went away; the
+// connection is being dropped either way.
+var errTransferStopped = fmt.Errorf("transfer stopped")
+
+// fetchOverviewLines reads the overview lines of one range on conn, compressed
+// via XZVER while the scan allows it. A server that refuses XZVER switches the
+// scan to uncompressed requests: the refusal leaves the connection
+// synchronized, so the retry happens right away on the same connection. A
+// compressed stream the server cuts without finishing (the 4,096-byte fault)
+// is recovered inside the nntp package: the missing tail is asked for again at
+// a different size. Only a cut the recovery cannot repair surfaces as
+// nntp.ErrStreamCut - a property of that range, so it does not cost the scan
+// its compression.
+func (ms *cachedScan) fetchOverviewLines(conn *nntpPool.NNTPConn, first, last int) ([]string, error) {
+	compressed := ms.compressOK.Load()
+	for {
+		lines, err := ms.transferLines(conn, first, last, compressed)
+		if err == nil {
+			return lines, nil
+		}
+		if !compressed {
+			return lines, err
+		}
+		var nntpErr nntp.Error
+		if errors.As(err, &nntpErr) && len(lines) == 0 && nntpErr.Code != 420 && nntpErr.Code != 423 {
+			// a clean refusal (a server without XZVER) leaves the connection
+			// synchronized, so plain OVER can be retried immediately
+			ms.compressOK.Store(false)
+			compressed = false
+			continue
+		}
+		if !errors.Is(err, nntp.ErrStreamCut) {
+			ms.compressOK.Store(false)
+		}
+		return lines, err
+	}
+}
+
+// transferLines reads the overview lines of one range on conn. The compressed
+// variant streams through CompressedOverviewLines (with cut recovery inside the
+// nntp package), the plain variant through the OVER reader; both deliver their
+// lines into one channel so the watchdog semantics are identical: a line must
+// arrive at least every ms.timeout, or the connection is dropped.
+func (ms *cachedScan) transferLines(conn *nntpPool.NNTPConn, first, last int, compressed bool) ([]string, error) {
 	resultChan := make(chan readResult, 1)
 	done := make(chan struct{})
-	go func(r *bufio.Reader, out chan<- readResult, stop <-chan struct{}) {
-		defer close(out)
-		for {
-			line, err := r.ReadString('\n')
-			ms.bytesRead.Add(uint64(len(line)))
-			ms.activity.Add(1)
-			trimmedLine := strings.TrimSpace(line)
-			select {
-			case <-stop:
-				return
-			case out <- readResult{line: trimmedLine, err: err}:
-			}
-			// terminate on NNTP terminator/empty line so the connection can be reused
-			if err != nil || trimmedLine == "." || trimmedLine == "" {
-				return
-			}
-		}
-	}(largeReader, resultChan, done)
 	defer close(done)
+
+	if compressed {
+		go func(out chan<- readResult, stop <-chan struct{}) {
+			defer close(out)
+			stopped := false
+			err := conn.CompressedOverviewLines(first, last, func(line []byte) error {
+				ms.bytesRead.Add(uint64(len(line)))
+				ms.activity.Add(1)
+				select {
+				case <-stop:
+					stopped = true
+					return errTransferStopped
+				case out <- readResult{line: string(line)}:
+				}
+				return nil
+			})
+			if stopped {
+				return
+			}
+			if err != nil {
+				out <- readResult{err: err}
+			} else {
+				// the compressed reader delivers overview lines only; the
+				// terminator is synthesized so the consumer below treats both
+				// variants the same
+				out <- readResult{line: "."}
+			}
+		}(resultChan, done)
+	} else {
+		var reader *bufio.Reader
+		if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
+			var err error
+			reader, err = conn.OverviewReader(first, last)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		largeReader := bufio.NewReaderSize(reader, 128*1024)
+		go func(r *bufio.Reader, out chan<- readResult, stop <-chan struct{}) {
+			defer close(out)
+			for {
+				line, err := r.ReadString('\n')
+				ms.bytesRead.Add(uint64(len(line)))
+				ms.activity.Add(1)
+				trimmedLine := strings.TrimSpace(line)
+				select {
+				case <-stop:
+					return
+				case out <- readResult{line: trimmedLine, err: err}:
+				}
+				// terminate on NNTP terminator/empty line so the connection can be reused
+				if err != nil || trimmedLine == "." || trimmedLine == "" {
+					return
+				}
+			}
+		}(largeReader, resultChan, done)
+	}
 
 	timer := time.NewTimer(ms.timeout)
 	stopTimer := func() {
@@ -512,19 +582,22 @@ transfer:
 		select {
 		case <-ms.ctx.Done():
 			go ms.releaseChunkConn(conn, resultChan)
-			return ms.ctx.Err()
+			return lines, ms.ctx.Err()
 		case result, ok := <-resultChan:
 			stopTimer()
 			if !ok || result.err != nil {
-				if compressed {
-					ms.compressOK.Store(false)
+				// a clean NNTP refusal (a status response instead of the body)
+				// leaves the connection synchronized and reusable; stream and
+				// transport failures do not
+				var nntpErr nntp.Error
+				if !errors.As(result.err, &nntpErr) {
+					conn.Close()
 				}
-				conn.Close()
 				ms.pool.Put(conn)
 				if !ok {
-					return fmt.Errorf("connection closed while reading overview")
+					return lines, fmt.Errorf("connection closed while reading overview")
 				}
-				return result.err
+				return lines, result.err
 			}
 			if result.line == "." || result.line == "" {
 				// completed response with valid terminator
@@ -533,22 +606,11 @@ transfer:
 			}
 			lines = append(lines, result.line)
 		case <-timer.C:
-			if compressed {
-				ms.compressOK.Store(false)
-			}
 			go ms.releaseChunkConn(conn, resultChan)
-			return fmt.Errorf("overview reader timeout for range %d-%d", fetchFirst, fetchLast)
+			return lines, fmt.Errorf("overview reader timeout for range %d-%d", first, last)
 		}
 	}
-
-	// commit staged lines first - publication is best effort afterwards
-	ms.dispatchStaged(lines, false)
-	if cacheable {
-		if err := ms.publishBlock(block, advisoryDate(lines), lines); err != nil {
-			Log.Warn("Failed to publish cache block %d: %v", block, err)
-		}
-	}
-	return nil
+	return lines, nil
 }
 
 // getConn retrieves a pooled connection with a bounded wait. The pool

@@ -27,7 +27,8 @@
 - directsearch: scans now overlap pending date lookups - a group's scan starts once its window is verified and provably the smallest, while lookups still running yield connections to the scanner
 - directsearch: persistent per-server/group date-point cache for the fast scanner (`date_cache`, `date_cache_path`, `date_cache_size` in section DIRECTSEARCH, on by default); cached points seed probe placement, are re-verified on the server, and groups whose article numbering was reset are detected automatically
 - directsearch: narrowing lookups for later groups after an incomplete post now run in the background instead of blocking the scan
-
+- nntp: recover compressed answers the server cuts without finishing the stream (the 4,096-byte fault documented by nzblnk-turbo): every compressed request is followed by a pipelined DATE whose answer ends the stream early when cut - the missing tail is then asked for again at a different size, or the range is halved, instead of stalling and disabling compression for the rest of the scan
+- nntpPool: a connection refused by closing before the greeting is retried once a minute instead of every conn_wait_time - the provider answering that way blocks the account for a while, and immediate redials make the block longer (nzblnk-turbo)
 #### v0.4.1
 
 #### v0.4.0

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/zlib"
+	"errors"
+	"fmt"
 	"hash"
 	"hash/adler32"
 	"hash/crc32"
@@ -29,14 +31,49 @@ const (
 // The returned reader yields the decompressed body - including the terminating
 // "." line - so the contract matches the uncompressed variant exactly.
 func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
-	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
+	if err := c.writeRangedCompressed(fmt.Sprintf("XZVER %d-%d", begin, end)); err != nil {
 		return nil, err
+	}
+	code, status, err := c.readStatus()
+	if err != nil {
+		return nil, err
+	}
+	if code != 224 {
+		// the DATE answer still has to be read: the server answered it even
+		// though the request itself was refused
+		if serr := c.consumeSentinel(); serr != nil {
+			return nil, serr
+		}
+		return nil, Error{code, status}
 	}
 	reader, err := newCompressedOverviewReader(c, c.r)
 	if err != nil {
 		return nil, err
 	}
 	return bufio.NewReaderSize(reader, 128*1024), nil
+}
+
+// writeRangedCompressed writes one compressed-variant request (XZVER) followed
+// by DATE: the answer of the DATE ends a stream the server cut, so the cut is
+// recognised at once instead of after a stall timeout (see fence.go). Unlike
+// writeRanged the DATE is unconditional: XZVER answers are compressed by
+// definition, independent of XFEATURE negotiation.
+func (c *Conn) writeRangedCompressed(cmdline string) error {
+	if c.isClosed() {
+		return ProtocolError("connection closed")
+	}
+	if c.br != nil {
+		if err := c.br.discard(); err != nil {
+			return err
+		}
+		c.br = nil
+	}
+	if strings.ContainsAny(cmdline, "\r\n\x00") {
+		word, _, _ := strings.Cut(cmdline, " ")
+		return fmt.Errorf("%w (%.20q)", ErrBadCommand, word)
+	}
+	_, err := io.WriteString(c.conn, cmdline+"\r\nDATE\r\n")
+	return err
 }
 
 // compressedOverviewReader converts the supported XZVER wire dialects into
@@ -55,6 +92,8 @@ type compressedOverviewReader struct {
 	pending   []byte
 	finished  bool
 	sum       hash.Hash32 // adler32 of the payload, binary zlib format only
+	guard     *guard      // the cut-stream fence, binary zlib format only
+	sentinel  bool        // the DATE answer was consumed
 }
 
 func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOverviewReader, error) {
@@ -74,11 +113,17 @@ func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOve
 		return stream, nil
 	}
 
-	zr, err := zlib.NewReader(wire)
+	// the guard feeds the stream to the decompressor byte by byte - flate then
+	// reads no further than its stream, so the next answer stays in the wire -
+	// and stops where the pipelined DATE answer begins if the server cut the
+	// stream (the 4,096-byte fault hits XZVER as it hits XFEATURE)
+	g := &guard{r: wire}
+	zr, err := zlib.NewReader(g)
 	if err != nil {
 		return nil, err
 	}
 	stream := newCompressedOverviewStream(conn, wire, xzverFormatBinaryZlib, zr)
+	stream.guard = g
 	// The yEnc dialect is delimited by its framing, but the binary zlib stream
 	// ends with an Adler-32 checksum - and a server may send that checksum
 	// twice (see Conn.lastSum). Tee the payload so the copy can be told apart
@@ -123,6 +168,9 @@ func (r *compressedOverviewReader) Read(p []byte) (int, error) {
 
 func (r *compressedOverviewReader) nextLine() error {
 	line, err := r.lines.ReadString('\n')
+	if r.cutByServer() {
+		return r.finishCut()
+	}
 	if len(line) > 0 {
 		if err != nil {
 			if err == io.EOF && !strings.HasSuffix(line, "\n") {
@@ -139,11 +187,17 @@ func (r *compressedOverviewReader) nextLine() error {
 
 		if isNNTPDotLine(line) {
 			if err := r.finishEmbeddedTerminator(); err != nil {
+				if r.cutByServer() {
+					return r.finishCut()
+				}
+				return err
+			}
+			r.storeSum()
+			if err := r.consumeSentinel(); err != nil {
 				return err
 			}
 			r.pending = []byte(".\r\n")
 			r.finished = true
-			r.storeSum()
 			return nil
 		}
 		r.pending = []byte(line)
@@ -154,15 +208,57 @@ func (r *compressedOverviewReader) nextLine() error {
 		return nil
 	}
 	if err != io.EOF {
+		if r.cutByServer() {
+			return r.finishCut()
+		}
 		return err
 	}
 	if err := r.finishCompressedPayload(); err != nil {
+		if r.cutByServer() {
+			return r.finishCut()
+		}
+		return err
+	}
+	r.storeSum()
+	if err := r.consumeSentinel(); err != nil {
 		return err
 	}
 	r.pending = []byte(".\r\n")
 	r.finished = true
-	r.storeSum()
 	return nil
+}
+
+// cutByServer reports whether the guard stopped the compressed stream at the
+// pipelined DATE answer: the server ended the answer without finishing the
+// stream (the 4,096-byte fault).
+func (r *compressedOverviewReader) cutByServer() bool {
+	return r.guard != nil && r.guard.hit
+}
+
+// finishCut completes a cut answer: the DATE status line the guard stopped at
+// is read, so the connection stays synchronized. The lines decompressed before
+// the cut were delivered already; the partial one is dropped. errTruncated
+// tells the caller to ask for the missing tail again at a different size.
+func (r *compressedOverviewReader) finishCut() error {
+	r.finished = true
+	if err := r.consumeSentinel(); err != nil {
+		return err
+	}
+	return errTruncated
+}
+
+// consumeSentinel reads the answer of the DATE pipelined after the XZVER
+// request. The guard's handed-out bytes leave the wire first: they still sit
+// ahead of the status line there.
+func (r *compressedOverviewReader) consumeSentinel() error {
+	if r.sentinel || r.conn == nil {
+		return nil
+	}
+	r.sentinel = true
+	if r.guard != nil {
+		r.guard.sync()
+	}
+	return r.conn.consumeSentinel()
 }
 
 func isNNTPDotLine(line string) bool {
@@ -195,6 +291,9 @@ func (r *compressedOverviewReader) finishCompressedPayload() error {
 		return err
 	}
 	if r.format == xzverFormatBinaryZlib {
+		if r.guard != nil {
+			r.guard.sync()
+		}
 		return consumeNNTPDotLine(r.wire)
 	}
 	return nil
@@ -445,4 +544,71 @@ func decodeYEncLine(line []byte) ([]byte, error) {
 		decoded = append(decoded, c-42)
 	}
 	return decoded, nil
+}
+
+// CompressedOverviewLines streams the overview lines of articles first..last to
+// fn via XZVER, raw (tab separated), in ascending order and exactly once per
+// article - the same contract as OverviewLines, compressed. A compressed answer
+// the server never finishes (the 4,096-byte fault, see fence.go) is recovered
+// transparently: the missing tail is asked for again at a different size, or
+// the range is halved when nothing arrived at all.
+func (c *Conn) CompressedOverviewLines(first, last int, fn func(line []byte) error) error {
+	if first > last {
+		return nil
+	}
+	todo := []span{{first, last}}
+	recoveries := 0
+	for len(todo) > 0 {
+		s := todo[0]
+		todo = todo[1:]
+		seen := s.a - 1
+		err := c.compressedOverviewLinesOnce(s.a, s.b, func(line []byte) error {
+			n, ok := leadingNumber(line)
+			if !ok || n <= seen || n > s.b {
+				return nil // not ours, out of order or already delivered
+			}
+			seen = n
+			return fn(line)
+		})
+		if !errors.Is(err, errTruncated) {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if recoveries++; recoveries > maxRecoveries {
+			return fmt.Errorf("%w: %d times in XZVER %d-%d", ErrStreamCut, recoveries, first, last)
+		}
+		spans, ok := recoverSpans(s, seen)
+		if !ok {
+			return fmt.Errorf("%w: XZVER %d", ErrStreamCut, s.a)
+		}
+		todo = append(spans, todo...)
+	}
+	return nil
+}
+
+// compressedOverviewLinesOnce reads the overview lines of one range in a single
+// XZVER request through the streaming reader API.
+func (c *Conn) compressedOverviewLinesOnce(first, last int, fn func(line []byte) error) error {
+	reader, err := c.OverviewReaderCompressed(first, last)
+	if err != nil {
+		return err
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "." {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if trimmed == "" {
+			continue
+		}
+		if cbErr := fn([]byte(trimmed)); cbErr != nil {
+			return cbErr
+		}
+	}
 }

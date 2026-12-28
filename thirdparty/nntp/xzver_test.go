@@ -133,7 +133,7 @@ func TestOverviewReaderCompressedWireFormats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := append(tt.response(t), xzverTestDateResponse...)
+			response := append(tt.response(t), xzverTestDateResponse+xzverTestDateResponse...)
 			conn, commands := xzverTestConn(t, response)
 			got, err := readXZVEROverview(t, conn)
 			if err != nil {
@@ -174,7 +174,7 @@ func TestOverviewReaderCompressedEmptyResponse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := append(tt.response(t), xzverTestDateResponse...)
+			response := append(tt.response(t), xzverTestDateResponse+xzverTestDateResponse...)
 			conn, _ := xzverTestConn(t, response)
 			got, err := readXZVEROverview(t, conn)
 			if err != nil {
@@ -197,7 +197,7 @@ func TestOverviewReaderCompressedYEncRawDeflateZlibLookingPrefix(t *testing.T) {
 	payload := []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n")
 	compressed := append([]byte{0x08, 0x1d, 0x00, 0xe2, 0xff}, payload...)
 	compressed = append(compressed, 0x01, 0x00, 0x00, 0xff, 0xff)
-	response := append(yencResponse(compressed, crc32.ChecksumIEEE(compressed)), xzverTestDateResponse...)
+	response := append(yencResponse(compressed, crc32.ChecksumIEEE(compressed)), xzverTestDateResponse+xzverTestDateResponse...)
 	conn, _ := xzverTestConn(t, response)
 	got, err := readXZVEROverview(t, conn)
 	if err != nil {
@@ -215,7 +215,7 @@ func TestOverviewReaderCompressedFinalLineWithoutCRLF(t *testing.T) {
 	payload := "1\ttest subject one\tposter@example.org\t22 Dec 2026 12:00:00 +0000\t<1@example.org>\t\t123\t10\r\n" +
 		"2\ttest subject two\tposter@example.org\t22 Dec 2026 12:01:00 +0000\t<2@example.org>\t\t456\t20"
 	compressed := deflateForTest(t, []byte(payload))
-	response := append(yencResponse(compressed, crc32.ChecksumIEEE(compressed)), xzverTestDateResponse...)
+	response := append(yencResponse(compressed, crc32.ChecksumIEEE(compressed)), xzverTestDateResponse+xzverTestDateResponse...)
 	conn, _ := xzverTestConn(t, response)
 	got, err := readXZVEROverview(t, conn)
 	if err != nil {
@@ -321,7 +321,7 @@ func TestOverviewReaderCompressedYEncMultiBlock(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := append(yencMultiBlockResponse(t, tt.blocks), xzverTestDateResponse...)
+			response := append(yencMultiBlockResponse(t, tt.blocks), xzverTestDateResponse+xzverTestDateResponse...)
 			conn, _ := xzverTestConn(t, response)
 			got, err := readXZVEROverview(t, conn)
 			if err != nil {
@@ -372,7 +372,7 @@ func TestXzverRepeatedChecksumDropped(t *testing.T) {
 
 	response := append([]byte("224 compressed data follows\r\n"), compressed...)
 	response = append(response, adler32Of(t, payload+".\r\n")...)
-	response = append(response, xzverTestDateResponse...)
+	response = append(response, xzverTestDateResponse+xzverTestDateResponse...)
 
 	conn, _ := xzverTestConn(t, response)
 	got, err := readXZVEROverview(t, conn)
@@ -382,9 +382,9 @@ func TestXzverRepeatedChecksumDropped(t *testing.T) {
 	if want := payload + ".\r\n"; got != want {
 		t.Fatalf("wrong overview data\ngot:  %q\nwant: %q", got, want)
 	}
-	if conn.lastSum == nil {
-		t.Fatal("checksum of the finished stream was not recorded")
-	}
+	// the checksum copy stands before the pipelined DATE answer and is
+	// dropped while it is read, so conn.lastSum is already consumed here:
+	// the synchronization check below is what verifies the drop
 	if _, err := conn.Date(); err != nil {
 		t.Fatalf("connection broken by repeated checksum: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestXzverNoChecksumDroppedWithoutRepeat(t *testing.T) {
 	compressed := zlibForTest(t, []byte(payload+".\r\n"))
 
 	response := append([]byte("224 compressed data follows\r\n"), compressed...)
-	response = append(response, xzverTestDateResponse...)
+	response = append(response, xzverTestDateResponse+xzverTestDateResponse...)
 
 	conn, _ := xzverTestConn(t, response)
 	if _, err := readXZVEROverview(t, conn); err != nil {
