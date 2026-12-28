@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sort"
 	"strings"
@@ -44,7 +45,9 @@ type FastScanOptions struct {
 	// HedgeAfter: a chunk outstanding longer than this is requested again, before any new
 	// chunk (default 4 s).
 	HedgeAfter time.Duration
-	// ChunkSize: articles per XHDR request for every chunk (default 5000).
+	// ChunkSize: articles per XHDR request for every chunk (default 2500: most of a
+	// request's time is the server's and nearly fixed, but a smaller chunk ends a straggler
+	// sooner; nzblnk-turbo's simulation of real cases, 2026-12: worst case 22.9 -> 11.9 s).
 	ChunkSize uint
 	// Two lanes (when ChunkSize is 0 and InnerChunk or OuterChunk is set): chunks within
 	// InnerRadius articles of the center have InnerChunk articles, the rest OuterChunk (both
@@ -79,9 +82,19 @@ type FastScanOptions struct {
 	// complete, phase). It runs under the scanner's lock: keep it short.
 	OnStatus func(FastScanStatus)
 	// StallTimeout: a chunk whose copies all hang this long after the last copy was sent is
-	// aborted and given up (a warning reports it); a probe is aborted after this time
-	// (default 20 s).
+	// aborted (dead) and given up after the retries; a probe is aborted after this time
+	// (default 8 s; it grows to 3x the 90th percentile of the chunk times on a slow server).
+	// A range the server never answers cost 60 s with 20 s (nzblnk-turbo, 2026-12).
 	StallTimeout time.Duration
+	// Also (0 = none): a second start, scanned outward at the same pace in time as Center
+	// (e.g. a link with a day only: 16:00 and 06:00). Points are dates of articles in the
+	// range (from the date lookup) to convert positions to times; without them the
+	// distance in articles is used. Probing stays around Center.
+	Also   uint
+	Points []DatePoint
+	// Skip: articles not to read (a range read completely before the window was widened);
+	// chunks entirely inside are left out.
+	Skip [2]uint
 	// SubjectSink, if set, receives every subject the scan reads (from several goroutines;
 	// hedged chunks may deliver an article twice). For analysis only.
 	SubjectSink func(num uint, subject []byte)
@@ -94,6 +107,12 @@ type FastScanOptions struct {
 	// (default 1 minute).
 	OutageTimeout time.Duration
 }
+
+// defaultChunk and defaultStall: see ChunkSize and StallTimeout.
+const (
+	defaultChunk = 2500
+	defaultStall = 8 * time.Second
+)
 
 // outage pauses: the first wait and the longest one between attempts.
 const (
@@ -270,16 +289,16 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		opts.InnerChunk, opts.OuterChunk = opts.ChunkSize, opts.ChunkSize
 	}
 	if opts.InnerChunk == 0 {
-		opts.InnerChunk = 5000
+		opts.InnerChunk = defaultChunk
 	}
 	if opts.OuterChunk == 0 {
-		opts.OuterChunk = 5000
+		opts.OuterChunk = defaultChunk
 	}
 	if opts.InnerRadius == 0 {
 		opts.InnerRadius = opts.InnerChunk * uint(max(1, int(ds.config.Connections))*opts.Depth)
 	}
 	if opts.StallTimeout <= 0 {
-		opts.StallTimeout = 20 * time.Second
+		opts.StallTimeout = defaultStall
 	}
 	if opts.OutageTimeout <= 0 {
 		opts.OutageTimeout = time.Minute
@@ -363,8 +382,29 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 
 func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner, first, last uint, opts FastScanOptions, stats *FastScanStats) (map[uint]struct{}, error) {
 	chunks := laneChunks(first, last, opts)
+	if s := opts.Skip; s[1] >= s[0] && s[1] > 0 { // read before the window was widened
+		kept := chunks[:0]
+		for _, c := range chunks {
+			if c.first < s[0] || c.last > s[1] {
+				kept = append(kept, c)
+			}
+		}
+		chunks = kept
+	}
 	if opts.Center == 0 {
 		sort.Slice(chunks, func(i, j int) bool { return chunks[i].first > chunks[j].first })
+	} else if opts.Also > 0 && opts.Also != opts.Center {
+		// two starts at the same pace in time: by the distance in time to the nearer one
+		pos := func(n uint) float64 { return float64(n) }
+		if pts := sortedPoints(opts.Points); len(pts) >= 2 {
+			pos = func(n uint) float64 { return dateAt(pts, n) }
+		}
+		pc, pa := pos(opts.Center), pos(opts.Also)
+		rank := func(c *fastChunk) float64 {
+			m := pos(chunkMid(c))
+			return math.Min(math.Abs(m-pc), math.Abs(m-pa))
+		}
+		sort.SliceStable(chunks, func(i, j int) bool { return rank(chunks[i]) < rank(chunks[j]) })
 	} else {
 		dist := func(c *fastChunk) uint {
 			mid := c.first + (c.last-c.first)/2
@@ -401,9 +441,11 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 		pause       time.Duration
 		pauseUntil  time.Time
 		probeRetry  []uint              // probes lost in an outage, sent again
+		deadAfter   = opts.StallTimeout // grows with the chunk times of a slow server
+		chunkTimes  []time.Duration
 		pending     []func(alive bool) // failures waiting for the liveness check
-		checking    bool                // a liveness check is running
-		doneAt      uint                // first article of a chunk read successfully (for the check)
+		checking    bool               // a liveness check is running
+		doneAt      uint               // first article of a chunk read successfully (for the check)
 	)
 	recovered := func() { // caller holds mu
 		if !outageSince.IsZero() {
@@ -548,7 +590,7 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 			// copies would stall the whole scan
 			// (only copies actually waiting on a connection count: one still waiting for a
 			// free connection from the pool is not hanging on the server)
-			if now.Sub(last) > opts.StallTimeout && !x.stalled && len(x.conns) == x.copies {
+			if now.Sub(last) > deadAfter && !x.stalled && len(x.conns) == x.copies {
 				x.stalled = true
 				x.stalledCopies = len(x.conns)
 				ds.log(fmt.Sprintf("Fast scan: articles %d-%d hang on %d connections for %s - aborting them", x.first, x.last, x.copies, now.Sub(last).Round(time.Second)))
@@ -799,6 +841,14 @@ func (ds *DirectSearch) fastScanSubjects(ctx context.Context, ms *messageScanner
 					}
 					c.done = true
 					doneN++
+					// a slow server: no chunk counts as dead before 3x the 90th percentile of
+					// the chunk times (checked at 16, 32, 64 ... chunks)
+					chunkTimes = append(chunkTimes, time.Since(c.started))
+					if n := len(chunkTimes); n >= 16 && n&(n-1) == 0 {
+						ts := append([]time.Duration(nil), chunkTimes...)
+						sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+						deadAfter = max(opts.StallTimeout, 3*ts[n*9/10])
+					}
 					p := parts[i]
 					stats.ChunksScanned++
 					stats.SubjectsRead += p.lines
@@ -1350,6 +1400,41 @@ func laneChunks(first, last uint, opts FastScanOptions) []*fastChunk {
 }
 
 func chunkMid(c *fastChunk) uint { return c.first + (c.last-c.first)/2 }
+
+// sortedPoints: the dated points in article order, without points whose date runs
+// backwards (a single odd date must not turn the ranking around).
+func sortedPoints(points []DatePoint) []DatePoint {
+	var pts []DatePoint
+	for _, p := range points {
+		if !p.Date.IsZero() {
+			pts = append(pts, p)
+		}
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i].Article < pts[j].Article })
+	out := pts[:0]
+	for _, p := range pts {
+		if len(out) == 0 || p.Date.After(out[len(out)-1].Date) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// dateAt: the time of article n (Unix seconds) interpolated between the points (sorted,
+// at least two); outside them extrapolated from the nearest pair.
+func dateAt(pts []DatePoint, n uint) float64 {
+	i := sort.Search(len(pts), func(i int) bool { return pts[i].Article >= n })
+	switch {
+	case i == 0:
+		i = 1
+	case i == len(pts):
+		i = len(pts) - 1
+	}
+	lo, hi := pts[i-1], pts[i]
+	f := (float64(n) - float64(lo.Article)) / (float64(hi.Article) - float64(lo.Article))
+	t0, t1 := float64(lo.Date.UnixNano())/1e9, float64(hi.Date.UnixNano())/1e9
+	return t0 + f*(t1-t0)
+}
 
 func absDiff(a, b uint) uint {
 	if a > b {

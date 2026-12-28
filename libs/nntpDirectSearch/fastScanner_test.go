@@ -727,3 +727,62 @@ func fastSearchPlain(t *testing.T, plain bool) {
 		t.Fatal("no answer compressed although the server supports it: the test proves nothing")
 	}
 }
+
+// a second start (Also) near the post finds it long before the scan from a far center
+// would get there; both fronts move at the same pace in time
+func TestFastScanAlso(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	pts := []DatePoint{{1, f.date(1)}, {100000, f.date(100000)}, {uint(f.total), f.date(f.total)}}
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 180000, Also: 72000, Points: pts, StopWhenComplete: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 1 || len(nzbs[0].Files) != 3 {
+		t.Fatalf("want 1 nzb with 3 files, got %d nzbs", len(nzbs))
+	}
+	// from 180,000 alone the scan reads ~2 x 110,000 articles before it reaches the post
+	if a := f.xhdrArts.Load(); a > 80000 {
+		t.Fatalf("read %d articles via XHDR: the second start did not help", a)
+	}
+}
+
+// Skip: a range read completely before (the window was widened) is not read again
+func TestFastScanSkip(t *testing.T) {
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	var stats FastScanStats
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, Skip: [2]uint{60001, 90000}, ChunkSize: 5000, Stats: func(s FastScanStats) { stats = s },
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzbs) != 0 {
+		t.Fatalf("the post lies in the skipped range, got %d nzbs", len(nzbs))
+	}
+	if stats.SubjectsRead != uint64(f.total-30000) {
+		t.Fatalf("read %d subjects, want %d", stats.SubjectsRead, f.total-30000)
+	}
+}
+
+func TestDateAt(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	pts := sortedPoints([]DatePoint{{300, t0.Add(3 * time.Hour)}, {100, t0.Add(time.Hour)}, {200, t0.Add(30 * time.Minute)}, {0, time.Time{}}})
+	if len(pts) != 2 || pts[0].Article != 100 || pts[1].Article != 300 {
+		t.Fatalf("sortedPoints: %+v (a date running backwards must be dropped)", pts)
+	}
+	at := func(n uint) time.Duration { return time.Duration(dateAt(pts, n)*1e9) - time.Duration(t0.UnixNano()) }
+	if d := at(200); d != 2*time.Hour {
+		t.Fatalf("between: %v", d)
+	}
+	if d := at(400); d != 4*time.Hour {
+		t.Fatalf("after the last point: %v", d)
+	}
+}

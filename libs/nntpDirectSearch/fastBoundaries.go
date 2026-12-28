@@ -96,6 +96,10 @@ type groupScope struct {
 
 // BoundaryHooks are optional callbacks of FastBoundariesInGroupWith.
 type BoundaryHooks struct {
+	// Points, if set, gets the dated articles the lookup relied on (checked, consistent with
+	// their neighbours) once it succeeded: enough to place a further start or to convert
+	// positions to times without another lookup.
+	Points func([]DatePoint)
 	// Window gets bounds of the span from the first target to the second as they narrow:
 	// at least min and at most max articles.
 	Window func(min, max uint)
@@ -106,11 +110,16 @@ type BoundaryHooks struct {
 
 // FastBoundaries finds the article brackets for all targets in the current group.
 func (ds *DirectSearch) FastBoundaries(targets []time.Time, tolerance time.Duration, iterationFunc func()) ([]FastBoundary, error) {
+	return ds.FastBoundariesWith(targets, tolerance, iterationFunc, BoundaryHooks{})
+}
+
+// FastBoundariesWith is FastBoundaries with hooks.
+func (ds *DirectSearch) FastBoundariesWith(targets []time.Time, tolerance time.Duration, iterationFunc func(), hooks BoundaryHooks) ([]FastBoundary, error) {
 	if ds.group == "" {
 		return nil, ErrNoGroupSelected
 	}
 	sc := groupScope{ds.group, ds.groupFirstArticle, ds.groupLastArticle}
-	return ds.fastBoundaries(sc, targets, tolerance, int(ds.config.Connections), iterationFunc, BoundaryHooks{})
+	return ds.fastBoundaries(sc, targets, tolerance, int(ds.config.Connections), iterationFunc, hooks)
 }
 
 // FastBoundariesInGroup is FastBoundaries for any group without selecting it: safe to run
@@ -294,8 +303,14 @@ func (d *dateSearch) run(ctx context.Context) ([]FastBoundary, error) {
 		}
 		return nil, ErrNoDates
 	}
-	if cache != nil {
-		cache.Add(d.sc.name, d.consistent())
+	if cache != nil || d.hooks.Points != nil {
+		pts := d.consistent()
+		if cache != nil {
+			cache.Add(d.sc.name, pts)
+		}
+		if d.hooks.Points != nil {
+			d.hooks.Points(pts)
+		}
 	}
 	out := make([]FastBoundary, len(d.targets))
 	for i, t := range d.targets {
