@@ -67,6 +67,31 @@ category = ""
 addpaused = false
 # Add compression on upload, either "none" or "zip"
 compression = "none"
+# Timeout in seconds for the connection (default = 30)
+timeout = 30
+# Path to a sabnzbd.ini file to import settings from; all enabled servers
+# (in priority order, used as fallbacks by the direct search) and the API
+# key/host settings are read from it (default = "", disabled)
+ini = ""
+# Use the usenet server credentials from sabnzbd.ini for the direct search
+# (only fills values that are not configured in DIRECTSEARCH, default = true)
+use_server_credentials = true
+
+[SERVE]
+# Listen address for the web service started with --serve
+# Use a loopback address unless the service shares a protected network
+# namespace with its target (default = "127.0.0.1:8085")
+listen = "127.0.0.1:8085"
+# Optional static access token; when set it must be sent as bearer token or
+# entered on the login page (default = "")
+token = ""
+# Reuse the SABnzbd web interface authentication: when SABnzbd has a login
+# page, the service shows a login form and verifies credentials against
+# SABnzbd (default = true)
+sabnzbd_auth = true
+# Pause the SABnzbd queue while a direct search is running so the shared
+# usenet connection limit is not exceeded (default = true)
+sabnzbd_pause = true
 
 [NZBGET]
 # NZBGet Host
@@ -87,6 +112,8 @@ basepath = ""
 category = ""
 # Add the nzb paused to the queue
 addpaused = false
+# Timeout in seconds for the connection (default = 30)
+timeout = 30
 
 [SYNOLOGYDLS]
 # Downloadstation Host
@@ -103,6 +130,8 @@ user = ""
 pass = ""
 # Basepath
 basepath = ""
+# Timeout in seconds for the connection (default = 30)
+timeout = 30
 
 [NZBCheck]
 # Don't skip failed nzb
@@ -135,6 +164,25 @@ binsearch = 3
 easynews = 4
 # Enable nzb direct search (settings for the nzb direct search required)
 directsearch = 5
+# Additional indexers supporting the Newznab API can be enabled here by
+# using the name defined in the NEWZNAB section below, e.g.:
+# drunkenslug = 6
+
+# Settings for Newznab compatible indexers (host,apikey - one per line)
+# Most modern indexers provide a Newznab API (e.g. DrunkenSlug, NZBGeek,
+# NZBPlanet, abNZB, altHUB, Usenet Crawler); register an account there and
+# copy the API key from your profile
+# [NEWZNAB]
+# drunkenslug = "https://api.drunkenslug.com,YOUR_API_KEY"
+# nzbgeek = "https://api.nzbgeek.info,YOUR_API_KEY"
+
+# Settings for NZBKing
+# Create a free account through the sign-in page on nzbking.com
+[NZBKING]
+# Your NZBKing username
+username = ""
+# Your NZBKing password
+password = ""
 
 # Settings for the Easynews search
 [EASYNEWS]
@@ -163,6 +211,8 @@ host = "news-eu.newshosting.com"
 port = 119
 # Use SSL
 ssl = false
+# skip SSL security checks (e.g. for self signed certificates)
+skip_check = true
 # Your usenet account username
 username = ""
 # Your usenet account password
@@ -191,5 +241,50 @@ show_counter = true
 # Only allow one instance of the direct search to run at the same time
 # (prevents too many connection errors if more than one search is started at the same time)
 one_instance_only = true
+# Step size of the boundaries scanner for finding the first and last message (default = 500)
+boundaries_scanner_step = 500
+# Tolerance in seconds for the boundaries scanner to consider a date close enough to the target (default = 30)
+boundaries_scanner_tolerance = 30
+# Use the fast subject-first direct search: locate the search window by date,
+# scan article subjects outward from the NZBLNK date, and fetch full overview
+# data only for matching articles (default = false; false keeps the classic
+# overview scanner)
+fast_scan = false
+# Stop the fast scan in a group once the matched subjects form a complete post
+# (default = true, only used with fast_scan = true)
+stop_when_complete = true
+# Request NNTP data compressed when supported. With fast_scan this uses
+# XFEATURE COMPRESS GZIP; with the cached overview scanner this uses XZVER
+# (default = true, automatically falls back if unsupported)
+compression = true
+# Cache downloaded message overviews locally and serve already scanned message ranges
+# from the cache instead of the usenet server (default = false)
+cache = false
+# Path of the overview cache directory (default = system cache dir, e.g. ~/.cache/nzb-monkey-go)
+cache_path = ""
+# Maximum size of the overview cache in MB (default = 500); oldest entries are removed first
+# (applies to the local backend only)
+cache_size = 500
+# Cache backend: "local" (default) or "s3" for S3-compatible object storage
+cache_backend = "local"
+# Hours after publication when a cached block expires and is re-fetched
+# (default = 0 = never expire)
+cache_ttl = 0
+# S3 endpoint override for S3-compatible storage (e.g. garage, seaweedfs);
+# empty means the AWS default endpoint for the region
+cache_s3_endpoint = ""
+# S3 region (default = us-east-1; garage often uses "garage")
+cache_s3_region = "us-east-1"
+# S3 bucket for the cache (required for cache_backend = "s3")
+cache_s3_bucket = ""
+# Key prefix inside the bucket (default = nzb-monkey-go)
+cache_s3_prefix = "nzb-monkey-go"
+# S3 credentials - note they are stored in plaintext here; prefer bucket
+# policies restricted to this bucket
+cache_s3_access_key = ""
+cache_s3_secret_key = ""
+# Use path-style bucket addressing (required for garage/seaweedfs and most
+# S3-compatible storage; AWS S3 also accepts it)
+cache_s3_path_style = true
 `, "\n")
 }

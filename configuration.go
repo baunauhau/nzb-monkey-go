@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"maps"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +44,15 @@ type SABnzbd struct {
 	Addpaused         bool   `ini:"addpaused"`
 	Compression       string `ini:"compression"`
 	Timeout           int    `ini:"timeout"`
+	Ini               string `ini:"ini"`
+	UseServerCreds    bool   `ini:"use_server_credentials"`
+}
+
+type Serve struct {
+	Listen       string `ini:"listen"`
+	Token        string `ini:"token"`
+	SabnzbdAuth  bool   `ini:"sabnzbd_auth"`
+	SabnzbdPause bool   `ini:"sabnzbd_pause"`
 }
 
 type NZBGet struct {
@@ -113,6 +125,38 @@ type DirectSearch struct {
 	OneInstanceOnly            bool   `ini:"one_instance_only"`
 	BoundariesScannerStep      int    `ini:"boundaries_scanner_step"`
 	BoundariesScannerTolerance int    `ini:"boundaries_scanner_tolerance"`
+	FastScan                   bool   `ini:"fast_scan"`
+	StopWhenComplete           bool   `ini:"stop_when_complete"`
+	Compression                bool   `ini:"compression"`
+	Cache                      bool   `ini:"cache"`
+	CachePath                  string `ini:"cache_path"`
+	CacheSize                  int    `ini:"cache_size"`
+	CacheBackend               string `ini:"cache_backend"`
+	CacheTTL                   int    `ini:"cache_ttl"`
+	CacheS3Endpoint            string `ini:"cache_s3_endpoint"`
+	CacheS3Region              string `ini:"cache_s3_region"`
+	CacheS3Bucket              string `ini:"cache_s3_bucket"`
+	CacheS3Prefix              string `ini:"cache_s3_prefix"`
+	CacheS3AccessKey           string `ini:"cache_s3_access_key"`
+	CacheS3SecretKey           string `ini:"cache_s3_secret_key"`
+	CacheS3PathStyle           bool   `ini:"cache_s3_path_style"`
+	// Servers lists additional usenet servers in fallback order. It is
+	// populated by the sabnzbd.ini import (all enabled servers by priority)
+	// and cannot be configured directly; without it the flat fields above
+	// form the single server entry.
+	Servers []UsenetServer `ini:"-"`
+}
+
+// UsenetServer describes one NNTP server used by the direct search.
+type UsenetServer struct {
+	Name        string
+	Host        string
+	Port        int
+	SSL         bool
+	SkipCheck   bool
+	Username    string
+	Password    string
+	Connections int
 }
 
 // configuration structure
@@ -128,11 +172,13 @@ type Configuration struct {
 	Easynews      Easynews           `ini:"EASYNEWS"`
 	Nzbking       NZBKing            `ini:"NZBKING"`
 	Directsearch  DirectSearch       `ini:"DIRECTSEARCH"`
+	Serve         Serve              `ini:"SERVE"`
 }
 
 // global configuration variable
 var (
-	conf Configuration
+	conf           Configuration
+	newznabEngines SearchEngines
 )
 
 func loadConfig() {
@@ -153,6 +199,29 @@ func loadConfig() {
 			OneInstanceOnly:            true, // Default must stay aligned with the generated config's one_instance_only value.
 			BoundariesScannerStep:      500,
 			BoundariesScannerTolerance: 30,
+			FastScan:                   false,
+			StopWhenComplete:           true,
+			Compression:                true,
+			Cache:                      false,
+			CachePath:                  "",
+			CacheSize:                  500,
+			CacheBackend:               "local",
+			CacheTTL:                   0,
+			CacheS3Endpoint:            "",
+			CacheS3Region:              "us-east-1",
+			CacheS3Bucket:              "",
+			CacheS3Prefix:              "nzb-monkey-go",
+			CacheS3AccessKey:           "",
+			CacheS3SecretKey:           "",
+			CacheS3PathStyle:           true,
+		},
+		Sabnzbd: SABnzbd{
+			UseServerCreds: true,
+		},
+		Serve: Serve{
+			Listen:       "127.0.0.1:8085",
+			SabnzbdAuth:  true,
+			SabnzbdPause: true,
 		},
 	}
 
@@ -170,6 +239,14 @@ func loadConfig() {
 		Log.Error("Unable to parse configuration file: %s", err.Error())
 		exit(1)
 	}
+	resetNZBKingSession()
+
+	// fill unset fields from the sabnzbd.ini if configured
+	if conf.Sabnzbd.Ini != "" {
+		if err := importSabnzbdIni(&conf, conf.Sabnzbd.Ini); err != nil {
+			Log.Warn("Failed to import sabnzbd.ini: %s", err.Error())
+		}
+	}
 
 	// load categories
 	if cfg.HasSection("CATEGORIZER") {
@@ -184,6 +261,38 @@ func loadConfig() {
 	// load searchengines
 	searchengines := make(map[string]int)
 	if cfg.HasSection("SEARCHENGINES") {
+		// register newznab engines from the NEWZNAB section first so they
+		// resolve like builtin engines below; also drop engines registered
+		// by a previous loadConfig run
+		for name := range newznabEngines {
+			delete(searchEngines, name)
+		}
+		newznabEngines = make(SearchEngines)
+		if cfg.HasSection("NEWZNAB") {
+			for _, key := range cfg.Section("NEWZNAB").Keys() {
+				host, apikey, ok := strings.Cut(key.Value(), ",")
+				host = strings.TrimSpace(host)
+				apikey = strings.TrimSpace(apikey)
+				if !ok || host == "" || apikey == "" {
+					Log.Warn("Invalid newznab definition for '%s' - expected 'host,apikey'", key.Name())
+					continue
+				}
+				if _, exists := searchEngines[key.Name()]; exists {
+					Log.Warn("Ignoring newznab definition '%s' because it conflicts with a builtin searchengine", key.Name())
+					continue
+				}
+				if !strings.Contains(host, "://") {
+					host = "https://" + host
+				}
+				newznabEngines[key.Name()] = SearchEngine{
+					name:      "Newznab (" + key.Name() + ")",
+					search:    newznabSearch,
+					apikey:    apikey,
+					searchURL: fmt.Sprintf("%s/api?t=search&q=%%s&apikey=%s", strings.TrimRight(host, "/"), url.QueryEscape(apikey)),
+				}
+			}
+			maps.Copy(searchEngines, newznabEngines)
+		}
 		for _, key := range cfg.Section("SEARCHENGINES").Keys() {
 			if _, ok := searchEngines[key.Name()]; ok {
 				value, err := strconv.Atoi(key.Value())
