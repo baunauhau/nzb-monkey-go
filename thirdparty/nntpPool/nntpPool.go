@@ -371,7 +371,12 @@ func (cp *connectionPool) addConn() {
 			// abort and handle error
 			abort()
 			msg := err.Error()
-			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
+			// A server that closes the connection before its greeting instead of
+			// answering 502 is refusing it as well, but that is only plausible when
+			// the account already holds other connections - with none open it is a
+			// genuine failure.
+			silentRefusal := errors.Is(err, nntp.ErrNoGreeting) && cp.conns > 0
+			busy := silentRefusal || len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
 			if busy {
 				// "too many connections": another client of the account (a download, a second
 				// search) holds them. Not a failure: keep retrying every connWaitTime and work

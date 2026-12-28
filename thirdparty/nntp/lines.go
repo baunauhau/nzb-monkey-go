@@ -21,6 +21,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"fmt"
+	"hash/adler32"
 	"io"
 	"strconv"
 	"strings"
@@ -162,6 +163,7 @@ func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
 
 // readStatus reads one status line (like cmd, without sending anything).
 func (c *Conn) readStatus() (code uint, line string, err error) {
+	c.dropRepeatedSum()
 	line, err = c.r.ReadString('\n')
 	if err != nil {
 		return 0, "", err
@@ -200,12 +202,14 @@ func (c *Conn) readLines(status string, fn func([]byte) error) error {
 	}
 	// Go's decompressors stop exactly at the end of a finished stream, so the next answer
 	// stays in c.r
-	dr := bufio.NewReaderSize(zr, 256*1024)
+	sum := adler32.New() // of the decompressed data, to know a doubled checksum (see Conn.lastSum)
+	dr := bufio.NewReaderSize(io.TeeReader(zr, sum), 256*1024)
 	cbErr := scanBody(dr, fn)
 	if _, err := io.Copy(io.Discard, dr); err != nil { // checksum, end of stream
 		return err
 	}
 	zr.Close()
+	c.lastSum = sum.Sum(nil)
 	return cbErr
 }
 

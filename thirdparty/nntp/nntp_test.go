@@ -7,6 +7,7 @@ package nntp
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -318,3 +319,33 @@ NEWGROUPS 20100301 000000 GMT
 OVER 10-11
 QUIT
 `
+
+// TestNoGreeting: a server that closes the connection before the first byte of
+// its greeting is the silent-refusal case some providers show instead of 502;
+// it must be recognizable as ErrNoGreeting. A greeting that breaks off in the
+// middle is a different failure and must not carry the sentinel.
+func TestNoGreeting(t *testing.T) {
+	t.Run("close before any byte", func(t *testing.T) {
+		server, client := net.Pipe()
+		server.Close() // closed without a single byte
+		_, err := newConn(client)
+		if !errors.Is(err, ErrNoGreeting) {
+			t.Fatalf("want ErrNoGreeting, got %v", err)
+		}
+	})
+
+	t.Run("greeting breaks off mid-line", func(t *testing.T) {
+		server, client := net.Pipe()
+		go func() {
+			fmt.Fprint(server, "200 read")
+			server.Close()
+		}()
+		_, err := newConn(client)
+		if err == nil {
+			t.Fatal("truncated greeting should fail")
+		}
+		if errors.Is(err, ErrNoGreeting) {
+			t.Fatalf("a truncated greeting is not the silent-refusal case: %v", err)
+		}
+	})
+}

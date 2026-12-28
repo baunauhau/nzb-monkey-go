@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"fmt"
+	"hash/adler32"
 	"net"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ import (
 // terminator it accepts XFEATURE COMPRESS GZIP TERMINATOR and then sends every answer as
 // one finished stream (zlib, or gzip when useGzip) that contains the "." line. OVER is
 // rejected with 400 like some providers do; XHDR for article 666 fails with 430.
-func lineServer(srv net.Conn, n int, terminator, useGzip bool, overCalls *int) {
+func lineServer(srv net.Conn, n int, terminator, useGzip bool, overCalls *int, repeatSum ...bool) {
 	r := bufio.NewReader(srv)
 	fmt.Fprint(srv, "200 ready\r\n")
 	compress := false
@@ -70,7 +71,16 @@ func lineServer(srv net.Conn, n int, terminator, useGzip bool, overCalls *int) {
 			w.Write([]byte(body.String()))
 			w.Close()
 			fmt.Fprintf(srv, "%s data follows [COMPRESS=GZIP]\r\n", code)
-			srv.Write(buf.Bytes())
+			out := buf.Bytes()
+			// a server seen in the wild appends a copy of the stream's
+			// Adler-32 checksum; the connection must stay in sync. Written
+			// together with the stream, as one flush - a real server pushes
+			// both into the same socket buffer.
+			if len(repeatSum) > 0 && repeatSum[0] && !useGzip {
+				sum := adler32.Checksum([]byte(body.String()))
+				out = append(out, byte(sum>>24), byte(sum>>16), byte(sum>>8), byte(sum))
+			}
+			srv.Write(out)
 		case cmd == "DATE":
 			fmt.Fprint(srv, "111 20261205010203\r\n")
 		default:
@@ -83,15 +93,17 @@ func TestLines(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		terminator, gzipIt bool
+		repeatSum          bool
 	}{
-		{"server without compression", false, false},
-		{"TERMINATOR, zlib", true, false},
-		{"TERMINATOR, gzip", true, true},
+		{"server without compression", false, false, false},
+		{"TERMINATOR, zlib", true, false, false},
+		{"TERMINATOR, gzip", true, true, false},
+		{"TERMINATOR, zlib, repeated checksum", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cli, srv := net.Pipe()
 			overCalls := 0
-			go lineServer(srv, 5000, tc.terminator, tc.gzipIt, &overCalls)
+			go lineServer(srv, 5000, tc.terminator, tc.gzipIt, &overCalls, tc.repeatSum)
 			c, err := newConn(cli)
 			if err != nil {
 				t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"fmt"
+	"hash/adler32"
 	"hash/crc32"
 	"io"
 	"strings"
@@ -358,4 +359,56 @@ func TestOverviewReaderCompressedYEncMultiBlockCRCError(t *testing.T) {
 	if _, err := io.ReadAll(reader); err == nil {
 		t.Fatal("expected a CRC error for the corrupted second block")
 	}
+}
+
+// TestXzverRepeatedChecksumDropped: a server that appends a second copy of the
+// zlib stream's Adler-32 checksum (seen in the wild, 2026-12) must not break
+// the synchronization of the connection: the copy is dropped before the next
+// status line is read.
+func TestXzverRepeatedChecksumDropped(t *testing.T) {
+	payload := "1\ttest subject\tposter@example.org\t22 Dec 2026 12:00:00 +0000\t<1@example.org>\t\t123\t10\r\n"
+	compressed := zlibForTest(t, []byte(payload+".\r\n"))
+
+	response := append([]byte("224 compressed data follows\r\n"), compressed...)
+	response = append(response, adler32Of(t, payload+".\r\n")...)
+	response = append(response, xzverTestDateResponse...)
+
+	conn, _ := xzverTestConn(t, response)
+	got, err := readXZVEROverview(t, conn)
+	if err != nil {
+		t.Fatalf("reading compressed overview: %v", err)
+	}
+	if want := payload + ".\r\n"; got != want {
+		t.Fatalf("wrong overview data\ngot:  %q\nwant: %q", got, want)
+	}
+	if conn.lastSum == nil {
+		t.Fatal("checksum of the finished stream was not recorded")
+	}
+	if _, err := conn.Date(); err != nil {
+		t.Fatalf("connection broken by repeated checksum: %v", err)
+	}
+}
+
+// TestXzverNoChecksumDroppedWithoutRepeat: without a repeated checksum the
+// bytes of the next answer must stay untouched.
+func TestXzverNoChecksumDroppedWithoutRepeat(t *testing.T) {
+	payload := "1\ttest subject\tposter@example.org\t22 Dec 2026 12:00:00 +0000\t<1@example.org>\t\t123\t10\r\n"
+	compressed := zlibForTest(t, []byte(payload+".\r\n"))
+
+	response := append([]byte("224 compressed data follows\r\n"), compressed...)
+	response = append(response, xzverTestDateResponse...)
+
+	conn, _ := xzverTestConn(t, response)
+	if _, err := readXZVEROverview(t, conn); err != nil {
+		t.Fatalf("reading compressed overview: %v", err)
+	}
+	if _, err := conn.Date(); err != nil {
+		t.Fatalf("connection broken without repeated checksum: %v", err)
+	}
+}
+
+func adler32Of(t *testing.T, data string) []byte {
+	t.Helper()
+	sum := adler32.Checksum([]byte(data))
+	return []byte{byte(sum >> 24), byte(sum >> 16), byte(sum >> 8), byte(sum)}
 }

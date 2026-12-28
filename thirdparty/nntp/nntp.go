@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -61,6 +63,11 @@ type Conn struct {
 	compress bool   // XFEATURE COMPRESS GZIP TERMINATOR accepted (lines.go)
 	noOver   bool   // the server rejected OVER: use XOVER directly
 	group    string // group selected by the last successful Group call
+	// lastSum is the Adler-32 checksum of the last finished compressed stream.
+	// Some servers send that checksum twice; the copy then stands before the
+	// next response and corrupts it, so it is dropped before the next status
+	// line is read (lines.go and xzver.go set this, cmd/readStatus consume it).
+	lastSum []byte
 }
 
 type deadlineConn interface {
@@ -201,6 +208,12 @@ func maybeId(cmd, id string) string {
 	return cmd
 }
 
+// ErrNoGreeting marks a server that closed the connection before sending its
+// greeting. Some servers do this instead of answering 502 when an account has
+// too many connections open, so the pool treats it as a refusal rather than a
+// failure - but only when other connections are already open (see nntpPool).
+var ErrNoGreeting = errors.New("nntp: connection closed before the greeting")
+
 func newConn(c net.Conn) (res *Conn, err error) {
 	res = &Conn{
 		conn: c,
@@ -210,6 +223,14 @@ func newConn(c net.Conn) (res *Conn, err error) {
 	if dc, ok := c.(deadlineConn); ok {
 		dc.SetDeadline(time.Now().Add(handshakeTimeout))
 		defer dc.SetDeadline(time.Time{})
+	}
+	// Peek first to tell a close before the very first byte apart from a
+	// truncated greeting line: only the former is the silent-refusal case.
+	if _, err = res.r.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+			err = fmt.Errorf("%w: %v", ErrNoGreeting, err)
+		}
+		return
 	}
 	if _, err = res.r.ReadString('\n'); err != nil {
 		return
@@ -326,6 +347,24 @@ func (c *Conn) Authenticate(username, password string) error {
 // reads the response line. If expectCode > 0, the status code on the
 // response line must match it. 1 digit expectCodes only check the first
 // digit of the status code, etc.
+// dropRepeatedSum discards a duplicated stream checksum standing before the
+// next response. The checksum is four raw bytes and may itself contain CR or
+// LF, so it cannot be found line-wise; only an exact byte match at the current
+// read position is dropped. Peek blocks until the bytes arrive, so a copy the
+// server flushes together with the stream is seen even when it has not been
+// read yet. A coincidental match with a real status line is improbable: the
+// checksum would have to be three ASCII digits followed by a space.
+func (c *Conn) dropRepeatedSum() {
+	if c.lastSum == nil {
+		return
+	}
+	sum := c.lastSum
+	c.lastSum = nil
+	if p, err := c.r.Peek(len(sum)); err == nil && bytes.Equal(p, sum) {
+		c.r.Discard(len(sum))
+	}
+}
+
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
 	if c.isClosed() {
 		return 0, "", ProtocolError("connection closed")
@@ -339,6 +378,7 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 	if _, err := fmt.Fprintf(c.conn, format+"\r\n", args...); err != nil {
 		return 0, "", err
 	}
+	c.dropRepeatedSum()
 	line, err = c.r.ReadString('\n')
 	if err != nil {
 		return 0, "", err

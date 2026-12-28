@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/zlib"
+	"hash"
+	"hash/adler32"
 	"hash/crc32"
 	"io"
 	"strconv"
@@ -30,7 +32,7 @@ func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
 	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
 		return nil, err
 	}
-	reader, err := newCompressedOverviewReader(c.r)
+	reader, err := newCompressedOverviewReader(c, c.r)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +46,7 @@ func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
 // while Diablo-based servers send a binary zlib stream with the terminator
 // inside the compressed data.
 type compressedOverviewReader struct {
+	conn      *Conn
 	wire      *bufio.Reader
 	format    xzverFormat
 	inflate   io.ReadCloser
@@ -51,9 +54,10 @@ type compressedOverviewReader struct {
 	lines     *bufio.Reader
 	pending   []byte
 	finished  bool
+	sum       hash.Hash32 // adler32 of the payload, binary zlib format only
 }
 
-func newCompressedOverviewReader(wire *bufio.Reader) (*compressedOverviewReader, error) {
+func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOverviewReader, error) {
 	magic, err := wire.Peek(len(xzverYBegin))
 	if err != nil {
 		return nil, err
@@ -65,7 +69,7 @@ func newCompressedOverviewReader(wire *bufio.Reader) (*compressedOverviewReader,
 		// sniff for a zlib header here: a raw deflate stream can legitimately
 		// start with bytes that satisfy the zlib header checksum, making the
 		// two formats fundamentally ambiguous without out-of-band knowledge.
-		stream := newCompressedOverviewStream(wire, xzverFormatYEnc, chain)
+		stream := newCompressedOverviewStream(conn, wire, xzverFormatYEnc, chain)
 		stream.transport = chain
 		return stream, nil
 	}
@@ -74,17 +78,33 @@ func newCompressedOverviewReader(wire *bufio.Reader) (*compressedOverviewReader,
 	if err != nil {
 		return nil, err
 	}
-	return newCompressedOverviewStream(wire, xzverFormatBinaryZlib, zr), nil
+	stream := newCompressedOverviewStream(conn, wire, xzverFormatBinaryZlib, zr)
+	// The yEnc dialect is delimited by its framing, but the binary zlib stream
+	// ends with an Adler-32 checksum - and a server may send that checksum
+	// twice (see Conn.lastSum). Tee the payload so the copy can be told apart
+	// from the next response.
+	stream.sum = adler32.New()
+	stream.lines = bufio.NewReaderSize(io.TeeReader(zr, stream.sum), 128*1024)
+	return stream, nil
 }
 
-func newCompressedOverviewStream(wire *bufio.Reader, format xzverFormat, inflate io.ReadCloser) *compressedOverviewReader {
+func newCompressedOverviewStream(conn *Conn, wire *bufio.Reader, format xzverFormat, inflate io.ReadCloser) *compressedOverviewReader {
 	r := &compressedOverviewReader{
+		conn:    conn,
 		wire:    wire,
 		format:  format,
 		inflate: inflate,
 	}
 	r.lines = bufio.NewReaderSize(inflate, 128*1024)
 	return r
+}
+
+// storeSum records the finished stream's checksum on the connection so a
+// duplicated copy sent by the server can be dropped before the next status.
+func (r *compressedOverviewReader) storeSum() {
+	if r.sum != nil && r.conn != nil {
+		r.conn.lastSum = r.sum.Sum(nil)
+	}
 }
 
 func (r *compressedOverviewReader) Read(p []byte) (int, error) {
@@ -123,6 +143,7 @@ func (r *compressedOverviewReader) nextLine() error {
 			}
 			r.pending = []byte(".\r\n")
 			r.finished = true
+			r.storeSum()
 			return nil
 		}
 		r.pending = []byte(line)
@@ -140,6 +161,7 @@ func (r *compressedOverviewReader) nextLine() error {
 	}
 	r.pending = []byte(".\r\n")
 	r.finished = true
+	r.storeSum()
 	return nil
 }
 
