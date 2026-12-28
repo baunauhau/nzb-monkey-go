@@ -55,7 +55,7 @@ func TestGetCancelledWhileWaiting(t *testing.T) {
 // because the provider blocks the account for a while and immediate redials
 // make the block longer.
 func TestRetryWait(t *testing.T) {
-	pool := &connectionPool{connWaitTime: 10 * time.Second}
+	pool := &connectionPool{connWaitTime: 10 * time.Second, abortGrace: abortGrace}
 	if got := pool.retryWait(false, false); got != 10*time.Second {
 		t.Fatalf("busy refusal retry wait = %v, want connWaitTime", got)
 	}
@@ -65,9 +65,11 @@ func TestRetryWait(t *testing.T) {
 	if silentRefusalWait < time.Minute {
 		t.Fatalf("silent refusal wait %v is too short for a 15-30 minute account block", silentRefusalWait)
 	}
-	// settling: at least abortGrace, never below the normal cadence
-	if got := pool.retryWait(false, true); got != 10*time.Second {
-		t.Fatalf("settling retry wait = %v, want connWaitTime above abortGrace", got)
+	// settling: the server just needs a moment to stop counting the cut
+	// connections, so the retry comes after the grace time regardless of the
+	// normal cadence - waiting connWaitTime would only stall the scan
+	if got := pool.retryWait(false, true); got != abortGrace {
+		t.Fatalf("settling retry wait = %v, want abortGrace %v", got, abortGrace)
 	}
 	pool.connWaitTime = time.Second
 	if got := pool.retryWait(false, true); got != abortGrace {
@@ -310,5 +312,98 @@ func TestRefusalsWithoutCutCount(t *testing.T) {
 	}
 	if cp.serverLimit != 2 {
 		t.Fatalf("limit not lowered to the connections held, got %d", cp.serverLimit)
+	}
+}
+
+// Every connection of the pool cut, the replacement dial closed before the
+// greeting: the server can still be counting the cuts, so this is a refusal,
+// not a genuine dial failure - connErrors must stay clear of the fatal count.
+func TestSilentRefusalAfterCutIsNotFatal(t *testing.T) {
+	shortGrace(t, 5*time.Second, 10*time.Second) // no release during the test: the dial happens with the slot held
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	silent := atomic.Bool{}
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			if silent.Load() {
+				c.Close() // over the limit: closed without a word
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.Write([]byte("200 welcome\r\n"))
+				r := bufio.NewReader(c)
+				for {
+					line, rerr := r.ReadString('\n')
+					if rerr != nil {
+						return
+					}
+					f := strings.Fields(strings.ToUpper(line))
+					if len(f) == 0 {
+						continue
+					}
+					switch f[0] {
+					case "AUTHINFO":
+						if f[1] == "USER" {
+							c.Write([]byte("381 more\r\n"))
+						} else {
+							c.Write([]byte("281 ok\r\n"))
+						}
+					case "DATE":
+						c.Write([]byte("111 20261205000000\r\n"))
+					case "QUIT":
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	var p uint32
+	fmt.Sscanf(port, "%d", &p)
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-LogChan:
+			case <-WarnChan:
+			case <-DebugChan:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	cp, cerr := New(&Config{
+		Host: host, Port: p, User: "u", Pass: "p",
+		MaxConns: 2, ConnWaitTime: 50 * time.Millisecond, MaxConnErrors: 1,
+	}, 0)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	defer func() { close(stop); cp.Close() }()
+
+	c1, cerr := cp.Get(context.Background())
+	if cerr != nil {
+		t.Fatalf("initial get: %v", cerr)
+	}
+	c1.Close()
+	cp.Put(c1) // cut: conns drops to zero at once, the slot stays taken
+	silent.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	cp.Get(ctx) // the redial is silently closed; never reaches a connection
+
+	got := cp.(*connectionPool).connErrors
+	if got != 0 {
+		t.Fatalf("silent refusal after own cuts counted as genuine failure: connErrors=%d", got)
 	}
 }

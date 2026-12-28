@@ -90,16 +90,24 @@ var (
 	settleTime = 10 * time.Second
 )
 
+// The pool copies both into its fields at creation, so a test shortening them
+// for one pool never writes memory another pool's goroutines can still read.
+
 // retryWait is the delay before the next connection attempt. A silent refusal
 // gets a longer wait than a 502/482 answer: the provider blocks the account
 // for a while after closing connections without a greeting, and dialing again
-// at once makes the block longer.
+// at once makes the block longer. A settling refusal retries after the grace
+// time instead of the normal cadence: the server just needs a moment to stop
+// counting the connections we cut, so waiting longer only stalls the scan.
 func (cp *connectionPool) retryWait(silentRefusal, settling bool) time.Duration {
 	switch {
 	case silentRefusal:
 		return silentRefusalWait
-	case settling && abortGrace > cp.connWaitTime:
-		return abortGrace
+	case settling:
+		if cp.abortGrace < time.Second {
+			return time.Second
+		}
+		return cp.abortGrace
 	}
 	return cp.connWaitTime
 }
@@ -136,6 +144,8 @@ type connectionPool struct {
 	connAttempts       uint32
 	lastCut            time.Time // last abruptly closed connection: the server may still count it
 	getWaiters         uint32    // Get calls currently blocked waiting for a connection
+	abortGrace         time.Duration
+	settleTime         time.Duration
 	closed             bool
 	fatalError         error
 	serverLimit        uint32
@@ -173,6 +183,8 @@ func New(cfg *Config, initialConns uint32) (ConnectionPool, error) {
 		healthCheck:           cfg.HealthCheck,
 		maxTooManyConnsErrors: cfg.MaxTooManyConnsErrors,
 		maxConnErrors:         cfg.MaxConnErrors,
+		abortGrace:            abortGrace,
+		settleTime:            settleTime,
 
 		closed:      false,
 		fatalError:  nil,
@@ -235,10 +247,14 @@ func (cp *connectionPool) Get(ctx context.Context) (*NNTPConn, error) {
 			return &conn, nil
 
 		default:
-			go cp.addConn()
+			// The waiter is registered before the dial attempt, not after:
+			// otherwise a cut slot released in between would see no waiter,
+			// skip its replacement dial, and this Get would starve though the
+			// slot is free.
 			cp.connsMutex.Lock()
 			cp.getWaiters++
 			cp.connsMutex.Unlock()
+			go cp.addConn()
 			var conn NNTPConn
 			var ok bool
 			select {
@@ -418,15 +434,19 @@ func (cp *connectionPool) addConn() {
 			msg := err.Error()
 			// A server that closes the connection before its greeting instead of
 			// answering 502 is refusing it as well, but that is only plausible when
-			// the account already holds other connections - with none open it is a
-			// genuine failure.
-			silentRefusal := errors.Is(err, nntp.ErrNoGreeting) && cp.conns > 0
+			// the account already holds connections - with none open it is a genuine
+			// failure. Cut ones count here: conns drops at once when they close, but
+			// the server keeps counting them for a moment (which is what the held
+			// slots are for), so a scan restarted right after cutting every
+			// connection would otherwise look like a genuine failure.
+			recentCut := !cp.lastCut.IsZero() && time.Since(cp.lastCut) < cp.abortGrace
+			silentRefusal := errors.Is(err, nntp.ErrNoGreeting) && (cp.conns > 0 || recentCut)
 			busy := silentRefusal || len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
 			// A coded refusal soon after our own cut connections is most likely the
 			// server still counting them: settling, not a smaller plan. Silent
 			// refusals are deliberately excluded - a provider closing before the
 			// greeting blocks the account for a while, and a quick redial extends it.
-			settling := busy && !silentRefusal && !cp.lastCut.IsZero() && time.Since(cp.lastCut) < settleTime
+			settling := busy && !silentRefusal && !cp.lastCut.IsZero() && time.Since(cp.lastCut) < cp.settleTime
 			if busy {
 				// "too many connections": another client of the account (a download, a second
 				// search) holds them. Not a failure: keep retrying every connWaitTime and work
@@ -502,7 +522,7 @@ func (cp *connectionPool) closeConn(conn *NNTPConn, cut bool) {
 	cp.connsMutex.Unlock()
 	conn.Close()
 	cp.debug(fmt.Sprintf("connection cut (%v of %v connections available)", cp.conns, cp.serverLimit))
-	time.AfterFunc(abortGrace, cp.releaseCut)
+	time.AfterFunc(cp.abortGrace, cp.releaseCut)
 }
 
 // releaseCut frees the dial slot a cut connection still holds. A blocked Get is
