@@ -562,9 +562,16 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			}
 			hits[uint(n)] = struct{}{}
 			posts.add(fastSubjectString(v))
-			if items[i].probe && !recentered {
+			// The first hit orders the remaining chunks around it, a probe hit
+			// and a scan hit alike: with the post found, the chunks near it are
+			// the ones most likely to hold the rest of it.
+			if !recentered {
 				recentered = true
-				ds.log(fmt.Sprintf("Fast scan: probe hit at article %d", n))
+				if items[i].probe {
+					ds.log(fmt.Sprintf("Fast scan: probe hit at article %d", n))
+				} else {
+					ds.log(fmt.Sprintf("Fast scan: scan hit at article %d", n))
+				}
 				go q.recenter(uint(n))
 			}
 			if opts.StopWhenComplete && posts.complete() {

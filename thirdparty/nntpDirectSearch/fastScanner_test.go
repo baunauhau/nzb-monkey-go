@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -606,5 +607,58 @@ func TestFastQueueProbesDoNotExtendFinishedCoverage(t *testing.T) {
 	}
 	if !probeReq.cancelled {
 		t.Fatal("unfinished probe was not cancelled")
+	}
+}
+
+// a hit found by the scan itself (not by a probe) reorders the remaining
+// chunks around it, as a probe hit does: the chunks nearest the hit come first.
+func TestFastQueueScanHitRecenter(t *testing.T) {
+	// 600,000 articles -> 120 chunks, first sorted by distance to center 100,000
+	var chunks []*fastItem
+	for a := uint(1); a <= 600000; a += fastChunk {
+		chunks = append(chunks, &fastItem{first: a, last: a + fastChunk - 1})
+	}
+	sort.SliceStable(chunks, func(i, j int) bool {
+		return absDiff(chunkMid(chunks[i]), 100000) < absDiff(chunkMid(chunks[j]), 100000)
+	})
+	q := newFastQueue(chunks, nil, 3)
+
+	// consume until the chunk holding the hit article 60,010 has been sent
+	for {
+		batch := q.take(2)
+		for _, it := range batch {
+			if it.first <= 60010 && 60010 <= it.last {
+				goto sent
+			}
+		}
+	}
+sent:
+	q.recenter(60010)
+
+	// the remaining chunks now come out in order of their distance to the hit:
+	// the post's other chunks (40,001-45,000 and 20,001-25,000) arrive within
+	// the first takes, not interleaved with far-side chunks up to article 600,000
+	dist := func(it *fastItem) int {
+		m := int(chunkMid(it)) - 60010
+		return max(m, -m)
+	}
+	seen := map[uint]bool{}
+	lastDist, popped := -1, 0
+	for popped < 12 {
+		batch := q.take(1)
+		if len(batch) == 0 {
+			t.Fatal("queue ran dry")
+		}
+		it := batch[0]
+		if d := dist(it); d < lastDist {
+			t.Fatalf("chunk %d-%d at distance %d came after distance %d", it.first, it.last, d, lastDist)
+		} else {
+			lastDist = d
+		}
+		seen[it.first] = true
+		popped++
+	}
+	if !seen[40001] || !seen[20001] {
+		t.Fatalf("post chunks not pulled forward: %v", seen)
 	}
 }
