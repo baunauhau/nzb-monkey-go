@@ -2,6 +2,8 @@
 
 #### Unreleased
 
+- security: reject links whose group names carry command-injection characters (a line break in g= could run commands over the logged-in connection), and refuse to send any command holding a line break or NUL at the wire; control characters are dropped from link titles and passwords
+
 - synced with upstream v0.4.0: category resolution now happens per target with strict modes - configured per-target categories only apply with `categorize = "default"` (previously they were silently applied as fallback in any mode), and a category given as argument now applies to all targets including EXECUTE category folders
 - nzb validation: NZBs with zero total segments or negative byte sizes are rejected as invalid instead of being processed with tolerance guards
 - upstream v0.4.0 also brings macOS App bundle support, per-server connection validation and the merged versions of the pull requests #52-#65 series
