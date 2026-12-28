@@ -145,12 +145,19 @@ the next probe at once.
   bracket are read again as the median of 5 dates before the bracket counts.
 - **Nothing waits for a slow probe:** after 1.5 s it no longer holds its place, so the next
   free connection probes next to it or sends it again (up to three copies).
-- A bracket of one scan chunk (5,000 articles) counts as found.
+- A bracket of one scan chunk (2,500 articles) counts as found.
 - With several groups in the link, all groups are looked up at the same time; the search
   starts in the smallest as soon as all others are known to be larger (see 9).
 
-The scanner then reads 5,000-article chunks **ordered by distance to that article**. A post
+The scanner then reads 2,500-article chunks **ordered by distance to that article**. A post
 near the date in the link is found within seconds instead of after the whole window.
+
+**A day without a time** (`DD.MM.YYYY`): the scan starts at 16:00 and at 06:00 of that day
+at once, both fronts moving outward at the same pace in time. Of 59 such links examined
+in nzblnk-turbo, none was posted after the day (the forum post follows the upload), most
+in the afternoon and evening, 11 between 6 and 8:20 in the morning; on 20 links the two
+starts took 416 s in all instead of 585 s from 16:00 alone. The 06:00 article is taken from
+the dates the lookup already read, without a lookup of its own.
 
 ### 4. Early stop
 
@@ -165,8 +172,8 @@ Large posts span tens of thousands of articles. Instead of waiting until the out
 reaches them, the scanner fires small probes (100 subjects each) on a grid around the
 start point:
 
-1. **Coarse grid:** all connections probe a coarse grid (~5 minutes of the group's volume
-   per cell).
+1. **Coarse grid:** all connections probe a coarse grid (~2.5 minutes of the group's
+   volume per cell, at least 10,000 articles).
 2. **Finer grids, while scanning:** afterwards, 80 % of the connections scan outward, while
    the rest (20 %, at least 4) probe ever finer grids.
 3. **Re-centre on a hit:** when a probe hits, the scan jumps to that spot and continues
@@ -192,9 +199,10 @@ So:
 - **Idle connections help sooner.** When there is no new chunk left to hand out, an idle
   connection takes over a chunk without an answer after 1 s instead of 4 s. At the end of
   a scan, 39 connections would otherwise wait for one straggler.
-- **Nothing waits forever.** When every copy of a chunk has hung for 20 s, they are aborted
-  and the chunk is given up with a warning. Date and subject probes are aborted after the
-  same time.
+- **Nothing waits forever.** When every copy of a chunk has hung for 8 s, they are aborted
+  and the chunk is sent again, then given up with a warning. On a slow server the limit
+  grows to three times the 90th percentile of the chunk times. Date and subject probes are
+  aborted after the same time.
 
 ### 7. Header normalisation (`NormalizeHeader`)
 
@@ -223,12 +231,15 @@ like `Hörbuch-Sammlung – 2023` then matches the posted `Hrbuch-Sammlung  2023
   searched only around its time span (±1 h) instead of the whole window.
 - **Failing ranges:** a chunk the server keeps refusing is skipped with a warning instead of
   aborting the group (the search only fails if more than half of the chunks fail).
-- **Default window:** 72 h back and 72 h forward. Forum dates are often days after the
-  upload, and the early stop makes a wide window cheap when the post is near the date.
+- **Default window:** 30 h back and 12 h forward; for a day without a time, the day and at
+  most 4 h after it. The forum post follows the upload, and a wider window is reached by
+  itself when needed (below).
 - **No date in the link:** upstream skips the direct search. Turbo asks for an
   approximate date (5 s timeout). Without input, it searches backwards from now over
   `no_date_hours`.
-- **Nothing found:** you are asked (30 s) whether to widen the window.
+- **Nothing found:** the window is doubled twice without asking (60/24 h, then 120/48 h);
+  a group read completely before is not read again. Then you are asked once (10 s) whether
+  to widen it four times more.
 - **Logs:** the debug log masks everything secret: the extraction password and a title of
   its own (`t=`) from the NZBLNK, also inside the URI and the NZB file name; all
   credentials of the configuration (user names and passwords of SABnzbd, NZBGet,
@@ -334,8 +345,8 @@ stop_when_complete = true   # stop at the first complete post
 probe_connections = 0       # connections on the coarse grid (0 = all)
 probe_delay = 0             # seconds without a hit before probing starts
 no_date_hours = 72          # window backwards from now when the link has no date
-hours = 72                  # window backwards from the date (upstream default: 12)
-forward_hours = 72          # window forwards from the date (upstream default: 12)
+hours = 30                  # window backwards from the date (upstream default: 12)
+forward_hours = 12          # window forwards from the date (day only: at most 4 h after the day)
 ```
 
 `date_cache = true` (see 10), `header_index = true` and `header_index_max_mb = 500` (see 12)
@@ -349,7 +360,7 @@ Environment overrides for testing:
 | `NZB_MONKEY_PROBE_CONNS=<n>` | overrides `probe_connections` |
 | `NZB_MONKEY_PROBE_DELAY=<s>` | overrides `probe_delay` |
 | `NZB_MONKEY_LOG=<file>` | log file for this run |
-| `NZB_MONKEY_CHUNK=<n>` | articles per `XHDR` request (default 5,000) |
+| `NZB_MONKEY_CHUNK=<n>` | articles per `XHDR` request (default 2,500) |
 | `NZB_MONKEY_DEPTH=<n>` | requests pipelined per connection |
 | `NZB_MONKEY_HEDGE_MS=<ms>` | re-request a chunk after this time |
 | `NZB_MONKEY_CONNS=<n>` | use fewer connections than configured |
@@ -421,8 +432,9 @@ connections, 100 Mbit/s line.
 | 50,000 / 2 | 100,000 | 5.0 / 13.2 |
 
 Larger chunks spread the server's waiting time over more articles, but the early stop then
-throws away more work, and on old ranges the gain disappears. The default stays 5,000
-until this is confirmed with real searches.
+throws away more work, and on old ranges the gain disappears. Since 2026-12-28 the default
+is 2,500: in nzblnk-turbo's simulation of real cases a smaller chunk ends a straggler
+sooner (worst case 22.9 → 11.9 s), which counted more than the throughput.
 
 **How reliably does the server answer?** (diagnosis tool, 18 December, 940 chunks of
 5,000 subjects in three groups, each requested compressed and uncompressed)

@@ -22,6 +22,15 @@
   (default true, as before); the NZBKing credentials are masked in the log; the `a.b.`
   prefix of the cache and index builders is expanded only at the start
 - fix: a large NZB from a search engine no longer fails after 30 s
+- directsearch: a day without a time is searched from 16:00 and 06:00 at once and only 4 h
+  after the day; default window 30 h back / 12 h forward (was 72 / 72), doubled twice
+  without asking when nothing is found (already read groups are skipped), then one
+  prompt; chunks of 2,500 articles, dead chunks after 8 s, finer probe grid
+- connections: compressed answers of exactly n x 4 KiB and repeated checksums no longer
+  hang or break a read (sentinel DATE after every request); a server that closes before
+  its greeting counts as "too many connections"; a time limit for non-data commands; a
+  server that delivers nothing is waited out for a minute; a window older than the
+  server's header retention is reported
 - removed: the classic scanners (full overview of the whole window, boundary search over
   overview windows) and their settings `fast_scan`, `step`, `boundaries_scanner_step`,
   `probing`; unknown keys in an existing config are ignored
