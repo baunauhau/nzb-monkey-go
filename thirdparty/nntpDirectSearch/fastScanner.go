@@ -48,11 +48,11 @@ type FastScanOptions struct {
 
 // variables only so that tests can shorten them
 var (
-	fastHedge = 4 * time.Second  // a request without an answer this long is sent again
-	fastStall = 20 * time.Second // a request that receives nothing this long fails
-	fastDrain = 2 * time.Second  // answers in flight read out this long when the scan completes
-	fastIdleHedge = time.Second // a silent chunk at the scan tail is doubled this soon
-	fastDeadAfter = 8 * time.Second // a chunk silent this long although doubled is dead
+	fastHedge     = 4 * time.Second  // a request without an answer this long is sent again
+	fastStall     = 20 * time.Second // a request that receives nothing this long fails
+	fastDrain     = 2 * time.Second  // answers in flight read out this long when the scan completes
+	fastIdleHedge = time.Second      // a silent chunk at the scan tail is doubled this soon
+	fastDeadAfter = 8 * time.Second  // a chunk silent this long although doubled is dead
 	// while no request at all gets data, the server or the line is probably
 	// down: failed copies blame the outage instead of their range, nothing new
 	// is sent for a pause that grows from 0.5 to 8 s, and after fastOutage
@@ -176,18 +176,18 @@ type fastQueue struct {
 	failed         int
 	failedArticles uint64
 	inFlight       map[*fastReq]struct{}
-	drainCh        chan struct{} // closed when the scan starts draining
+	drainCh        chan struct{}   // closed when the scan starts draining
 	chunkTimes     []time.Duration // how long finished copies read, for the reaper's p90
 	// outage detection: while no request at all gets data the server or the
 	// line is probably down, so failures do not count against their ranges
-	lastOK     time.Time     // the last time any request got data
-	good       uint          // an article the server delivered (0 = none yet)
-	checking   bool          // an alive-probe request for good is out
-	aliveAt    time.Time     // when the probe last came: failures soon after are their ranges'
-	pauseUntil time.Time     // nothing new is sent before this
-	pause      time.Duration // the current send pause, 0.5 s doubling to 8 s
+	lastOK     time.Time            // the last time any request got data
+	good       uint                 // an article the server delivered (0 = none yet)
+	checking   bool                 // an alive-probe request for good is out
+	aliveAt    time.Time            // when the probe last came: failures soon after are their ranges'
+	pauseUntil time.Time            // nothing new is sent before this
+	pause      time.Duration        // the current send pause, 0.5 s doubling to 8 s
 	aliveProbe func(good uint) bool // re-reads a delivered article (nil: no probing)
-	fatal      error         // an error no retry can change, or errServerDown
+	fatal      error                // an error no retry can change, or errServerDown
 	// the timing knobs, copied at construction: the workers and the reaper may
 	// still run while a scan already returned, and the package-level vars are
 	// not safe to read from them

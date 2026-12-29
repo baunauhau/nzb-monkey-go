@@ -38,16 +38,16 @@ type fakeNNTP struct {
 	subjectDelay   func(a, b int) time.Duration  // optional: delay of an XHDR Subject answer
 	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
 	dateRequestsMu sync.Mutex
-	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
+	dateRequests   [][2]int     // XHDR Date ranges, for cache verification tests
 	accepted       atomic.Int64 // connections the server accepted
-	noCompress     bool          // the server rejects XFEATURE COMPRESS
-	xzCaps         bool     // like noCompress, but CAPABILITIES lists XZHDR/XZVER and those commands work compressed
+	noCompress     bool         // the server rejects XFEATURE COMPRESS
+	xzCaps         bool         // like noCompress, but CAPABILITIES lists XZHDR/XZVER and those commands work compressed
 	// subjectHook, if set, injects faults into XHDR Subject answers: refuse
 	// answers 503 at once; otherwise lines >= 0 sends that many lines, then the
 	// connection either drops (closeIt) or goes silent without closing (a stall) -
 	// or, with a gate, waits for it to close and then finishes the answer normally.
 	// lines < 0: answer normally
-	subjectHook   func(a, b int) (lines int, refuse, closeIt bool, gate <-chan struct{})
+	subjectHook func(a, b int) (lines int, refuse, closeIt bool, gate <-chan struct{})
 	// the status code a refusing subjectHook answer carries: 503 says the
 	// server itself is down (an outage candidate), a 4xx outside 400-409
 	// refuses this range only
@@ -434,7 +434,9 @@ func newTestSearchContext(t *testing.T, f *fakeNNTP, ctx context.Context) (*Dire
 func quickTimes(t *testing.T, hedge, stall time.Duration) {
 	h, s, d, i, dd, o, pm, px := fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax
 	fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax = hedge, stall, stall/10, hedge/4, hedge*3, stall*3, hedge/2, hedge*5
-	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax = h, s, d, i, dd, o, pm, px })
+	t.Cleanup(func() {
+		fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax = h, s, d, i, dd, o, pm, px
+	})
 }
 
 func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
