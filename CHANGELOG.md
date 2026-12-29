@@ -2,6 +2,8 @@
 
 #### Unreleased
 
+- directsearch: a chunk that stays silent although it was already doubled is declared dead after 8 s (a lone copy: 16 s) - its copies are cancelled, count as failed, and the unread rest is read in pieces at once instead of each copy waiting out its stall timeout. A range the server never answers now costs seconds instead of up to a minute, and the threshold scales with the p90 of the read times seen so far so a slow but healthy server keeps its chunks (adapted from nzblnk-turbo's dead-after reaper)
+
 - directsearch: once a scan has nothing new left to send, a silent chunk is doubled after 1 s instead of the regular hedge time, so the tail no longer waits on its slowest chunk alone (adapted from nzblnk-turbo's idle hedge)
 
 - directsearch: a scan that completes on its own no longer cuts the answers still in flight - the workers read them out in the background while the next phase already starts, so the connections return to the pool clean instead of counting server-side through the abort grace. Measured in the latency harness: an early-stop scan at the production chunk size drops from the 3.6 s grace floor to 1.3 s, and a scan end no longer costs a round of re-dials

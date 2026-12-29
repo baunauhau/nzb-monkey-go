@@ -423,9 +423,9 @@ func newTestSearchContext(t *testing.T, f *fakeNNTP, ctx context.Context) (*Dire
 
 // shorter hedging and stall times for one test
 func quickTimes(t *testing.T, hedge, stall time.Duration) {
-	h, s, d, i := fastHedge, fastStall, fastDrain, fastIdleHedge
-	fastHedge, fastStall, fastDrain, fastIdleHedge = hedge, stall, stall/10, hedge/4
-	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge = h, s, d, i })
+	h, s, d, i, dd := fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter
+	fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter = hedge, stall, stall/10, hedge/4, hedge*3
+	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter = h, s, d, i, dd })
 }
 
 func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
@@ -966,6 +966,107 @@ func TestFastQueueNoIdleHedgeWithPendingWork(t *testing.T) {
 	}
 	if r.items[0].hedged {
 		t.Fatal("silent chunk was doubled although new work remained")
+	}
+}
+
+// A chunk even the newest copy heard nothing from is declared dead once it was
+// doubled: its copies are cancelled instead of waiting out the stall timeout.
+func TestFastQueueReapDeadChunk(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second) // dead-after: 600ms
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 3)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+	batch2 := q.take(1)
+	r2 := &fastReq{items: batch2}
+	q.start(r2) // a second copy is out
+
+	q.mu.Lock()
+	chunk.sent = time.Now().Add(-time.Second) // silent past dead-after since doubled
+	q.reap()
+	q.mu.Unlock()
+
+	if !chunk.dead {
+		t.Fatal("black-hole chunk was not declared dead")
+	}
+	if !r.cancelled || !r2.cancelled {
+		t.Fatal("reaped chunk's copies were not cancelled")
+	}
+}
+
+// A lone copy gets twice the time before it is reaped.
+func TestFastQueueReapLoneCopyNeedsTwice(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 3)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	q.mu.Lock()
+	chunk.sent = time.Now().Add(-700 * time.Millisecond) // past dead-after, not twice it
+	q.reap()
+	if chunk.dead {
+		t.Fatal("lone copy reaped after dead-after instead of twice it")
+	}
+	chunk.sent = time.Now().Add(-1300 * time.Millisecond) // past twice dead-after
+	q.reap()
+	q.mu.Unlock()
+	if !chunk.dead {
+		t.Fatal("lone copy not reaped after twice dead-after")
+	}
+	if !r.cancelled {
+		t.Fatal("reaped lone copy was not cancelled")
+	}
+}
+
+// A chunk reaped while its copies read nothing is retried in pieces, and the
+// scan keeps going.
+func TestFastScanBlackHoleChunkIsReadInPieces(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	old := fastChunk
+	fastChunk = 2500
+	t.Cleanup(func() { fastChunk = old })
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	never := make(chan struct{})
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		if a == 95001 && b == 97500 {
+			return 0, false, false, never // zero lines, then silence forever
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	start := time.Now()
+	_, err := ds.FastMessageScanner("SECRET", 90001, 100000, FastScanOptions{Center: 95000}, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the black-hole chunk is given up via pieces, not stalled for a minute:
+	// without the reaper its copies each wait out the stall timeout
+	if elapsed > 12*time.Second {
+		t.Fatalf("scan took %v: the black-hole chunk was not reaped", elapsed)
+	}
+	// its range was re-asked split into pieces
+	var asks [][2]int
+	for _, r := range f.subjectRequests() {
+		if r[0] >= 95001 && r[1] <= 97500 {
+			asks = append(asks, r)
+		}
+	}
+	pieces := 0
+	for _, r := range asks {
+		if r[1]-r[0]+1 < 2500 {
+			pieces++
+		}
+	}
+	if pieces == 0 {
+		t.Fatalf("black-hole range was not retried in pieces: %v", asks)
 	}
 }
 

@@ -49,6 +49,7 @@ var (
 	fastStall = 20 * time.Second // a request that receives nothing this long fails
 	fastDrain = 2 * time.Second  // answers in flight read out this long when the scan completes
 	fastIdleHedge = time.Second // a silent chunk at the scan tail is doubled this soon
+	fastDeadAfter = 8 * time.Second // a chunk silent this long although doubled is dead
 	// articles per XHDR request. A request has a large fixed cost on typical
 	// providers, but a scan that can stop early wastes whatever the in-flight
 	// chunks cover beyond the post - so searches read with small chunks and
@@ -80,6 +81,8 @@ type fastItem struct {
 	done        bool
 	queued      bool // waiting to be sent (first time or again after a failure)
 	hedged      bool // this attempt already got its extra copy
+	dead        bool // declared unreachable by the reaper: no more copies of it
+	sents       int  // copies sent out so far
 	fails       int
 	reqs        []*fastReq // copies in flight
 	sent        time.Time  // when the newest copy was sent
@@ -142,6 +145,7 @@ type fastReq struct {
 	readTos   []uint
 	conn      *nntpPool.NNTPConn
 	cancelled bool // another copy finished first, or the scan stopped
+	sentAt    time.Time
 }
 
 // fastQueue hands out ranges to the workers: copies of slow requests first, then
@@ -162,6 +166,7 @@ type fastQueue struct {
 	failedArticles uint64
 	inFlight       map[*fastReq]struct{}
 	drainCh        chan struct{} // closed when the scan starts draining
+	chunkTimes     []time.Duration // how long finished copies read, for the reaper's p90
 }
 
 // fastRescueParts/fastRescueMin: a chunk that keeps failing is split into
@@ -223,11 +228,13 @@ func (q *fastQueue) take(n int) []*fastItem {
 		if q.stopped || q.open == 0 {
 			return nil
 		}
+		q.reap()
 		var batch []*fastItem
 		now := time.Now()
 		pick := func(it *fastItem) {
 			it.queued = false
 			it.sent = now
+			it.sents++
 			batch = append(batch, it)
 		}
 		// a copy of the oldest silent request: one that received nothing for
@@ -241,7 +248,7 @@ func (q *fastQueue) take(n int) []*fastItem {
 		var slow *fastItem
 		for r := range q.inFlight {
 			for _, it := range r.items {
-				if it.done || it.hedged || len(it.reqs) >= fastCopies {
+				if it.done || it.dead || it.hedged || len(it.reqs) >= fastCopies {
 					continue
 				}
 				quiet := now.Sub(it.sent)
@@ -326,6 +333,7 @@ func (q *fastQueue) start(r *fastReq) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.inFlight[r] = struct{}{}
+	r.sentAt = time.Now()
 	r.starts = make([]uint, len(r.items))
 	r.readTos = make([]uint, len(r.items))
 	for j, it := range r.items {
@@ -403,6 +411,68 @@ func (q *fastQueue) cancel(r *fastReq) {
 
 // finish records the end of a request: ok[i] tells whether its i-th range was read
 // completely. It returns whether the connection may be reused.
+// reap declares chunks dead whose newest copy received nothing for deadAfter
+// (a lone copy: twice that): the server does not answer that range. Their
+// copies are cancelled and count as failed, so the unread rest is retried in
+// pieces like a range that kept failing - a black-hole range costs seconds
+// instead of every copy's stall timeout. Holds q.mu.
+func (q *fastQueue) reap() {
+	now := time.Now()
+	// at least 3 times the p90 of the read times seen so far, so a slow but
+	// healthy server does not get its chunks reaped
+	deadAfter := fastDeadAfter
+	if p90 := q.chunkP90(); 3*p90 > deadAfter {
+		deadAfter = 3 * p90
+	}
+	for _, its := range [][]*fastItem{q.items, q.probes, q.retry} {
+		for _, it := range its {
+			if it.done || it.dead || it.probe || len(it.reqs) == 0 {
+				continue
+			}
+			last := it.sent
+			if it.lastData.After(last) {
+				last = it.lastData
+			}
+			quiet := now.Sub(last)
+			if it.sents >= 2 && quiet > deadAfter || quiet > 2*deadAfter {
+				it.dead = true
+				for _, other := range it.reqs {
+					q.cancel(other)
+				}
+			}
+		}
+	}
+}
+
+// chunkP90 is the 90th percentile of the read times finished copies needed so
+// far. Holds q.mu.
+func (q *fastQueue) chunkP90() time.Duration {
+	if len(q.chunkTimes) == 0 {
+		return 0
+	}
+	ts := make([]time.Duration, len(q.chunkTimes))
+	copy(ts, q.chunkTimes)
+	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+	return ts[len(ts)*9/10]
+}
+
+// reaper runs reap until done closes: a scan whose workers all sit in dead
+// requests still gets its chunks declared dead.
+func (q *fastQueue) reaper(done <-chan struct{}) {
+	tick := time.NewTicker(min(fastDeadAfter/4, time.Second))
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			q.mu.Lock()
+			q.reap()
+			q.mu.Unlock()
+		}
+	}
+}
+
 func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (reuse bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -424,6 +494,12 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 		end := r.readTos[i]
 		if ok[i] {
 			end = it.last
+			if !it.probe {
+				q.chunkTimes = append(q.chunkTimes, time.Since(r.sentAt))
+				if len(q.chunkTimes) > 128 {
+					q.chunkTimes = q.chunkTimes[1:]
+				}
+			}
 		}
 		it.finished = append(it.finished, [2]uint{r.starts[i], end})
 		if it.covered() >= it.last {
@@ -441,9 +517,14 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			}
 			continue
 		}
+		// a range declared dead goes to the pieces at once instead of
+		// through more copies of the same range (nzblnk-turbo's rule)
+		if !ok[i] && it.dead {
+			it.fails = max(it.fails, q.retries+1)
+		}
+		// only a copy that read nothing counts against the range: one that
+		// delivered a part left a smaller rest, not a failure of the whole
 		if !ok[i] && !r.cancelled && r.readTos[i] < r.starts[i] {
-			// only a copy that read nothing counts against the range: one that
-			// delivered a part left a smaller rest, not a failure of the whole
 			it.fails++
 		}
 		if len(it.reqs) > 0 || it.queued {
@@ -519,6 +600,9 @@ func (q *fastQueue) recenter(c uint) {
 // work runs requests until the queue is done. read sends one request for the ranges and
 // reports which of them were read completely.
 func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int, asyncDrain bool, read func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error) {
+	reapDone := make(chan struct{})
+	go q.reaper(reapDone)
+	defer close(reapDone)
 	var wg sync.WaitGroup
 	for range int(ds.config.Connections) {
 		wg.Go(func() {
