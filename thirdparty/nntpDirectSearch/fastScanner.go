@@ -15,8 +15,10 @@ package nntpDirectSearch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpPool"
 	"github.com/Tensai75/nzbparser"
 	"github.com/Tensai75/subjectparser"
@@ -50,6 +53,14 @@ var (
 	fastDrain = 2 * time.Second  // answers in flight read out this long when the scan completes
 	fastIdleHedge = time.Second // a silent chunk at the scan tail is doubled this soon
 	fastDeadAfter = 8 * time.Second // a chunk silent this long although doubled is dead
+	// while no request at all gets data, the server or the line is probably
+	// down: failed copies blame the outage instead of their range, nothing new
+	// is sent for a pause that grows from 0.5 to 8 s, and after fastOutage
+	// without any data the scan ends as errServerDown (< 0 = never)
+	fastOutage = time.Minute
+	// the send pause during an outage grows from fastPauseMin to fastPauseMax
+	fastPauseMin = 500 * time.Millisecond
+	fastPauseMax = 8 * time.Second
 	// articles per XHDR request. A request has a large fixed cost on typical
 	// providers, but a scan that can stop early wastes whatever the in-flight
 	// chunks cover beyond the post - so searches read with small chunks and
@@ -167,6 +178,55 @@ type fastQueue struct {
 	inFlight       map[*fastReq]struct{}
 	drainCh        chan struct{} // closed when the scan starts draining
 	chunkTimes     []time.Duration // how long finished copies read, for the reaper's p90
+	// outage detection: while no request at all gets data the server or the
+	// line is probably down, so failures do not count against their ranges
+	lastOK     time.Time     // the last time any request got data
+	good       uint          // an article the server delivered (0 = none yet)
+	checking   bool          // an alive-probe request for good is out
+	aliveAt    time.Time     // when the probe last came: failures soon after are their ranges'
+	pauseUntil time.Time     // nothing new is sent before this
+	pause      time.Duration // the current send pause, 0.5 s doubling to 8 s
+	aliveProbe func(good uint) bool // re-reads a delivered article (nil: no probing)
+	fatal      error         // an error no retry can change, or errServerDown
+	// the timing knobs, copied at construction: the workers and the reaper may
+	// still run while a scan already returned, and the package-level vars are
+	// not safe to read from them
+	deadAfter, outage, pauseMin, pauseMax time.Duration
+}
+
+// errServerDown: no request got any data for fastOutage.
+var errServerDown = errors.New("scan: the server answered nothing")
+
+// failKind is why a request failed (nzblnk-turbo's classify).
+type failKind int
+
+const (
+	failRange  failKind = iota // this range, or our own abort: counted against the range
+	failServer                 // the connection or the server: an outage if nothing else gets data
+	failFinal                  // no retry can change it: the scan ends
+)
+
+// classifyError tells apart failures of a range, of the server, and of the
+// whole scan: a protocol code the server answers for a range only (400-409,
+// 502+) is its own failure while the rest is up - codes about login and
+// unknown commands end the scan, and a connection that broke or stalled is
+// the server's or the line's, not the range's.
+func classifyError(err error) failKind {
+	var ne nntp.Error
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, os.ErrDeadlineExceeded):
+		return failRange
+	case errors.As(err, &ne):
+		switch {
+		case ne.Code == 480 || ne.Code == 500 || ne.Code == 501: // login needed, command unknown
+			return failFinal
+		case ne.Code >= 400 && ne.Code < 410, ne.Code >= 502: // service down, temporary
+			return failServer
+		}
+		return failRange
+	}
+	return failServer // network, broken or stalled connection
 }
 
 // fastRescueParts/fastRescueMin: a chunk that keeps failing is split into
@@ -207,7 +267,8 @@ func splitFastItem(it *fastItem, from uint) []*fastItem {
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
-	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}, drainCh: make(chan struct{})}
+	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}, drainCh: make(chan struct{}), lastOK: time.Now(),
+		deadAfter: fastDeadAfter, outage: fastOutage, pauseMin: fastPauseMin, pauseMax: fastPauseMax}
 	q.cond = sync.NewCond(&q.mu)
 	q.open = len(items) + len(probes)
 	q.coverageOpen = len(items)
@@ -229,8 +290,20 @@ func (q *fastQueue) take(n int) []*fastItem {
 			return nil
 		}
 		q.reap()
-		var batch []*fastItem
 		now := time.Now()
+		if now.Before(q.pauseUntil) {
+			// an outage pause: nothing new is sent - the wait below wakes once
+			// a second, and the alive probe broadcasts when it clears it
+			t := time.AfterFunc(time.Second, func() {
+				q.mu.Lock()
+				q.cond.Broadcast()
+				q.mu.Unlock()
+			})
+			q.cond.Wait()
+			t.Stop()
+			continue
+		}
+		var batch []*fastItem
 		pick := func(it *fastItem) {
 			it.queued = false
 			it.sent = now
@@ -420,7 +493,7 @@ func (q *fastQueue) reap() {
 	now := time.Now()
 	// at least 3 times the p90 of the read times seen so far, so a slow but
 	// healthy server does not get its chunks reaped
-	deadAfter := fastDeadAfter
+	deadAfter := q.deadAfter
 	if p90 := q.chunkP90(); 3*p90 > deadAfter {
 		deadAfter = 3 * p90
 	}
@@ -459,7 +532,7 @@ func (q *fastQueue) chunkP90() time.Duration {
 // reaper runs reap until done closes: a scan whose workers all sit in dead
 // requests still gets its chunks declared dead.
 func (q *fastQueue) reaper(done <-chan struct{}) {
-	tick := time.NewTicker(min(fastDeadAfter/4, time.Second))
+	tick := time.NewTicker(min(q.deadAfter/4, time.Second))
 	defer tick.Stop()
 	for {
 		select {
@@ -471,6 +544,49 @@ func (q *fastQueue) reaper(done <-chan struct{}) {
 			q.mu.Unlock()
 		}
 	}
+}
+
+// isOutage tells whether a request sent at sent failed because the server or
+// the line is down rather than its range: no request got data since it was
+// sent, and the server did not deliver an article it delivered before in the
+// last 2 s either (asked in the background; until it answers, failures do not
+// count). Then nothing new is sent for a pause (0.5 s, doubling to 8 s), and
+// after fastOutage without data the scan ends. Holds q.mu (nzblnk-turbo's
+// outage rule).
+func (q *fastQueue) isOutage(err error, sent time.Time) bool {
+	if classifyError(err) != failServer || q.lastOK.After(sent) || time.Since(q.aliveAt) < 2*time.Second {
+		return false
+	}
+	if q.good > 0 && !q.checking && q.aliveProbe != nil {
+		q.checking = true
+		good, probe := q.good, q.aliveProbe
+		go func() {
+			alive := probe(good)
+			q.mu.Lock()
+			q.checking = false
+			if alive {
+				// the server answers: the next failures count, and there is no
+				// need to wait any longer
+				q.aliveAt = time.Now()
+				q.pauseUntil = time.Time{}
+			}
+			q.cond.Broadcast()
+			q.mu.Unlock()
+		}()
+	}
+	now := time.Now()
+	if !now.Before(q.pauseUntil) { // once per round, not for each request of it
+		q.pause = min(max(2*q.pause, q.pauseMin), q.pauseMax)
+		q.pauseUntil = now.Add(q.pause)
+	}
+	if q.outage > 0 && now.Sub(q.lastOK) > q.outage && now.Sub(q.aliveAt) > q.outage && q.fatal == nil {
+		q.fatal = fmt.Errorf("%w for %s (%v)", errServerDown, q.outage, err)
+		q.stopped = true
+		for r := range q.inFlight {
+			q.cancel(r)
+		}
+	}
+	return true
 }
 
 func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (reuse bool) {
@@ -501,6 +617,12 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 				}
 			}
 		}
+		if it.lastData.After(q.lastOK) { // any copy's data is the server's heartbeat
+			q.lastOK, q.pause = it.lastData, 0
+		}
+		if r.readTos[i] >= r.starts[i] {
+			q.good = r.readTos[i] // an article the server certainly has, for the alive probe
+		}
 		it.finished = append(it.finished, [2]uint{r.starts[i], end})
 		if it.covered() >= it.last {
 			// coverage complete: the first copy to close the range wins - even one
@@ -525,7 +647,20 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 		// only a copy that read nothing counts against the range: one that
 		// delivered a part left a smaller rest, not a failure of the whole
 		if !ok[i] && !r.cancelled && r.readTos[i] < r.starts[i] {
-			it.fails++
+			switch {
+			case classifyError(err) == failFinal:
+				if q.fatal == nil {
+					q.fatal = err
+				}
+				q.stopped = true
+				for other := range q.inFlight {
+					q.cancel(other)
+				}
+			case !it.dead && q.isOutage(err, r.sentAt):
+				// the server or the line, not the range: it keeps its retries
+			default:
+				it.fails++
+			}
 		}
 		if len(it.reqs) > 0 || it.queued {
 			continue // another copy is still running, or it is already queued again
@@ -687,6 +822,31 @@ func (q *fastQueue) requeue(items []*fastItem) {
 	}
 }
 
+// probeAlive re-reads an article the server delivered before on a connection of
+// its own: it answering proves the server is up and the failures around are
+// their ranges' own - no answer feeds the outage clock.
+func (ds *DirectSearch) probeAlive(ctx context.Context, good uint, stall time.Duration) bool {
+	pctx, cancel := context.WithTimeout(ctx, stall)
+	defer cancel()
+	conn, err := ds.scanConn(pctx)
+	if err != nil {
+		return false
+	}
+	conn.SetDeadline(time.Now().Add(stall))
+	results, err := conn.HeaderLinesPipelinedDetailed("Subject", [][2]int{{int(good), int(good)}}, func(i, n int, v []byte) error {
+		return nil
+	})
+	var ne nntp.Error
+	// any answered command proves the server up, even one that refused
+	answered := err == nil && len(results) == 1 && (results[0] == nil || errors.As(results[0], &ne))
+	if !answered {
+		conn.SetDeadline(time.Now())
+		conn.Close()
+	}
+	ds.pool.Put(conn)
+	return answered
+}
+
 // scanConn gets a connection in the current group; GROUP is sent only if the connection
 // is in another group.
 func (ds *DirectSearch) scanConn(ctx context.Context) (*nntpPool.NNTPConn, error) {
@@ -797,6 +957,8 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		}
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
+	stall := fastStall
+	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
 	hits := map[uint]struct{}{}
 	posts := &completeness{posts: map[string]*postFiles{}}
@@ -906,8 +1068,11 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	mu.Lock()
 	mu.Unlock()
 	q.mu.Lock()
-	failed, failedArticles := q.failed, q.failedArticles
+	fatal, failed, failedArticles := q.fatal, q.failed, q.failedArticles
 	q.mu.Unlock()
+	if fatal != nil {
+		return nil, fatal
+	}
 	ms.droppedRanges.Store(int64(failed))
 	totalArticles := uint64(last - first + 1)
 	if failedArticles*2 > totalArticles {
@@ -936,6 +1101,8 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 		ms.linesScannerWG.Go(ds.lineScanner)
 	}
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
+	stall := fastStall
+	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
 	seen := map[uint]struct{}{} // a line that arrives twice (two copies) is used once
 	ds.fastWorkers(ctx, q, 1, false, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
@@ -985,6 +1152,9 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	}
 	if ctx.Err() != nil {
 		return ErrMessageScannerCancelled
+	}
+	if q.fatal != nil {
+		return q.fatal
 	}
 	if q.failed > 0 {
 		return ErrRetrievingMessageOverview(ranges[0].first, ranges[len(ranges)-1].last, fmt.Errorf("%d of %d ranges failed", q.failed, len(ranges)))

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpPool"
 	"github.com/Tensai75/nzbparser"
 )
@@ -47,6 +48,10 @@ type fakeNNTP struct {
 	// or, with a gate, waits for it to close and then finishes the answer normally.
 	// lines < 0: answer normally
 	subjectHook   func(a, b int) (lines int, refuse, closeIt bool, gate <-chan struct{})
+	// the status code a refusing subjectHook answer carries: 503 says the
+	// server itself is down (an outage candidate), a 4xx outside 400-409
+	// refuses this range only
+	refuseCode    int
 	subjectMu     sync.Mutex
 	subjectRanges [][2]int // XHDR Subject ranges in the order they arrived
 	compressed    atomic.Int64
@@ -221,7 +226,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			if f.subjectHook != nil && !isDate {
 				linesBeforeFault, refuse, closeIt, gate := f.subjectHook(a, b)
 				if refuse {
-					fmt.Fprint(w, "503 internal error\r\n")
+					code := f.refuseCode
+					if code == 0 {
+						code = 503
+					}
+					fmt.Fprintf(w, "%d refused\r\n", code)
 					w.Flush()
 					continue
 				}
@@ -423,9 +432,9 @@ func newTestSearchContext(t *testing.T, f *fakeNNTP, ctx context.Context) (*Dire
 
 // shorter hedging and stall times for one test
 func quickTimes(t *testing.T, hedge, stall time.Duration) {
-	h, s, d, i, dd := fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter
-	fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter = hedge, stall, stall/10, hedge/4, hedge*3
-	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter = h, s, d, i, dd })
+	h, s, d, i, dd, o, pm, px := fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax
+	fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax = hedge, stall, stall/10, hedge/4, hedge*3, stall*3, hedge/2, hedge*5
+	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge, fastDeadAfter, fastOutage, fastPauseMin, fastPauseMax = h, s, d, i, dd, o, pm, px })
 }
 
 func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
@@ -541,7 +550,7 @@ func TestFastQueueSplitsFailingChunk(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("take returned %d items", len(items))
 	}
-	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("chunk failed"))
+	finishReq(q, items, make([]bool, len(items)), context.DeadlineExceeded)
 
 	if !chunk.done {
 		t.Fatal("failed parent chunk is still open")
@@ -571,7 +580,7 @@ func TestFastQueueSplitsFailingChunk(t *testing.T) {
 		if len(batch) != 1 {
 			t.Fatalf("rescue take returned %d items", len(batch))
 		}
-		finishReq(q, batch, []bool{false}, fmt.Errorf("piece failed"))
+		finishReq(q, batch, []bool{false}, context.DeadlineExceeded)
 	}
 	if q.failed != fastRescueParts || q.failedArticles != 1000 {
 		t.Fatalf("dropped coverage: %d ranges, %d articles", q.failed, q.failedArticles)
@@ -648,7 +657,7 @@ func TestFastQueueProbeFailureIsNotDroppedCoverage(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("take returned %d items", len(items))
 	}
-	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("probe failed"))
+	finishReq(q, items, make([]bool, len(items)), context.DeadlineExceeded)
 	if q.failed != 0 {
 		t.Fatalf("failed probe counted as dropped coverage: %d", q.failed)
 	}
@@ -659,9 +668,88 @@ func TestFastQueueProbeFailureIsNotDroppedCoverage(t *testing.T) {
 	chunk := &fastItem{first: 1, last: 100}
 	q = newFastQueue([]*fastItem{chunk}, nil, 0)
 	items = q.take(1)
-	finishReq(q, items, make([]bool, len(items)), fmt.Errorf("chunk failed"))
+	finishReq(q, items, make([]bool, len(items)), context.DeadlineExceeded)
 	if q.failed != 1 {
 		t.Fatalf("failed chunk not counted as dropped coverage: %d", q.failed)
+	}
+}
+
+// every request dying while nothing arrives anywhere is the server's fault,
+// not the ranges': the failures pause the sends for a growing moment but do not
+// burn the ranges' retries, so the scan resumes when the server answers again
+func TestFastScanTransientOutageKeepsRetries(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 2*time.Second) // outage window 6 s
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.noCompress = true
+	var calls atomic.Int64
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		switch n := calls.Add(1); {
+		case n == 1:
+			return 100, false, true, nil // a part arrives, then the line dies: good is set
+		case n <= 7:
+			return 0, false, true, nil // the outage: everything drops, the probe too
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	if err != nil {
+		t.Fatalf("scan failed across a transient outage: %v", err)
+	}
+	if got := ds.GetLinesRead(); got != 2500 {
+		t.Fatalf("read %d subjects after the outage, want all 2500", got)
+	}
+	// the drops cost the range nothing: every request after the partial read is
+	// a plain retry of the unread rest - never a rescue piece (single-article
+	// requests are the alive probe)
+	for _, r := range f.subjectRequests() {
+		if r != [2]int{1, 2500} && r != [2]int{101, 2500} && r[0] != r[1] {
+			t.Fatalf("the outage burned the range's retries into a split: %v", r)
+		}
+	}
+}
+
+// a server that answers nothing at all ends the scan as errServerDown once the
+// outage window has passed - not as a pile of failed ranges
+func TestFastScanDeadServerIsOutage(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 1*time.Second) // outage window 3 s
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		return 0, false, true, nil // every answer dies on the wire
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	_, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	if !errors.Is(err, errServerDown) {
+		t.Fatalf("scan error = %v, want errServerDown", err)
+	}
+}
+
+func TestClassifyError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want failKind
+	}{
+		{context.Canceled, failRange},
+		{context.DeadlineExceeded, failRange},
+		{nntp.Error{Code: 423, Msg: "no such article"}, failRange},
+		{nntp.Error{Code: 430, Msg: "no such article"}, failRange},
+		{nntp.Error{Code: 400, Msg: "service discontinued"}, failServer},
+		{nntp.Error{Code: 502, Msg: "no permission"}, failServer},
+		{nntp.Error{Code: 503, Msg: "internal error"}, failServer},
+		{nntp.Error{Code: 480, Msg: "auth required"}, failFinal},
+		{nntp.Error{Code: 500, Msg: "command not understood"}, failFinal},
+		{nntp.Error{Code: 501, Msg: "unknown command"}, failFinal},
+		{io.EOF, failServer},
+		{nntp.ProtocolError("connection closed"), failServer},
+		{fmt.Errorf("anything else"), failServer},
+	} {
+		if got := classifyError(tc.err); got != tc.want {
+			t.Errorf("classifyError(%v) = %d, want %d", tc.err, got, tc.want)
+		}
 	}
 }
 
@@ -1212,6 +1300,9 @@ func TestFastScanRescueSplitsOnlyUnreadRest(t *testing.T) {
 	f := newFakeNNTP()
 	f.hangChunk = 0
 	f.noCompress = true
+	// a refusal of this range only: it counts against the chunk even while
+	// the outage detection watches the server - a 503 would not
+	f.refuseCode = 430
 	var mu atomic.Int64 // overlapping requests: first drops with progress, the next four refuse
 	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
 		if a >= 1 && b <= 2500 {
@@ -1237,7 +1328,9 @@ func TestFastScanRescueSplitsOnlyUnreadRest(t *testing.T) {
 	// split into pieces that start after the received prefix, never before it
 	var pieceReqs [][2]int
 	for _, r := range f.subjectRequests() {
-		if r[1]-r[0]+1 < 1500 { // the pieces are smaller than the unread rest was
+		// a single-article request is the outage alive probe re-reading a
+		// delivered article, not a rescue piece
+		if r[1]-r[0]+1 < 1500 && r[0] != r[1] {
 			pieceReqs = append(pieceReqs, r)
 		}
 	}
@@ -1515,7 +1608,7 @@ func TestFastQueueFailedArticlesCountOnlyUnread(t *testing.T) {
 	it.set(500) // delivered bits, as the scan callback would record them
 	it.set(1000)
 	q.mu.Unlock()
-	q.finish(r, []bool{false}, fmt.Errorf("dropped"), func(string) {})
+	q.finish(r, []bool{false}, context.DeadlineExceeded, func(string) {})
 
 	// the copy delivered a part, so its failure does not count and the chunk is retried
 	if chunk.done {
@@ -1533,7 +1626,7 @@ func TestFastQueueFailedArticlesCountOnlyUnread(t *testing.T) {
 	if r.starts[0] != 1001 {
 		t.Fatalf("retry starts at %d, want 1001", r.starts[0])
 	}
-	q.finish(r, []bool{false}, fmt.Errorf("dropped"), func(string) {})
+	q.finish(r, []bool{false}, context.DeadlineExceeded, func(string) {})
 	if !chunk.done {
 		t.Fatal("chunk was not given up")
 	}
