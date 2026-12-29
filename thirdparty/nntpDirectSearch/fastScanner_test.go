@@ -38,7 +38,8 @@ type fakeNNTP struct {
 	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
 	dateRequestsMu sync.Mutex
 	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
-	noCompress     bool     // the server rejects XFEATURE COMPRESS
+	accepted       atomic.Int64 // connections the server accepted
+	noCompress     bool          // the server rejects XFEATURE COMPRESS
 	xzCaps         bool     // like noCompress, but CAPABILITIES lists XZHDR/XZVER and those commands work compressed
 	// subjectHook, if set, injects faults into XHDR Subject answers: refuse
 	// answers 503 at once; otherwise lines >= 0 sends that many lines, then the
@@ -125,6 +126,7 @@ func (f *fakeNNTP) serve(t *testing.T, l net.Listener) {
 		if err != nil {
 			return
 		}
+		f.accepted.Add(1)
 		go f.handle(c)
 	}
 }
@@ -421,9 +423,9 @@ func newTestSearchContext(t *testing.T, f *fakeNNTP, ctx context.Context) (*Dire
 
 // shorter hedging and stall times for one test
 func quickTimes(t *testing.T, hedge, stall time.Duration) {
-	h, s := fastHedge, fastStall
-	fastHedge, fastStall = hedge, stall
-	t.Cleanup(func() { fastHedge, fastStall = h, s })
+	h, s, d := fastHedge, fastStall, fastDrain
+	fastHedge, fastStall, fastDrain = hedge, stall, stall/10
+	t.Cleanup(func() { fastHedge, fastStall, fastDrain = h, s, d })
 }
 
 func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
@@ -782,8 +784,11 @@ func TestFastQueueProbesDoNotExtendFinishedCoverage(t *testing.T) {
 	if !q.stopped {
 		t.Fatal("queue did not stop after chunk coverage finished")
 	}
-	if !probeReq.cancelled {
-		t.Fatal("unfinished probe was not cancelled")
+	if probeReq.cancelled {
+		t.Fatal("unfinished probe was cancelled instead of read out")
+	}
+	if !q.draining {
+		t.Fatal("queue is not draining after coverage finished")
 	}
 }
 
@@ -904,6 +909,59 @@ func TestFastChunkSweep(t *testing.T) {
 		}
 		t.Logf("full scan, chunk %5d: scan %6.1fs, XHDR reqs %d, articles %d",
 			chunk, elapsed.Seconds(), f.xhdrCalls.Load(), f.xhdrArts.Load())
+	}
+}
+
+// When the scan completes with answers still in flight, it does not wait for
+// them to read out: the drains finish in the background while the scan result
+// is already being built. A drain stuck mid-answer must not block the scan end.
+func TestFastScanCompletionDoesNotWaitForDrains(t *testing.T) {
+	quickTimes(t, 300*time.Millisecond, 20*time.Second)
+	d := fastDrain
+	fastDrain = 10 * time.Second // a synchronous scan end would wait this out measurably
+	t.Cleanup(func() { fastDrain = d })
+
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	never := make(chan struct{})
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		if b < 65001 || a > 80000 {
+			// chunks away from the post stall mid-answer: their connections cannot
+			// finish draining, while the post chunk and its pipelined neighbours can
+			return 50, false, false, never
+		}
+		return -1, false, false, nil
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	start := time.Now()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{Center: 75000, StopWhenComplete: true}, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if elapsed > 5*time.Second {
+		t.Fatalf("scan end waited %v although drains were still stuck", elapsed)
+	}
+}
+
+// The drained connections come back clean, so the scan end does not cost a
+// round of cuts and re-dials: the server sees roughly the initial pool only.
+func TestFastScanCompletionReusesDrainedConnections(t *testing.T) {
+	quickTimes(t, 300*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{Center: 75000, StopWhenComplete: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	t.Logf("server accepted %d connections", f.accepted.Load())
+	if got := f.accepted.Load(); got > 12 {
+		t.Fatalf("server accepted %d connections: scan-end cuts forced re-dials", got)
 	}
 }
 
@@ -1326,5 +1384,55 @@ func TestFastQueueFailedArticlesCountOnlyUnread(t *testing.T) {
 	}
 	if q.failedArticles != 1500 {
 		t.Fatalf("failedArticles %d, want 1500 (2500 minus the 1000 read)", q.failedArticles)
+	}
+}
+
+// at natural completion a copy with little unread is read out (not cancelled),
+// one with a nearly full answer ahead of it is cut: the grace is cheaper there
+func TestFastQueueSoftStopDrainsInFlight(t *testing.T) {
+	chunk := &fastItem{first: 1, last: 2500}
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	// a second copy of the same chunk
+	q.mu.Lock()
+	chunk.hedged = false
+	q.mu.Unlock()
+	batch2 := q.take(1)
+	if len(batch2) != 1 {
+		t.Fatalf("no hedge copy handed out: %v", batch2)
+	}
+	r2 := &fastReq{items: batch2}
+	q.start(r2)
+
+	q.softStop()
+	if !q.stopped || !q.draining {
+		t.Fatal("soft stop did not leave the queue stopped and draining")
+	}
+	// no copy is cancelled: every answer in flight is read out so its
+	// connection returns to the pool clean instead of counting server-side
+	if r.cancelled || r2.cancelled {
+		t.Fatal("soft stop cancelled a copy instead of draining it")
+	}
+
+	// take hands nothing out once the scan drains
+	if batch3 := q.take(1); batch3 != nil {
+		t.Fatalf("take handed out work while draining: %v", batch3)
+	}
+
+	// a hard stop still cancels what is in flight
+	q2 := newFastQueue([]*fastItem{{first: 1, last: 100}}, nil, 0)
+	b3 := q2.take(1)
+	r3 := &fastReq{items: b3}
+	q2.start(r3)
+	q2.stop()
+	if !r3.cancelled {
+		t.Fatal("hard stop did not cancel the copy in flight")
+	}
+	if q2.draining {
+		t.Fatal("hard stop left the queue in drain mode")
 	}
 }

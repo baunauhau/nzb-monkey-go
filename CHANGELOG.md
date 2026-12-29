@@ -2,6 +2,8 @@
 
 #### Unreleased
 
+- directsearch: a scan that completes on its own no longer cuts the answers still in flight - the workers read them out in the background while the next phase already starts, so the connections return to the pool clean instead of counting server-side through the abort grace. Measured in the latency harness: an early-stop scan at the production chunk size drops from the 3.6 s grace floor to 1.3 s, and a scan end no longer costs a round of re-dials
+
 - nntp: a pipelined range whose compressed answer was cut no longer counts as read when the pipeline dies before the missing tail could be re-asked - the articles of the tail were silently skipped before, now the scan keeps only what truly arrived
 
 

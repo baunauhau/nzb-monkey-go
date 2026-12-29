@@ -47,6 +47,7 @@ type FastScanOptions struct {
 var (
 	fastHedge = 4 * time.Second  // a request without an answer this long is sent again
 	fastStall = 20 * time.Second // a request that receives nothing this long fails
+	fastDrain = 2 * time.Second  // answers in flight read out this long when the scan completes
 	// articles per XHDR request. A request has a large fixed cost on typical
 	// providers, but a scan that can stop early wastes whatever the in-flight
 	// chunks cover beyond the post - so searches read with small chunks and
@@ -154,10 +155,12 @@ type fastQueue struct {
 	open           int  // items not done yet
 	coverageOpen   int  // chunks (not probes) whose coverage is not decided yet
 	stopped        bool // complete post found, coverage finished, or fatal error
+	draining       bool // the scan completed on its own: answers in flight read out instead of being cut
 	retries        int
 	failed         int
 	failedArticles uint64
 	inFlight       map[*fastReq]struct{}
+	drainCh        chan struct{} // closed when the scan starts draining
 }
 
 // fastRescueParts/fastRescueMin: a chunk that keeps failing is split into
@@ -198,7 +201,7 @@ func splitFastItem(it *fastItem, from uint) []*fastItem {
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
-	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}}
+	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}, drainCh: make(chan struct{})}
 	q.cond = sync.NewCond(&q.mu)
 	q.open = len(items) + len(probes)
 	q.coverageOpen = len(items)
@@ -326,11 +329,36 @@ func (q *fastQueue) coverageFinished() {
 	if q.coverageOpen != 0 || q.stopped {
 		return
 	}
+	q.softStopLocked()
+}
+
+// softStopLocked ends the scan because it completed on its own (caller holds
+// q.mu): nothing new is handed out, but the answers in flight are read out
+// instead of cut. A connection cut in the middle of an answer counts on the
+// server for a moment and its pool slot is then held for the abort grace -
+// with every connection in flight at scan end, the next phase waits out that
+// grace. Reading the answers out returns the connections clean. fastDrain
+// bounds the wait: an answer not read out by then is cut after all.
+func (q *fastQueue) softStopLocked() {
+	if q.stopped {
+		return
+	}
 	q.stopped = true
+	q.draining = true
+	close(q.drainCh)
 	for r := range q.inFlight {
-		q.cancel(r)
+		if r.conn != nil && r.conn.Conn != nil {
+			r.conn.SetReadDeadline(time.Now().Add(fastDrain))
+		}
 	}
 	q.cond.Broadcast()
+}
+
+// softStop is softStopLocked for callers without q.mu.
+func (q *fastQueue) softStop() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.softStopLocked()
 }
 
 // cancel interrupts a request in flight (caller holds q.mu); its worker discards the
@@ -381,8 +409,10 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			if !it.probe {
 				q.coverageOpen--
 			}
-			for _, other := range it.reqs { // the slower copies are not needed any more
-				q.cancel(other)
+			if !q.draining { // while draining the other copies read out on purpose
+				for _, other := range it.reqs { // the slower copies are not needed any more
+					q.cancel(other)
+				}
 			}
 			continue
 		}
@@ -463,7 +493,7 @@ func (q *fastQueue) recenter(c uint) {
 
 // work runs requests until the queue is done. read sends one request for the ranges and
 // reports which of them were read completely.
-func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int, read func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error) {
+func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int, asyncDrain bool, read func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error) {
 	var wg sync.WaitGroup
 	for range int(ds.config.Connections) {
 		wg.Go(func() {
@@ -515,7 +545,20 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 			}
 		})
 	}
-	wg.Wait()
+	if !asyncDrain {
+		wg.Wait()
+		return
+	}
+	// Once the scan drains, nothing but reading out the answers in flight is
+	// left: return now and let the workers finish in the background. Their
+	// connections trickle back into the pool while the next phase already runs,
+	// instead of the phase waiting first for the drains and then starting.
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-q.drainCh:
+	}
 }
 
 // requeue puts ranges back that could not be sent because no connection was
@@ -651,7 +694,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	recentered := false
 	ms := ds.messageScanner
 
-	ds.fastWorkers(ctx, q, fastDepth, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
+	ds.fastWorkers(ctx, q, fastDepth, true, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		items := r.items
 		matcher := newHeaderMatcher(header)
 		ranges := make([][2]int, len(items))
@@ -660,12 +703,20 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		}
 		lines := 0
 		results, callErr := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
-			if lines++; lines%500 == 0 {
-				conn.SetReadDeadline(time.Now().Add(fastStall))
-			}
+			lines++
 			it := items[i]
 			nu := uint(n)
 			q.mu.Lock()
+			if q.draining {
+				// the scan is over and this answer is only read out so the
+				// connection returns clean: the lines themselves are useless
+				q.mu.Unlock()
+				return nil
+			}
+			if lines%500 == 0 {
+				// inside q.mu so it cannot override a drain deadline
+				conn.SetReadDeadline(time.Now().Add(fastStall))
+			}
 			if r.cancelled || it.done || nu < r.starts[i] || nu > it.last {
 				// a line of a copy another copy already won, or outside the part
 				// this copy was sent for: nothing it could still add
@@ -691,6 +742,13 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			select {
+			case <-q.drainCh:
+				// the scan ended while this line was in flight: dropping the hit
+				// keeps the returned hit map free of concurrent writes
+				return nil
+			default:
+			}
 			if _, seen := hits[uint(n)]; seen {
 				return nil
 			}
@@ -709,7 +767,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				go q.recenter(uint(n))
 			}
 			if opts.StopWhenComplete && posts.complete() {
-				go q.stop()
+				go q.softStop()
 			}
 			return nil
 		})
@@ -734,10 +792,17 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	if ctx.Err() != nil {
 		return nil, ErrMessageScannerCancelled
 	}
-	ms.droppedRanges.Store(int64(q.failed))
+	// workers may still be draining in the background: their hit inserts hold
+	// mu, so locking it once here is the join that keeps the returned map safe
+	mu.Lock()
+	mu.Unlock()
+	q.mu.Lock()
+	failed, failedArticles := q.failed, q.failedArticles
+	q.mu.Unlock()
+	ms.droppedRanges.Store(int64(failed))
 	totalArticles := uint64(last - first + 1)
-	if q.failedArticles*2 > totalArticles {
-		return nil, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", q.failedArticles, totalArticles, q.failed))
+	if failedArticles*2 > totalArticles {
+		return nil, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", failedArticles, totalArticles, failed))
 	}
 	return hits, nil
 }
@@ -764,12 +829,16 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
 	var mu sync.Mutex
 	seen := map[uint]struct{}{} // a line that arrives twice (two copies) is used once
-	ds.fastWorkers(ctx, q, 1, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
+	ds.fastWorkers(ctx, q, 1, false, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		lines := 0
 		var batch []string
 		err := conn.OverviewLines(int(r.starts[0]), int(r.items[0].last), func(l []byte) error {
 			if lines++; lines%500 == 0 {
-				conn.SetReadDeadline(time.Now().Add(fastStall))
+				q.mu.Lock()
+				if !q.draining { // do not override a drain deadline
+					conn.SetReadDeadline(time.Now().Add(fastStall))
+				}
+				q.mu.Unlock()
 			}
 			n, err := strconv.ParseUint(string(l[:max(0, indexTab(l))]), 10, 64)
 			if err != nil {
