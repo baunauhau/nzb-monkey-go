@@ -54,6 +54,8 @@ type fakeNNTP struct {
 	refuseCode    int
 	subjectMu     sync.Mutex
 	subjectRanges [][2]int // XHDR Subject ranges in the order they arrived
+	xoverMu       sync.Mutex
+	xoverRanges   [][2]int // XOVER ranges in the order they arrived
 	compressed    atomic.Int64
 	xzReqs        atomic.Int64 // XZHDR/XZVER requests
 	plainReads    atomic.Int64 // plain XHDR/XOVER requests (0 on an xz-only server)
@@ -337,6 +339,9 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			var a, b int
 			fmt.Sscanf(cmd[1], "%d-%d", &a, &b)
 			f.xoverReqs.Add(1)
+			f.xoverMu.Lock()
+			f.xoverRanges = append(f.xoverRanges, [2]int{a, b})
+			f.xoverMu.Unlock()
 			hang := f.overHang != 0 && a <= f.overHang && f.overHang <= b && f.overHung.CompareAndSwap(false, true)
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {
@@ -635,6 +640,33 @@ func TestFastScanProbing(t *testing.T) {
 }
 
 // phase 2: an overview range that hangs midway is sent again and the NZB is complete
+// the overview heartbeat: a copy that delivered lines before it died leaves
+// coverage, so the next copy resumes after them instead of re-reading - and its
+// data feeds the outage detection, without which every dead connection in
+// phase 2 would look like a server outage
+func TestFastOverviewsCoverageResumesAfterDeliveredLines(t *testing.T) {
+	quickTimes(t, 300*time.Millisecond, 20*time.Second)
+	f := newFakeNNTP()
+	f.hangChunk = 0
+	f.overHang = 70047 // lines for 70010-70046, then silence
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{Center: 75000, StopWhenComplete: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	resumed := false
+	for _, r := range f.xoverRanges {
+		if r[0] >= 70047 && r[0] <= 70158 {
+			resumed = true
+		}
+	}
+	if !resumed {
+		t.Fatalf("no XOVER copy resumed after the delivered prefix: %v", f.xoverRanges)
+	}
+}
+
 func TestFastOverviewsHedged(t *testing.T) {
 	quickTimes(t, 300*time.Millisecond, 20*time.Second)
 	f := newFakeNNTP()

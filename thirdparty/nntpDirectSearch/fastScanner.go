@@ -497,11 +497,15 @@ func (q *fastQueue) reap() {
 	if p90 := q.chunkP90(); 3*p90 > deadAfter {
 		deadAfter = 3 * p90
 	}
-	for _, its := range [][]*fastItem{q.items, q.probes, q.retry} {
-		for _, it := range its {
-			if it.done || it.dead || it.probe || len(it.reqs) == 0 {
+	// the requests in flight are the authoritative list of what can be reaped
+	// at all: pieces queued again are not in any item slice any more
+	seen := map[*fastItem]bool{}
+	for r := range q.inFlight {
+		for _, it := range r.items {
+			if seen[it] || it.done || it.dead || it.probe || len(it.reqs) == 0 {
 				continue
 			}
+			seen[it] = true
 			last := it.sent
 			if it.lastData.After(last) {
 				last = it.lastData
@@ -1107,7 +1111,6 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	seen := map[uint]struct{}{} // a line that arrives twice (two copies) is used once
 	ds.fastWorkers(ctx, q, 1, false, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		lines := 0
-		var batch []string
 		err := conn.OverviewLines(int(r.starts[0]), int(r.items[0].last), func(l []byte) error {
 			if lines++; lines%500 == 0 {
 				q.mu.Lock()
@@ -1120,29 +1123,40 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 			if err != nil {
 				return nil
 			}
-			if _, hit := hits[uint(n)]; hit {
-				batch = append(batch, string(l))
+			// the server heartbeat, as in phase 1: without it every connection
+			// failure looks like an outage although the server answers away
+			q.mu.Lock()
+			if nu := uint(n); r.readTos[0] < nu {
+				r.readTos[0] = nu
 			}
-			return nil
+			r.items[0].lastData = time.Now()
+			q.mu.Unlock()
+			if _, hit := hits[uint(n)]; !hit {
+				return nil
+			}
+			// hits go to the scanner at once, not in a batch at the copy's end:
+			// coverage may then count the line as read - a copy stalling later
+			// cannot take the lines it already delivered with it
+			mu.Lock()
+			_, dup := seen[uint(n)]
+			if !dup {
+				seen[uint(n)] = struct{}{}
+			}
+			mu.Unlock()
+			if dup {
+				return nil
+			}
+			select {
+			case ms.linesScannerChannel <- string(l):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		})
 		if err != nil {
 			return err
 		}
 		ok[0] = true
-		mu.Lock()
-		defer mu.Unlock()
-		for _, l := range batch {
-			n, _ := strconv.ParseUint(l[:indexTab([]byte(l))], 10, 64)
-			if _, dup := seen[uint(n)]; dup {
-				continue
-			}
-			seen[uint(n)] = struct{}{}
-			select {
-			case ms.linesScannerChannel <- l:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
 		return nil
 	})
 	close(ms.linesScannerChannel)
