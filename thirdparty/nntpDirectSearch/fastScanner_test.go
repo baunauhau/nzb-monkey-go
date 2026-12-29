@@ -423,9 +423,9 @@ func newTestSearchContext(t *testing.T, f *fakeNNTP, ctx context.Context) (*Dire
 
 // shorter hedging and stall times for one test
 func quickTimes(t *testing.T, hedge, stall time.Duration) {
-	h, s, d := fastHedge, fastStall, fastDrain
-	fastHedge, fastStall, fastDrain = hedge, stall, stall/10
-	t.Cleanup(func() { fastHedge, fastStall, fastDrain = h, s, d })
+	h, s, d, i := fastHedge, fastStall, fastDrain, fastIdleHedge
+	fastHedge, fastStall, fastDrain, fastIdleHedge = hedge, stall, stall/10, hedge/4
+	t.Cleanup(func() { fastHedge, fastStall, fastDrain, fastIdleHedge = h, s, d, i })
 }
 
 func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
@@ -915,6 +915,60 @@ func TestFastChunkSweep(t *testing.T) {
 // When the scan completes with answers still in flight, it does not wait for
 // them to read out: the drains finish in the background while the scan result
 // is already being built. A drain stuck mid-answer must not block the scan end.
+// Once nothing new is left to send, a silent chunk is doubled after the short
+// idle threshold, not the regular hedge time: the tail waits on it anyway.
+func TestFastQueueIdleHedge(t *testing.T) {
+	quickTimes(t, 400*time.Millisecond, 20*time.Second) // idle hedge: 100ms
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	// silent longer than the idle threshold but not the hedge time
+	q.mu.Lock()
+	r.items[0].sent = time.Now().Add(-200 * time.Millisecond)
+	q.mu.Unlock()
+
+	start := time.Now()
+	batch2 := q.take(1)
+	if len(batch2) != 1 || batch2[0] != chunk {
+		t.Fatalf("no idle-hedge copy handed out at the tail: %v", batch2)
+	}
+	// the copy comes out at the idle time, not when the regular hedge time (400ms
+	// of silence) would fire
+	if took := time.Since(start); took > 250*time.Millisecond {
+		t.Fatalf("idle-hedge copy waited %v, near the regular hedge time", took)
+	}
+}
+
+// While new work remains, the same silent chunk keeps the regular hedge time:
+// the shorter threshold is only for the tail.
+func TestFastQueueNoIdleHedgeWithPendingWork(t *testing.T) {
+	quickTimes(t, 400*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	pending := &fastItem{first: 2501, last: 5000, queued: true}
+	q := newFastQueue([]*fastItem{chunk, pending}, nil, 0)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	q.mu.Lock()
+	r.items[0].sent = time.Now().Add(-200 * time.Millisecond)
+	q.mu.Unlock()
+
+	// pending work exists: take hands it out instead of doubling the silent chunk
+	batch2 := q.take(1)
+	if len(batch2) != 1 || batch2[0] != pending {
+		t.Fatalf("expected the pending chunk, got %v", batch2)
+	}
+	if r.items[0].hedged {
+		t.Fatal("silent chunk was doubled although new work remained")
+	}
+}
+
 func TestFastScanCompletionDoesNotWaitForDrains(t *testing.T) {
 	quickTimes(t, 300*time.Millisecond, 20*time.Second)
 	d := fastDrain

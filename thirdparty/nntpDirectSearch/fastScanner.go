@@ -48,6 +48,7 @@ var (
 	fastHedge = 4 * time.Second  // a request without an answer this long is sent again
 	fastStall = 20 * time.Second // a request that receives nothing this long fails
 	fastDrain = 2 * time.Second  // answers in flight read out this long when the scan completes
+	fastIdleHedge = time.Second // a silent chunk at the scan tail is doubled this soon
 	// articles per XHDR request. A request has a large fixed cost on typical
 	// providers, but a scan that can stop early wastes whatever the in-flight
 	// chunks cover beyond the post - so searches read with small chunks and
@@ -230,7 +231,13 @@ func (q *fastQueue) take(n int) []*fastItem {
 			batch = append(batch, it)
 		}
 		// a copy of the oldest silent request: one that received nothing for
-		// fastHedge (a copy reading along fine is not doubled, however slow it is)
+		// fastHedge (a copy reading along fine is not doubled, however slow it is).
+		// With nothing new left to send the tail waits on its slowest chunk anyway,
+		// so a silent chunk is doubled after only fastIdleHedge then.
+		hedge := fastHedge
+		if !q.hasPending() {
+			hedge = min(hedge, fastIdleHedge)
+		}
 		var slow *fastItem
 		for r := range q.inFlight {
 			for _, it := range r.items {
@@ -241,7 +248,7 @@ func (q *fastQueue) take(n int) []*fastItem {
 				if it.lastData.After(it.sent) {
 					quiet = now.Sub(it.lastData)
 				}
-				if quiet > fastHedge && (slow == nil || it.sent.Before(slow.sent)) {
+				if quiet > hedge && (slow == nil || it.sent.Before(slow.sent)) {
 					slow = it
 				}
 			}
@@ -295,6 +302,24 @@ func (q *fastQueue) pop() *fastItem {
 		}
 	}
 	return nil
+}
+
+// hasPending reports whether pop would hand out an item: anything queued that
+// is not done yet. Holds q.mu.
+func (q *fastQueue) hasPending() bool {
+	for _, its := range [][]*fastItem{q.probes, q.retry} {
+		for _, it := range its {
+			if it.queued && !it.done {
+				return true
+			}
+		}
+	}
+	for _, it := range q.items[q.next:] {
+		if it.queued && !it.done {
+			return true
+		}
+	}
+	return false
 }
 
 func (q *fastQueue) start(r *fastReq) {
