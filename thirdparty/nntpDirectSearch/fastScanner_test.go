@@ -65,6 +65,9 @@ type fakeNNTP struct {
 	xoverReqs     atomic.Int64
 	xhdrCalls     atomic.Int64
 	xhdrArts      atomic.Int64
+
+	// xoverHook, if set, makes an XOVER answer come after delay, and without lines if empty
+	xoverHook func(a, b int) (empty bool, delay time.Duration)
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -350,6 +353,15 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			f.xoverMu.Lock()
 			f.xoverRanges = append(f.xoverRanges, [2]int{a, b})
 			f.xoverMu.Unlock()
+			if f.xoverHook != nil {
+				empty, delay := f.xoverHook(a, b)
+				w.Flush()
+				time.Sleep(delay)
+				if empty {
+					send("224", "")
+					break
+				}
+			}
 			hang := f.overHang != 0 && a <= f.overHang && f.overHang <= b && f.overHung.CompareAndSwap(false, true)
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {

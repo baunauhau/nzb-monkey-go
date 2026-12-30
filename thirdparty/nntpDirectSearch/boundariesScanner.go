@@ -133,7 +133,7 @@ func (ds *DirectSearch) BoundariesScanner(startDate, endDate time.Time, iteratio
 	if ds.config.BoundariesScannerStep < (ds.groupLastArticle - ds.groupFirstArticle) {
 		firstProbeEnd = ds.groupFirstArticle + ds.config.BoundariesScannerStep
 	}
-	firstMessages, err := ds.overview(ds.groupFirstArticle, firstProbeEnd)
+	firstMessages, err := ds.edgeOverview(ds.groupFirstArticle, firstProbeEnd, true)
 	if err != nil {
 		return BoundariesScannerResult{}, err
 	}
@@ -152,7 +152,7 @@ func (ds *DirectSearch) BoundariesScanner(startDate, endDate time.Time, iteratio
 	if ds.groupLastArticle > ds.config.BoundariesScannerStep {
 		lastProbeStart = ds.groupLastArticle - ds.config.BoundariesScannerStep
 	}
-	lastMessages, err := ds.overview(lastProbeStart, ds.groupLastArticle)
+	lastMessages, err := ds.edgeOverview(lastProbeStart, ds.groupLastArticle, false)
 	if err != nil {
 		return BoundariesScannerResult{}, err
 	}
@@ -447,6 +447,37 @@ func (ds *DirectSearch) findMessageByDate(searchForFirst bool) boundariesScanner
 	return boundariesScannerResult{0, time.Time{}, search.noResultError}
 }
 
+// boundaryEdgeSteps: how many probe ranges the scan tries from a group's edge inward
+// when they come back empty (the first articles of a group are often expired although
+// the group's low mark still names them).
+const boundaryEdgeSteps = 5
+
+// edgeOverview reads the overviews at a group's edge: the range first..last, and if it
+// holds no articles, the next ones inward (forward from the first article, backward from
+// the last), at most boundaryEdgeSteps ranges.
+func (ds *DirectSearch) edgeOverview(first, last uint, forward bool) ([]nntp.MessageOverview, error) {
+	size := last - first
+	for range boundaryEdgeSteps {
+		results, err := ds.overview(first, last)
+		if err != nil || len(results) > 0 {
+			return results, err
+		}
+		ds.log(fmt.Sprintf("No articles in %d - %d at the group's edge, probing further inward", first, last))
+		if forward {
+			if last >= ds.groupLastArticle {
+				break
+			}
+			first, last = last+1, min(last+1+size, ds.groupLastArticle)
+		} else {
+			if first <= ds.groupFirstArticle {
+				break
+			}
+			first, last = max(ds.groupFirstArticle, first-1-min(size, first-1)), first-1
+		}
+	}
+	return nil, nil
+}
+
 // overview fetches message overviews for the given range with retries and context cancellation support.
 func (ds *DirectSearch) overview(overviewStart, overviewEnd uint) (results []nntp.MessageOverview, err error) {
 	for range ds.config.OverviewRetries {
@@ -475,6 +506,9 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	overviews := sync.WaitGroup{}
 	var lastError atomic.Value
 	var timedOut atomic.Uint64
+	// empty: tries answered without lines. An empty answer is taken only if no try
+	// brings lines: one backend may answer a range empty that another one serves.
+	var empty atomic.Uint64
 	for range ds.config.OverviewRetries {
 		overviews.Go(func() {
 			conn, err := ds.getConn(ctx)
@@ -521,6 +555,10 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 				}
 			}
 			healthy = true
+			if len(messages) == 0 {
+				empty.Add(1)
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -536,6 +574,9 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	select {
 	case messageOverview, ok := <-messagesChannel:
 		if !ok {
+			if empty.Load() > 0 {
+				return nil, nil
+			}
 			if timedOut.Load() == uint64(ds.config.OverviewRetries) {
 				return nil, ErrAllRequestsTimedOut
 			}
@@ -559,6 +600,9 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	case <-ctx.Done():
 		if ctx.Err() != context.DeadlineExceeded {
 			return nil, ctx.Err()
+		}
+		if empty.Load() > 0 { // the others never answered: the empty answer stands
+			return nil, nil
 		}
 		ds.log(fmt.Sprintf("All overview requests timed out for range %d - %d", begin, end))
 		return nil, ErrAllRequestsTimedOut
