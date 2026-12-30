@@ -170,20 +170,20 @@ type fastReq struct {
 // log line: how many copies went out, how much of them was speculative or
 // repeated work, and how often the outage and reaper machinery engaged.
 type FastScanStats struct {
-	Requests  int // copies sent in total
-	Hedges    int // speculative extra copies of silent or slow ranges
-	Retries   int // copies sent again after a failure
-	Reaped    int // ranges declared dead while still silent
-	Splits    int // chunks read in pieces after repeated failures
-	Pauses    int // outage pause rounds engaged
-	Probes    int // alive probes sent
-	ProbeOK   int // alive probes the server answered
+	Requests    int // copies sent in total
+	Hedges      int // speculative extra copies of silent or slow ranges
+	Retries     int // copies sent again after a failure
+	Reaped      int // ranges declared dead while still silent
+	Splits      int // chunks read in pieces after repeated failures
+	Pauses      int // outage pause rounds engaged
+	Probes      int // alive probes sent
+	ProbeOK     int // alive probes the server answered
 	Subjects    int // articles the subject scan read (phase 1)
 	Overviews   int // lines the hit-range overview read received (phase 2)
 	XoverChunks int // scan items read as overview lines instead of subject headers
 	FusionHits  int // hit overview lines fed to the NZB build during the scan
-	ScanMS    int // milliseconds the subject scan ran (phase 1)
-	NzbMS     int // milliseconds the hit-range overview read ran (phase 2)
+	ScanMS      int // milliseconds the subject scan ran (phase 1)
+	NzbMS       int // milliseconds the hit-range overview read ran (phase 2)
 }
 
 type fastQueue struct {
