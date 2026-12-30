@@ -37,6 +37,9 @@ type fakeNNTP struct {
 	dateDelay      func(a, b int) time.Duration  // optional: delay of an XHDR Date answer
 	subjectDelay   func(a, b int) time.Duration  // optional: delay of an XHDR Subject answer
 	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
+	// dateRefuse, if set, makes the XHDR Date answer for the given range fail
+	// with an error (the check fails, no dates are read).
+	dateRefuse     func(a, b int) bool
 	dateRequestsMu sync.Mutex
 	dateRequests   [][2]int     // XHDR Date ranges, for cache verification tests
 	accepted       atomic.Int64 // connections the server accepted
@@ -224,6 +227,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				f.subjectMu.Lock()
 				f.subjectRanges = append(f.subjectRanges, [2]int{a, b})
 				f.subjectMu.Unlock()
+			}
+			if isDate && f.dateRefuse != nil && f.dateRefuse(a, b) {
+				fmt.Fprint(w, "503 internal error\r\n")
+				w.Flush()
+				continue
 			}
 			if f.subjectHook != nil && !isDate {
 				linesBeforeFault, refuse, closeIt, gate := f.subjectHook(a, b)
