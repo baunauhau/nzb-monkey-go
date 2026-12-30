@@ -144,19 +144,21 @@ func (ds *DirectSearch) FastBoundariesWithOptions(targets []time.Time, o FastDat
 	o.Workers = max(1, o.Workers)
 
 	d := &fastDateSearch{
-		o:        o,
-		targets:  targets,
-		group:    ds.group,
-		first:    first,
-		last:     last,
-		known:    map[int]time.Time{},
-		checked:  map[int]bool{},
-		probed:   map[int]bool{},
-		noDate:   map[int]bool{},
-		fails:    map[int]int{},
-		flight:   map[int]fastFlying{},
-		results:  make(chan fastDateResult),
-		finished: make(chan struct{}),
+		o:         o,
+		targets:   targets,
+		group:     ds.group,
+		first:     first,
+		last:      last,
+		known:     map[int]time.Time{},
+		checked:   map[int]bool{},
+		probed:    map[int]bool{},
+		noDate:    map[int]bool{},
+		checkDead: map[int]bool{},
+		anchorOK:  map[int]bool{},
+		fails:     map[int]int{},
+		flight:    map[int]fastFlying{},
+		results:   make(chan fastDateResult),
+		finished:  make(chan struct{}),
 		fetch: func(ctx context.Context, a, b int, fn func(number int, value []byte) error) error {
 			conn, err := ds.scanConn(ctx)
 			if err != nil {
@@ -228,11 +230,13 @@ type fastDateSearch struct {
 	fails       map[int]int       // failed probes per article
 	flight      map[int]fastFlying
 	nextID      int
-	endKey      int // the newest end's probe
-	anchorLo    int // group-start anchor: the position of the checked edge probe
-	anchorHi    int // group-end anchor
-	anchorLoGap int // inward step of the next group-start anchor try
-	anchorHiGap int // inward step of the next group-end anchor try
+	endKey      int          // the newest end's probe
+	anchorLo    int          // group-start anchor: the position of the checked edge probe
+	anchorHi    int          // group-end anchor
+	anchorLoGap int          // inward step of the next group-start anchor try
+	anchorHiGap int          // inward step of the next group-end anchor try
+	checkDead   map[int]bool // a check at this position resolved with no dates or too many failures
+	anchorOK    map[int]bool // a check read by this search landed dates here
 	lastMin     int
 	lastMax     int
 	fromCache   []bool
@@ -435,17 +439,22 @@ func (d *fastDateSearch) apply(r fastDateResult) {
 				d.checked[r.n] = true // cannot check it: keep what we have
 			} else {
 				d.noDate[r.n] = true
+				if check {
+					d.checkDead[r.n] = true
+				}
 				d.advanceAnchors(r.n, check)
 			}
 		}
 		return
 	}
 	if len(r.dates) == 0 {
-		if d.probed[r.n] {
-			return // another copy found a date
+		if check && !d.checked[r.n] {
+			d.checkDead[r.n] = true
 		}
-		delete(d.known, r.n) // a cached point that expired
-		d.noDate[r.n] = true
+		if !d.probed[r.n] {
+			delete(d.known, r.n) // a cached point that expired
+			d.noDate[r.n] = true
+		}
 		d.advanceAnchors(r.n, check)
 		return
 	}
@@ -453,6 +462,7 @@ func (d *fastDateSearch) apply(r fastDateResult) {
 	d.probed[r.n] = true
 	if check {
 		d.checked[r.n] = true
+		d.anchorOK[r.n] = true
 	}
 }
 
@@ -461,7 +471,7 @@ func (d *fastDateSearch) apply(r fastDateResult) {
 // bit deeper in proves the timeline start just as well. The step doubles each
 // move, so a long dead zone at the edge still costs few probes.
 func (d *fastDateSearch) advanceAnchors(n int, check bool) {
-	if !check {
+	if !check || d.checked[n] {
 		return
 	}
 	if n == d.anchorLo && d.anchorLo+d.anchorLoGap < d.endKey {
@@ -480,12 +490,12 @@ func (d *fastDateSearch) advanceAnchors(n int, check bool) {
 // collapse.
 func (d *fastDateSearch) beyondLow(t time.Time) bool {
 	dt, ok := d.known[d.anchorLo]
-	return ok && d.probed[d.anchorLo] && d.checked[d.anchorLo] && dt.After(t.Add(d.o.Tolerance))
+	return ok && d.anchorOK[d.anchorLo] && dt.After(t.Add(d.o.Tolerance))
 }
 
 func (d *fastDateSearch) beyondHigh(t time.Time) bool {
 	dt, ok := d.known[d.anchorHi]
-	return ok && d.probed[d.anchorHi] && d.checked[d.anchorHi] && dt.Before(t.Add(-d.o.Tolerance))
+	return ok && d.anchorOK[d.anchorHi] && dt.Before(t.Add(-d.o.Tolerance))
 }
 
 // bracket returns lo, the last known point at or before t, and hi, the first
@@ -550,14 +560,10 @@ func (d *fastDateSearch) done(t time.Time) bool {
 }
 
 func (d *fastDateSearch) allDone() bool {
-	for _, f := range d.flight { // the group's ends bound every bracket: wait for them
-		if f.check && (f.n == d.anchorLo || f.n == d.anchorHi) && !d.probed[f.n] && !d.noDate[f.n] {
-			return false
-		}
-	}
-	// an anchor that moved inward still owes its answer
+	// the group-edge anchors bound every bracket: wait for their checks to
+	// settle, also when they moved inward after an undated answer
 	for _, n := range []int{d.anchorLo, d.anchorHi} {
-		if !d.probed[n] && !d.noDate[n] && !d.checked[n] {
+		if !d.checked[n] && !d.checkDead[n] {
 			return false
 		}
 	}
@@ -665,10 +671,11 @@ func (d *fastDateSearch) fill(ctx context.Context) {
 			return
 		}
 		// 0. the group-end anchors: a second copy of a slow check or
-		// the next position inward after an undated answer
+		// the next position inward after an undated answer. Single probes at
+		// the position must not substitute for the check.
 		started := false
 		for _, n := range []int{d.anchorLo, d.anchorHi} {
-			if !d.probed[n] && !d.noDate[n] && !d.checked[n] && d.copies(n, true) < maxCopies {
+			if !d.checked[n] && !d.checkDead[n] && d.copies(n, true) < maxCopies {
 				d.launch(ctx, n, n, min(d.last, n+probeWindow-1), true)
 				started = true
 				break
