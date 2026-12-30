@@ -474,7 +474,7 @@ func (d *fastDateSearch) advanceAnchors(n int, check bool) {
 	if !check || d.checked[n] {
 		return
 	}
-	if n == d.anchorLo && d.anchorLo+d.anchorLoGap < d.endKey {
+	if n == d.anchorLo && d.anchorLo+d.anchorLoGap < d.anchorHi {
 		d.anchorLo += d.anchorLoGap
 		d.anchorLoGap *= 2
 	}
