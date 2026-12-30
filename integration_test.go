@@ -368,6 +368,7 @@ show_counter = false
 one_instance_only = false
 boundaries_scanner_step = 20
 boundaries_scanner_tolerance = 60
+fast_scan = false
 cache = true
 cache_path = "%s"
 cache_size = 100

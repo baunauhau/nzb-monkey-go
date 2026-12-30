@@ -210,9 +210,9 @@ func loadConfig() {
 			OneInstanceOnly:            true, // Default must stay aligned with the generated config's one_instance_only value.
 			BoundariesScannerStep:      500,
 			BoundariesScannerTolerance: 30,
-			FastScan:                   false,
+			FastScan:                   true,
 			StopWhenComplete:           true,
-			MaxScanArticles:            100000000,
+			MaxScanArticles:            1000000000,
 			XoverScan:                  "off",
 			Compression:                true,
 			Cache:                      false,

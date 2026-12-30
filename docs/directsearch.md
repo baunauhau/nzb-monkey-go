@@ -84,7 +84,7 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   This must fit within your provider's simultaneous connection limit; if you share
   the account with a downloader, keep headroom or use `sabnzbd_pause` in
   [web service mode](web-service.md).
-- `fast_scan` - use the subject-first scanner (default false). This is the
+- `fast_scan` - use the subject-first scanner (default true). This is the
   recommended mode for large groups and wide windows once it has been verified
   against your provider; the classic scanner remains available as a fallback.
 - `stop_when_complete` - let the fast scanner stop as soon as the matched

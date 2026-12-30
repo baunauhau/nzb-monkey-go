@@ -32,6 +32,11 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: fast_scan is the default now (false keeps the classic
+  scanner), and max_scan_articles defaults to 1,000,000,000: a busy group
+  holds about 500 million articles in two days, a correct window the old
+  bound of 100 million skipped
+
 - directsearch: posts without a file counter ("name" yEnc (1/50), no [n/N])
   no longer count as complete after their first file - the subject parser
   reads them as file 1 of 1. The fast scan now stops on such a post once all
