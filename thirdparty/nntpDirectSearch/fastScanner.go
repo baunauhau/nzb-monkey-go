@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"html"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -500,6 +501,35 @@ func (q *fastQueue) softStopLocked() {
 		}
 	}
 	q.cond.Broadcast()
+}
+
+// uncountedMargin, uncountedShare: around the hits of a post without a file count,
+// a quarter of their span on each side (at least uncountedMargin articles) must be read
+// before the post counts as complete (nzblnk-turbo's rule).
+const (
+	uncountedMargin uint = 5000
+	uncountedShare  uint = 4
+)
+
+// uncountedCheck: how often the scan checks for a complete post without a file count
+var uncountedCheck = 250 * time.Millisecond
+
+// covered reports whether every chunk within the margin around lo..hi (inside
+// first..last) is done.
+func (q *fastQueue) covered(lo, hi, first, last uint) bool {
+	if lo == 0 || hi < lo {
+		return false
+	}
+	m := max((hi-lo+1)/uncountedShare, uncountedMargin)
+	a, b := lo-min(m, lo-first), min(hi+m, last)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, it := range q.items {
+		if !it.done && it.last >= a && it.first <= b {
+			return false
+		}
+	}
+	return true
 }
 
 // softStop is softStopLocked for callers without q.mu.
@@ -1113,6 +1143,33 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	posts := &completeness{posts: map[string]*postFiles{}}
 	recentered := false
 	ms := ds.messageScanner
+	if opts.StopWhenComplete {
+		// a post without a file count cannot be counted complete: it is once its files
+		// are complete and the articles around its hits hold no other file of it
+		stopCheck := make(chan struct{})
+		defer close(stopCheck)
+		go func() {
+			t := time.NewTicker(uncountedCheck)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopCheck:
+					return
+				case <-q.drainCh:
+					return
+				case <-t.C:
+				}
+				mu.Lock()
+				lo, hi, done := hitLo, hitHi, posts.uncountedDone()
+				mu.Unlock()
+				if done && q.covered(lo, hi, first, last) {
+					ds.log(fmt.Sprintf("Fast scan: post without file count complete, articles %d - %d and around read", lo, hi))
+					q.softStop()
+					return
+				}
+			}
+		}()
+	}
 
 	ds.fastWorkers(ctx, q, fastDepth, true, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		items := r.items
@@ -1500,10 +1557,14 @@ func (c *completeness) add(subject string) { c.addDone(subject) }
 // addDone adds a hit and reports whether its post is complete now.
 func (c *completeness) addDone(subject string) bool {
 	s, err := subjectparser.Parse(subject)
-	if err != nil || s.TotalFiles == 0 || s.TotalSegments == 0 {
-		return false // without counters completeness cannot be judged
+	if err != nil || s.TotalSegments == 0 {
+		return false // without segment counters completeness cannot be judged
 	}
-	if s.File < 1 || s.File > s.TotalFiles || s.Segment < 1 || s.Segment > s.TotalSegments {
+	if noFileCount(subject) {
+		// the parser reads file 1 of 1 then: tracked for uncountedDone, never complete here
+		s.File, s.TotalFiles = 0, 0
+	}
+	if s.TotalFiles > 0 && (s.File < 1 || s.File > s.TotalFiles) || s.Segment < 1 || s.Segment > s.TotalSegments {
 		return false // impossible counters must not satisfy completeness
 	}
 	key := s.Header + "\x00" + strconv.Itoa(s.TotalFiles)
@@ -1524,13 +1585,32 @@ func (c *completeness) addDone(subject string) bool {
 			p.done++
 		}
 	}
-	return p.done >= p.totalFiles && p.done == len(p.files)
+	return p.totalFiles > 0 && p.done >= p.totalFiles && p.done == len(p.files)
+}
+
+// reCounter: a counter such as [3/13], (12/40) or "3 of 13"
+var reCounter = regexp.MustCompile(`[\[(]\s*\d+\s*(/|of)\s*\d+\s*[\])]|\d+\s+of\s+\d+`)
+
+// noFileCount: the subject has no file counter besides its segment counter.
+func noFileCount(subject string) bool {
+	return len(reCounter.FindAllStringIndex(subject, 3)) < 2
+}
+
+// uncountedDone reports whether a post without a file count has all segments of the
+// files found so far.
+func (c *completeness) uncountedDone() bool {
+	for _, p := range c.posts {
+		if p.totalFiles == 0 && len(p.files) > 0 && p.done == len(p.files) {
+			return true
+		}
+	}
+	return false
 }
 
 // complete reports whether one post has all its files with all their segments.
 func (c *completeness) complete() bool {
 	for _, p := range c.posts {
-		if len(p.files) < p.totalFiles {
+		if p.totalFiles == 0 || len(p.files) < p.totalFiles {
 			continue
 		}
 		ok := true

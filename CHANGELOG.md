@@ -32,6 +32,12 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: posts without a file counter ("name" yEnc (1/50), no [n/N])
+  no longer count as complete after their first file - the subject parser
+  reads them as file 1 of 1. The fast scan now stops on such a post once all
+  its files are complete and the articles around its hits (a quarter of their
+  span on each side, at least 5,000) hold no other file of it
+
 - directsearch: a range of the classic scan that keeps timing out is skipped
   with a warning instead of cancelling the whole scan ("message scanner
   cancelled" after a few slow first lines on busy servers); ranges also keep
