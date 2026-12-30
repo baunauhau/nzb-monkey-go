@@ -3,6 +3,7 @@ package nntpDirectSearch
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestOutwardRanges(t *testing.T) {
@@ -76,5 +77,33 @@ func TestMessageScannerSmallStepWhenStopping(t *testing.T) {
 	}
 	if !ds.FoundComplete() {
 		t.Fatal("FoundComplete false after a complete post")
+	}
+}
+
+// A range that keeps timing out is skipped, not the whole scan; the ranges reuse the
+// connections' group instead of sending GROUP each time.
+func TestMessageScannerSkipsFailingRange(t *testing.T) {
+	f := newFakeNNTP()
+	f.noCompress = true
+	f.xoverHook = func(a, b int) (bool, time.Duration) {
+		if a <= 150_500 && 150_500 <= b {
+			return false, 3 * time.Second // never a first line within the timeout
+		}
+		return false, 0
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	ds.config.Step, ds.config.OverviewTimeout = 1000, 1
+	nzbs, err := ds.MessageScannerFrom("SECRET", 1, uint(f.total), 1, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if n := ds.GetDroppedRanges(); n != 1 {
+		t.Fatalf("%d dropped ranges, want 1", n)
+	}
+	// 200 ranges on 8 connections (plus the reconnects after the timeouts)
+	if n := f.groupCmds.Load(); n > 30 {
+		t.Fatalf("%d GROUP commands", n)
 	}
 }

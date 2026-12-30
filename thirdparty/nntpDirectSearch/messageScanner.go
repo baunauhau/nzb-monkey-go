@@ -3,8 +3,10 @@ package nntpDirectSearch
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -216,7 +218,10 @@ func outwardRanges(first, last, center, step uint) [][2]uint {
 // overviewScanner acquires an overview reader for a message range.
 func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	if restart > ds.config.OverviewRetries {
-		ds.reportMessageScannerError(ErrOverviewReaderFailed(ds.config.OverviewRetries, first, last))
+		// one range that keeps timing out (usually at its first line, on a busy server)
+		// is given up, not the whole scan: the post is usually elsewhere
+		ds.messageScanner.droppedRanges.Add(1)
+		ds.log(ErrOverviewReaderFailed(ds.config.OverviewRetries, first, last).Error() + ": range skipped")
 		return
 	}
 	var conn *nntpPool.NNTPConn
@@ -262,6 +267,11 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	default:
 	}
 	if conn == nil || reader == nil {
+		if errors.Is(lastErr, os.ErrDeadlineExceeded) { // a slow range, as above: skipped
+			ds.messageScanner.droppedRanges.Add(1)
+			ds.log(ErrRetrievingMessageOverview(first, last, lastErr).Error() + ": range skipped")
+			return
+		}
 		ds.reportMessageScannerError(ErrRetrievingMessageOverview(first, last, lastErr))
 		return
 	}

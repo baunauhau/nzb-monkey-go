@@ -68,6 +68,7 @@ type fakeNNTP struct {
 
 	// xoverHook, if set, makes an XOVER answer come after delay, and without lines if empty
 	xoverHook func(a, b int) (empty bool, delay time.Duration)
+	groupCmds atomic.Int64 // GROUP commands
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -209,6 +210,7 @@ func (f *fakeNNTP) handle(c net.Conn) {
 		case "DATE":
 			fmt.Fprint(w, "111 20261205000000\r\n")
 		case "GROUP":
+			f.groupCmds.Add(1)
 			fmt.Fprintf(w, "211 %d 1 %d %s\r\n", f.total, f.total, cmd[1])
 		case "XHDR", "XZHDR":
 			xz := strings.EqualFold(cmd[0], "XZHDR")

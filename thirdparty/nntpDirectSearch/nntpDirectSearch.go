@@ -202,8 +202,8 @@ func (ds *DirectSearch) GetBytesRead() uint64 {
 	return ds.messageScanner.bytesRead.Load()
 }
 
-// GetDroppedRanges returns how many subject ranges were given up during the
-// last fast scan. A nonzero value means an empty result may be incomplete and
+// GetDroppedRanges returns how many ranges were given up during the last scan
+// (subject ranges of a fast scan, overview ranges of a classic one). A nonzero value means an empty result may be incomplete and
 // should not be treated as an authoritative miss.
 func (ds *DirectSearch) GetDroppedRanges() int64 {
 	if ds.messageScanner == nil {

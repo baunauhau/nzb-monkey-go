@@ -32,6 +32,11 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: a range of the classic scan that keeps timing out is skipped
+  with a warning instead of cancelling the whole scan ("message scanner
+  cancelled" after a few slow first lines on busy servers); ranges also keep
+  the connection's group instead of sending GROUP before each one
+
 - directsearch: the classic scanner honours stop_when_complete too - it reads
   its ranges outward from the article at the link's date and stops once the
   matched subjects form a complete post (in 2,500-article ranges then, as the

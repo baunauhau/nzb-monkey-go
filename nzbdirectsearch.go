@@ -542,6 +542,9 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 				Log.Debug("Scanning outward from message %s (estimated at the link's date)", FormatNumberWithApostrophe(center))
 			}
 			nzbFiles, scanErr = directSearch.MessageScannerFrom(args.Header, firstMessageID, lastMessageID, center, conf.Directsearch.StopWhenComplete, iterationFunc)
+			if dropped := directSearch.GetDroppedRanges(); dropped > 0 && scanErr == nil {
+				Log.Warn("Scan skipped %d range(s) after repeated timeouts - results may be incomplete", dropped)
+			}
 		}
 	}
 
