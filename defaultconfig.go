@@ -259,6 +259,13 @@ stop_when_complete = true
 # run for hours. Windows beyond the bound are skipped instead of scanned
 # (only used with fast_scan = true)
 max_scan_articles = 100000000
+# Read scan chunks near found hits as overview lines (XOVER) instead of subject
+# headers, so hits feed the NZB build during the scan already and their ranges
+# need no second read afterwards. Overview lines cost more per line than bare
+# subjects, so only chunks within 10000 articles of a hit are read this way.
+# off = never, near = chunks near hits, all = always (measurement baseline)
+# (default = off, only used with fast_scan = true)
+xover_scan = off
 # Request NNTP data compressed when supported. With fast_scan this uses
 # XFEATURE COMPRESS GZIP; with the cached overview scanner this uses XZVER
 # (default = true, automatically falls back if unsupported)

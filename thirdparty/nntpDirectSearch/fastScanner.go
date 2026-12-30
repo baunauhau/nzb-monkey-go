@@ -68,10 +68,14 @@ var (
 	// full scans (which must cover everything anyway) with large ones.
 	fastChunk       uint = 5000 // full scans
 	fastSearchChunk uint = 2500 // scans that may stop when the post completes
+	// a scan chunk is read as overview lines when every item of the request
+	// overlaps this article distance around the hits known so far
+	xoverNear uint = 10000
+	// XHDR requests pipelined per connection (a var so tests can serialize scans)
+	fastDepth = 2
 )
 
 const (
-	fastDepth     = 2      // XHDR requests pipelined per connection
 	fastCopies    = 2      // copies of a request at the same time
 	probeSize     = 100    // subjects per probe
 	probeMinRange = 250000 // probe only ranges of at least this many articles
@@ -174,8 +178,10 @@ type FastScanStats struct {
 	Pauses    int // outage pause rounds engaged
 	Probes    int // alive probes sent
 	ProbeOK   int // alive probes the server answered
-	Subjects  int // articles the subject scan read (phase 1)
-	Overviews int // lines the hit-range overview read received (phase 2)
+	Subjects    int // articles the subject scan read (phase 1)
+	Overviews   int // lines the hit-range overview read received (phase 2)
+	XoverChunks int // scan items read as overview lines instead of subject headers
+	FusionHits  int // hit overview lines fed to the NZB build during the scan
 	ScanMS    int // milliseconds the subject scan ran (phase 1)
 	NzbMS     int // milliseconds the hit-range overview read ran (phase 2)
 }
@@ -956,8 +962,19 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	defer ms.iterationNotifier.Stop()
 	ds.messageScanner = ms
 
+	// the line scanners run for the whole scan: with xover fusion the hit
+	// lines arrive during the subject scan already, not only in phase 2
+	for range 5 {
+		ms.linesScannerWG.Go(ds.lineScanner)
+	}
+	stopScanners := sync.OnceFunc(func() {
+		close(ms.linesScannerChannel)
+		ms.linesScannerWG.Wait()
+	})
+	defer stopScanners()
+
 	t0 := time.Now()
-	hits, stats, err := ds.fastSubjects(ctx, header, firstMessage, lastMessage, opts)
+	hits, delivered, stats, err := ds.fastSubjects(ctx, header, firstMessage, lastMessage, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -965,11 +982,12 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	stats.ScanMS = int(time.Since(t0).Round(time.Millisecond).Milliseconds())
 	ds.log(fmt.Sprintf("Fast scan: %d subjects read, %d hits, %s", ms.messagesRead.Load(), len(hits), time.Since(t0).Round(time.Millisecond)))
 	if len(hits) == 0 {
+		stopScanners()
 		ms.fastStats.Store(stats)
 		return nil, nil
 	}
 	t1 := time.Now()
-	stats2, err := ds.fastOverviews(ctx, hits)
+	stats2, err := ds.fastOverviews(ctx, hits, delivered)
 	if err != nil {
 		return nil, err
 	}
@@ -983,12 +1001,13 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	stats.ProbeOK += stats2.ProbeOK
 	stats.Overviews += stats2.Overviews
 	stats.NzbMS = int(time.Since(t1).Round(time.Millisecond).Milliseconds())
+	stopScanners()
 	ms.fastStats.Store(stats)
 	return ms.nzbs(), nil
 }
 
 // phase 1: subjects
-func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, last uint, opts FastScanOptions) (map[uint]struct{}, FastScanStats, error) {
+func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, last uint, opts FastScanOptions) (map[uint]struct{}, map[uint]struct{}, FastScanStats, error) {
 	var stats FastScanStats
 	center := opts.Center
 	if center < first || center > last {
@@ -1030,6 +1049,12 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
 	hits := map[uint]struct{}{}
+	// hits whose overview lines the scan already fed to the NZB build: the hit
+	// range read afterwards skips them
+	delivered := map[uint]struct{}{}
+	// article span the hits cover so far - decides which chunks fusion reads
+	// as overview lines (0 = no hit yet)
+	var hitLo, hitHi uint
 	posts := &completeness{posts: map[string]*postFiles{}}
 	recentered := false
 	ms := ds.messageScanner
@@ -1037,12 +1062,13 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	ds.fastWorkers(ctx, q, fastDepth, true, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		items := r.items
 		matcher := newHeaderMatcher(header)
-		ranges := make([][2]int, len(items))
-		for i, it := range items {
-			ranges[i] = [2]int{int(r.starts[i]), int(it.last)}
-		}
 		lines := 0
-		results, callErr := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
+
+		// scanLine does the bookkeeping of one scanned subject line: coverage,
+		// dedup, matching and hit recording. Returns true only for a hit the
+		// scan has not seen before - for fusion that is the line the NZB build
+		// still needs.
+		scanLine := func(i, n int, v []byte) bool {
 			lines++
 			it := items[i]
 			nu := uint(n)
@@ -1051,7 +1077,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				// the scan is over and this answer is only read out so the
 				// connection returns clean: the lines themselves are useless
 				q.mu.Unlock()
-				return nil
+				return false
 			}
 			if lines%500 == 0 {
 				// inside q.mu so it cannot override a drain deadline
@@ -1061,7 +1087,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				// a line of a copy another copy already won, or outside the part
 				// this copy was sent for: nothing it could still add
 				q.mu.Unlock()
-				return nil
+				return false
 			}
 			if r.readTos[i] < nu {
 				r.readTos[i] = nu
@@ -1070,7 +1096,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			if it.bit(nu) {
 				// another copy delivered this article already: the sink sees it once
 				q.mu.Unlock()
-				return nil
+				return false
 			}
 			it.set(nu)
 			q.mu.Unlock()
@@ -1078,7 +1104,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			ms.bytesRead.Add(uint64(len(v)))
 			ms.iterationNotifier.Enqueue()
 			if !matchFastSubject(matcher, v) {
-				return nil
+				return false
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -1086,14 +1112,20 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			case <-q.drainCh:
 				// the scan ended while this line was in flight: dropping the hit
 				// keeps the returned hit map free of concurrent writes
-				return nil
+				return false
 			default:
 			}
 			if _, seen := hits[uint(n)]; seen {
-				return nil
+				return false
 			}
 			hits[uint(n)] = struct{}{}
 			posts.add(fastSubjectString(v))
+			if hitLo == 0 || nu < hitLo {
+				hitLo = nu
+			}
+			if nu > hitHi {
+				hitHi = nu
+			}
 			// The first hit orders the remaining chunks around it, a probe hit
 			// and a scan hit alike: with the post found, the chunks near it are
 			// the ones most likely to hold the rest of it.
@@ -1109,6 +1141,86 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			if opts.StopWhenComplete && posts.complete() {
 				go q.softStop()
 			}
+			return true
+		}
+
+		// fusion: chunks close to the hits found so far are read as overview
+		// lines instead of subject headers - their hit lines feed the NZB build
+		// at once and the hit ranges of those articles need no second read.
+		// Overview lines cost more per line, so only chunks where every item is
+		// near a hit pay the tax; "all" reads everything as overview lines.
+		useXover := false
+		switch ds.config.XoverScan {
+		case "all":
+			useXover = true
+		case "near":
+			mu.Lock()
+			lo, hi := hitLo, hitHi
+			mu.Unlock()
+			if lo > 0 {
+				useXover = true
+				for i, it := range items {
+					if int64(it.last) < int64(lo)-int64(xoverNear) || int64(r.starts[i]) > int64(hi)+int64(xoverNear) {
+						useXover = false
+						break
+					}
+				}
+			}
+		}
+
+		if useXover {
+			q.mu.Lock()
+			q.stats.XoverChunks += len(items)
+			q.mu.Unlock()
+			var firstErr error
+			for i, it := range items {
+				err := conn.OverviewLines(int(r.starts[i]), int(it.last), func(l []byte) error {
+					t := indexTab(l)
+					if t <= 0 {
+						return nil
+					}
+					n, err := strconv.ParseUint(string(l[:t]), 10, 64)
+					if err != nil {
+						return nil
+					}
+					// the subject is the second field, cut at the next tab
+					subj := l[t+1:]
+					if j := indexTab(subj); j >= 0 {
+						subj = subj[:j]
+					}
+					if !scanLine(i, int(n), subj) {
+						return nil
+					}
+					select {
+					case ms.linesScannerChannel <- string(l):
+						mu.Lock()
+						delivered[uint(n)] = struct{}{}
+						mu.Unlock()
+						q.mu.Lock()
+						q.stats.FusionHits++
+						q.mu.Unlock()
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return nil
+				})
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					break
+				}
+				ok[i] = true
+			}
+			return firstErr
+		}
+
+		ranges := make([][2]int, len(items))
+		for i, it := range items {
+			ranges[i] = [2]int{int(r.starts[i]), int(it.last)}
+		}
+		results, callErr := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
+			scanLine(i, n, v)
 			return nil
 		})
 		if callErr != nil {
@@ -1127,10 +1239,10 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		return firstErr
 	})
 	if lastErr := ms.lastError.Load(); lastErr != nil {
-		return nil, stats, lastErr.(error)
+		return nil, delivered, stats, lastErr.(error)
 	}
 	if ctx.Err() != nil {
-		return nil, stats, ErrMessageScannerCancelled
+		return nil, delivered, stats, ErrMessageScannerCancelled
 	}
 	// workers may still be draining in the background: their hit inserts hold
 	// mu, so locking it once here is the join that keeps the returned map safe
@@ -1141,21 +1253,25 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	stats = *q.stats
 	q.mu.Unlock()
 	if fatal != nil {
-		return nil, stats, fatal
+		return nil, delivered, stats, fatal
 	}
 	ms.droppedRanges.Store(int64(failed))
 	totalArticles := uint64(last - first + 1)
 	if failedArticles*2 > totalArticles {
-		return nil, stats, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", failedArticles, totalArticles, failed))
+		return nil, delivered, stats, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", failedArticles, totalArticles, failed))
 	}
-	return hits, stats, nil
+	return hits, delivered, stats, nil
 }
 
 // phase 2: the overview lines of the hits, built into NZBs by the line scanner
-func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{}) (FastScanStats, error) {
+func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[uint]struct{}) (FastScanStats, error) {
 	var stats FastScanStats
 	nums := make([]uint, 0, len(hits))
 	for n := range hits {
+		if _, ok := delivered[n]; ok {
+			// the scan already fed this hit's overview line to the NZB build
+			continue
+		}
 		nums = append(nums, n)
 	}
 	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
@@ -1168,9 +1284,6 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 		ranges = append(ranges, &fastItem{first: n, last: n})
 	}
 	ms := ds.messageScanner
-	for range 5 {
-		ms.linesScannerWG.Go(ds.lineScanner)
-	}
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
@@ -1228,8 +1341,6 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 		ok[0] = true
 		return nil
 	})
-	close(ms.linesScannerChannel)
-	ms.linesScannerWG.Wait()
 	q.mu.Lock()
 	stats = *q.stats
 	fatal, failed := q.fatal, q.failed

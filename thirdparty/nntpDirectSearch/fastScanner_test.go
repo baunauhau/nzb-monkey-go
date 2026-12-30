@@ -537,6 +537,128 @@ func TestFastMessageScanner(t *testing.T) {
 	}
 }
 
+// fusion mode "all": every scan chunk is read as overview lines, so the hits
+// reach the NZB build during the scan already and no hit range is read again
+func TestFastScanXoverFusionAll(t *testing.T) {
+	quickTimes(t, 4*time.Second, 20*time.Second)
+	f := newFakeNNTP()
+	ds, done := newTestSearch(t, f)
+	defer done()
+	if err := ds.SetConfig(DirectSearchConfig{Connections: 8, Step: 20000, OverviewTimeout: 5, OverviewRetries: 3,
+		BoundariesScannerStep: 1000, BoundariesScannerTolerance: 30, XoverScan: "all"}); err != nil {
+		t.Fatal(err)
+	}
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: true,
+	}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if got := len(ds.GetMatchedLines()); got != 5 {
+		t.Fatalf("got %d matched overview lines, want 5", got)
+	}
+	stats := ds.GetFastScanStats()
+	if stats.XoverChunks == 0 {
+		t.Fatal("no scan chunks read as overview lines in all mode")
+	}
+	if stats.FusionHits != 5 {
+		t.Fatalf("FusionHits = %d, want 5 - every hit fed during the scan", stats.FusionHits)
+	}
+	if stats.Overviews != 0 {
+		t.Fatalf("Overviews = %d, want 0 - delivered hits need no second read", stats.Overviews)
+	}
+}
+
+// fusion mode "near": chunks are read as overview lines once they overlap the
+// neighborhood of a hit, chunks before the first hit and far chunks stay XHDR.
+// One connection and no pipelining serialize the scan: every chunk is decided
+// after the chunks before it finished reading, so the hit window of the first
+// hit is always active when the chunks of the later hits are sent.
+func TestFastScanXoverFusionNear(t *testing.T) {
+	quickTimes(t, 4*time.Second, 20*time.Second)
+	depth := fastDepth
+	fastDepth = 1
+	t.Cleanup(func() { fastDepth = depth })
+	f := newFakeNNTP()
+	// the post spread over distant chunks: the hits 8000 articles apart chain
+	// inside the 10000 near radius (each extends the hit window within reach of
+	// the next), the far hit at 115158 stays outside the window forever
+	f.hits = map[int]string{}
+	post := []struct {
+		name string
+		segs int
+	}{{"secret.part1.rar", 2}, {"secret.part2.rar", 2}, {"secret.par2", 1}}
+	positions := []int{75010, 67010, 83010, 91010, 115158}
+	k := 0
+	for i, p := range post {
+		for s := 1; s <= p.segs; s++ {
+			f.hits[positions[k]] = fmt.Sprintf(`[%d/3] - "%s" yEnc (%d/%d)`, i+1, p.name, s, p.segs)
+			k++
+		}
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	if err := ds.SetConfig(DirectSearchConfig{Connections: 1, Step: 20000, OverviewTimeout: 5, OverviewRetries: 3,
+		BoundariesScannerStep: 1000, BoundariesScannerTolerance: 30, XoverScan: "near"}); err != nil {
+		t.Fatal(err)
+	}
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: true,
+	}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if got := len(ds.GetMatchedLines()); got != 5 {
+		t.Fatalf("got %d matched overview lines, want 5", got)
+	}
+	stats := ds.GetFastScanStats()
+	if stats.XoverChunks == 0 {
+		t.Fatal("no scan chunks read as overview lines although hits were near")
+	}
+	// the first hit lands before its window exists, the three hits chaining
+	// inside the near radius are fused, the far hit is not
+	if stats.FusionHits != 3 {
+		t.Fatalf("FusionHits = %d, want 3 - the hits inside the chaining window", stats.FusionHits)
+	}
+	// the two non-fused hits are read again in phase 2, far enough apart to form
+	// one single-article range each
+	if stats.Overviews != 2 {
+		t.Fatalf("Overviews = %d, want 2 - the non-fused hit lines", stats.Overviews)
+	}
+	t.Logf("fusion: %d hits during the scan, %d overview lines in phase 2, %d xover chunks",
+		stats.FusionHits, stats.Overviews, stats.XoverChunks)
+}
+
+// fusion mode "near" without any hit: nothing is near, everything stays XHDR
+func TestFastScanXoverFusionNearMiss(t *testing.T) {
+	quickTimes(t, 4*time.Second, 20*time.Second)
+	f := newFakeNNTP()
+	ds, done := newTestSearch(t, f)
+	defer done()
+	if err := ds.SetConfig(DirectSearchConfig{Connections: 8, Step: 20000, OverviewTimeout: 5, OverviewRetries: 3,
+		BoundariesScannerStep: 1000, BoundariesScannerTolerance: 30, XoverScan: "near"}); err != nil {
+		t.Fatal(err)
+	}
+	nzbs, err := ds.FastMessageScanner("NOSUCHPOST", 1, uint(f.total), FastScanOptions{
+		Center: 75000, StopWhenComplete: true,
+	}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nzbs != nil {
+		t.Fatalf("nzbs = %v for a scan without hits", nzbs)
+	}
+	stats := ds.GetFastScanStats()
+	if stats.XoverChunks != 0 {
+		t.Fatalf("XoverChunks = %d for a scan without hits, want 0", stats.XoverChunks)
+	}
+	if stats.FusionHits != 0 {
+		t.Fatalf("FusionHits = %d for a scan without hits, want 0", stats.FusionHits)
+	}
+}
+
 // a chunk the server keeps failing is read again in pieces; only the piece
 // with the same failing request bounds is given up, the rest is searched
 // finishReq runs a queue-driven request through its lifecycle without a server:

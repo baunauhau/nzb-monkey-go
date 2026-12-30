@@ -39,6 +39,11 @@ type DirectSearchConfig struct {
 	OverviewRetries            uint // Number of retries for overview requests.
 	BoundariesScannerStep      uint // Step size for boundaries scanner.
 	BoundariesScannerTolerance uint // Tolerance in seconds for boundaries scanner to consider a date close enough to target.
+	XoverScan                  string
+	// how scan chunks are read once hits are known: "" or "off" never as overview
+	// lines, "near" within xoverNear articles of a hit, "all" always. Overview
+	// lines of hits go to the NZB build during the scan, so their ranges need
+	// no second read afterwards.
 }
 
 var (

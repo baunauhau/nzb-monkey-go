@@ -190,6 +190,7 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
 		BoundariesScannerStep:      uint(conf.Directsearch.BoundariesScannerStep),
 		BoundariesScannerTolerance: uint(conf.Directsearch.BoundariesScannerTolerance),
+		XoverScan:                  conf.Directsearch.XoverScan,
 	}
 	err = directSearch.SetConfig(directSearchConfig)
 	if err != nil {

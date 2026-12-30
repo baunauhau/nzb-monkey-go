@@ -130,6 +130,7 @@ type DirectSearch struct {
 	FastScan                   bool   `ini:"fast_scan"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
 	MaxScanArticles            int    `ini:"max_scan_articles"`
+	XoverScan                  string `ini:"xover_scan"`
 	Compression                bool   `ini:"compression"`
 	Cache                      bool   `ini:"cache"`
 	CachePath                  string `ini:"cache_path"`
@@ -208,6 +209,7 @@ func loadConfig() {
 			FastScan:                   false,
 			StopWhenComplete:           true,
 			MaxScanArticles:            100000000,
+			XoverScan:                  "off",
 			Compression:                true,
 			Cache:                      false,
 			CachePath:                  "",
