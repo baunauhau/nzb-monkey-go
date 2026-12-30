@@ -421,6 +421,11 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 				return err
 			}
 		}
+		if maxArts := uint(conf.Directsearch.MaxScanArticles); maxArts > 0 && plan.size() > maxArts {
+			Log.Warn("Skipping group '%s': the search window of %s articles exceeds max_scan_articles (%s) - the date positioning probably failed to narrow it",
+				plan.group, FormatNumberWithApostrophe(plan.size()), FormatNumberWithApostrophe(maxArts))
+			continue
+		}
 		searched = true
 		Log.Info("Searching in group '%s' (%s articles) ...", plan.group, FormatNumberWithApostrophe(plan.size()))
 		nzbs, err := planner.scan(plan)

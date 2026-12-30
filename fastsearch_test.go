@@ -179,9 +179,10 @@ func TestFastPlanner(t *testing.T) {
 			t.Fatalf("%s: %v", p.group, p.err)
 		}
 		n := uint(tinyGroups[p.group])
-		// the window is 40%-60% of the group, the center at 50%
+		// the window is 40%-60% of the group, the center at 50% -
+		// probe tolerance jitters the interpolation in both directions
 		if p.first > n*40/100 || p.first < n*40/100-6000 || p.last < n*60/100 || p.last > n*60/100+6000 ||
-			p.center > n/2 || p.center < n/2-6000 {
+			p.center > n/2+6000 || p.center < n/2-6000 {
 			t.Errorf("%s: window %d-%d, center %d", p.group, p.first, p.last, p.center)
 		}
 	}
@@ -528,5 +529,56 @@ func TestFastSearchGroupsTwoGroupsNoResult(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("two-group fast search did not terminate")
+	}
+}
+
+// a group whose window exceeds max_scan_articles is skipped, not scanned: the
+// bound catches positioning failures that would otherwise scan whole groups
+func TestFastSearchGroupsSkipsOversizedWindow(t *testing.T) {
+	oldArgs, oldConf, oldPool, oldStart, oldEnd, oldCache := args, conf, pool, startDate, endDate, cacheStore
+	t.Cleanup(func() {
+		args, conf, pool = oldArgs, oldConf, oldPool
+		startDate, endDate, cacheStore = oldStart, oldEnd, oldCache
+	})
+	useTinyNNTPPool(t)
+	args.Header = "unlikely-subject"
+	args.Groups = []string{"alt.binaries.big", "alt.binaries.small"}
+	args.UnixDate = tinyEpoch.Add(50000 * time.Second).Unix()
+	args.IsTimestamp = true
+	startDate = tinyEpoch.Add(40000 * time.Second).Unix()
+	endDate = tinyEpoch.Add(60000 * time.Second).Unix()
+	conf.Directsearch.BoundariesScannerTolerance = 30
+	conf.Directsearch.Cache = false
+	conf.Directsearch.FirstGroupOnly = false
+	conf.Directsearch.StopWhenComplete = false
+	conf.Directsearch.UseANSICodes = false
+	conf.Directsearch.ShowCounter = false
+	conf.Directsearch.MaxScanArticles = 1000
+	cacheStore = nil
+	cfg := nntpDirectSearch.DirectSearchConfig{
+		Connections:                4,
+		Step:                       20000,
+		OverviewTimeout:            5,
+		OverviewRetries:            3,
+		BoundariesScannerStep:      500,
+		BoundariesScannerTolerance: 30,
+	}
+	stdout, _ := captureLogs(t, func() {
+		done := make(chan error, 1)
+		go func() { done <- fastSearchGroups(context.Background(), cfg, "test", nil) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("capped fast search did not terminate")
+		}
+	})
+	if !strings.Contains(stdout, "exceeds max_scan_articles") {
+		t.Fatalf("the skip warning is missing from the output:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "Searching in group") {
+		t.Fatalf("an oversized window was scanned anyway:\n%s", stdout)
 	}
 }

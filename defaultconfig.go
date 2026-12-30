@@ -253,6 +253,12 @@ fast_scan = false
 # Stop the fast scan in a group once the matched subjects form a complete post
 # (default = true, only used with fast_scan = true)
 stop_when_complete = true
+# Upper bound of one group's search window in articles (default = 100000000,
+# 0 = no limit): when date positioning fails to narrow the window it can span
+# the whole group - billions of articles on big servers - and the scan would
+# run for hours. Windows beyond the bound are skipped instead of scanned
+# (only used with fast_scan = true)
+max_scan_articles = 100000000
 # Request NNTP data compressed when supported. With fast_scan this uses
 # XFEATURE COMPRESS GZIP; with the cached overview scanner this uses XZVER
 # (default = true, automatically falls back if unsupported)

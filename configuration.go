@@ -129,6 +129,7 @@ type DirectSearch struct {
 	BoundariesScannerTolerance int    `ini:"boundaries_scanner_tolerance"`
 	FastScan                   bool   `ini:"fast_scan"`
 	StopWhenComplete           bool   `ini:"stop_when_complete"`
+	MaxScanArticles            int    `ini:"max_scan_articles"`
 	Compression                bool   `ini:"compression"`
 	Cache                      bool   `ini:"cache"`
 	CachePath                  string `ini:"cache_path"`
@@ -206,6 +207,7 @@ func loadConfig() {
 			BoundariesScannerTolerance: 30,
 			FastScan:                   false,
 			StopWhenComplete:           true,
+			MaxScanArticles:            100000000,
 			Compression:                true,
 			Cache:                      false,
 			CachePath:                  "",

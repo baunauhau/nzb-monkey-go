@@ -2,6 +2,12 @@
 
 #### Unreleased
 
+- directsearch: new max_scan_articles limit for one group's search window
+(default 100,000,000, 0 disables). When date positioning fails to narrow the
+window it can span the whole group - billions of articles on big servers -
+and the scan would run for hours while blocking everything else; oversized
+windows are now skipped with a warning instead (issue #32)
+
 - directsearch: a scan now ends with a machinery summary in the regular log -
 how many copies went out, how many of them hedged or retried, how often ranges
 were reaped or split and whether the outage detection engaged - so silent-tail
