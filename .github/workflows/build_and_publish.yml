@@ -108,11 +108,11 @@ jobs:
           gh release upload "${{ inputs.tag }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
 
   build-macos-app:
-    # Build both packages in one Intel macOS job. GitHub often withholds the
-    # arm64 runners, and even a second Intel runner can sit in the queue while
-    # the first one is released. Packaging is architecture-independent; the Go
-    # compiler and clang still target the selected macOS architecture.
-    runs-on: macos-15-intel
+    # Build both packages in one Intel macOS job on the self-hosted runner:
+    # GitHub's hosted macOS runners are unreliable for us (jobs sit queued or
+    # fail to start). Packaging is architecture-independent; the Go compiler
+    # and clang still target the selected macOS architecture.
+    runs-on: [self-hosted, macOS, X64]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
