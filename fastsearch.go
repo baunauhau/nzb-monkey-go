@@ -35,6 +35,7 @@ type fastPlan struct {
 	group               string
 	ds                  *nntpDirectSearch.DirectSearch
 	first, center, last uint
+	also                uint // a second start (a link with a day only), 0 = none
 	narrowed            bool
 	err                 error
 }
@@ -180,6 +181,9 @@ func (p *fastPlanner) startLookup(i int, group string) {
 			return
 		}
 		plan.first, plan.last, plan.center = res[0].Low, res[1].High, interpolateCenter(res[2])
+		if len(res) > 3 {
+			plan.also = interpolateCenter(res[3])
+		}
 		Log.Debug("Date lookup in '%s': %d probes (%d checks, %d map)", group, stats.Probes, stats.Checks, stats.Map)
 	}()
 }
@@ -326,7 +330,7 @@ func (p *fastPlanner) narrowedPlan(i int, base *fastPlan, span []int64) (*fastPl
 			return base, nil
 		}
 		plan := *base
-		plan.first, plan.last, plan.center = res.first, res.last, res.center
+		plan.first, plan.last, plan.center, plan.also = res.first, res.last, res.center, 0
 		plan.narrowed = true
 		from, to := time.Unix(span[0], 0).Add(-narrowMargin), time.Unix(span[1], 0).Add(narrowMargin)
 		Log.Info("Post found incomplete: searching '%s' only from %s to %s", base.group,
@@ -361,10 +365,13 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 	searchCtx, cancel := context.WithCancel(ctx)
 	var logForwarders sync.WaitGroup
 	centerDate := args.UnixDate
-	if !args.IsTimestamp {
-		centerDate += 12 * 60 * 60 // a day-precision date is closest to noon on average
-	}
 	targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(centerDate, 0)}
+	if !args.IsTimestamp {
+		// a link with a day only: read outward from the afternoon and the morning at
+		// once (nzblnk-turbo's starts, measured on its test links)
+		targets[2] = time.Unix(args.UnixDate+16*60*60, 0)
+		targets = append(targets, time.Unix(args.UnixDate+6*60*60, 0))
+	}
 	planner := newFastPlanner(searchCtx, cfg, targets, dateCache, &logForwarders)
 	defer func() {
 		cancel()
@@ -513,6 +520,7 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 	t0 := time.Now()
 	nzbs, err := p.ds.FastMessageScanner(args.Header, p.first, p.last, nntpDirectSearch.FastScanOptions{
 		Center:           p.center,
+		Also:             p.also,
 		StopWhenComplete: conf.Directsearch.StopWhenComplete,
 		ProbeSpacing:     probeSpacing(p.size()),
 	}, func() { bar.Add(1) })
@@ -531,13 +539,14 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 	return nzbs, err
 }
 
-// probeSpacing: about 5 minutes of the group's volume, at least 20,000 articles
+// probeSpacing: about 2.5 minutes of the group's volume, at least 10,000 articles
+// (nzblnk-turbo, simulated on real cases: fewer slow outliers than 5 minutes)
 func probeSpacing(size uint) uint {
 	secs := endDate - startDate
 	if secs <= 0 {
 		return 0
 	}
-	return max(uint(float64(size)/float64(secs)*300), 20000)
+	return max(uint(float64(size)/float64(secs)*150), 10000)
 }
 
 func fastBoundaryTolerance() time.Duration {

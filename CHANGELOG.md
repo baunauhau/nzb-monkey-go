@@ -32,6 +32,16 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: links with a day only are read outward from the afternoon
+  (16:00) and the morning (06:00) at once instead of from noon; the first
+  hit moves both fronts to it
+
+- directsearch: the fast scan's probe grid has a 2.5-minute spacing (was 5,
+  at least 10,000 articles) and finer grids of half the pitch after it, down
+  to 5,000 articles, read by a fifth of the connections while the others
+  scan: a post spanning fewer articles than the spacing is no longer stepped
+  over (a 16,000-article post 3.5 M articles from the link time took 90 s)
+
 - directsearch: fast_scan is the default now (false keeps the classic
   scanner), and max_scan_articles defaults to 1,000,000,000: a busy group
   holds about 500 million articles in two days, a correct window the old

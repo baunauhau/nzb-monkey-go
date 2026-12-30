@@ -44,8 +44,13 @@ type FastScanOptions struct {
 	// ProbeSpacing > 0: before scanning a large range, all connections read small samples
 	// of subjects on a grid with this spacing around Center ("battleship" probing). A
 	// large post far from Center is hit within seconds; the scan then continues outward
-	// from the hit. Good value: about 5 minutes of the group's volume in articles.
+	// from the hit. Good value: about 2.5 minutes of the group's volume in articles. After
+	// this coarse grid, grids of half the pitch follow (down to probeMinPitch), read by a
+	// few connections only while the others scan.
 	ProbeSpacing uint
+	// Also (0 = none): a second start, for a link with a day only (the morning as well as
+	// the afternoon): chunks are read by their distance to the nearer of the two.
+	Also uint
 }
 
 // variables only so that tests can shorten them
@@ -80,7 +85,8 @@ const (
 	fastCopies    = 2      // copies of a request at the same time
 	probeSize     = 100    // subjects per probe
 	probeMinRange = 250000 // probe only ranges of at least this many articles
-	probeMax      = 400    // probes per scan at most
+	probeMax      = 20000  // probes per scan at most (coarse grid and finer ones)
+	probeMinPitch = 5000   // the finest probe grid
 	overviewChunk = 2000   // articles per XOVER request in phase 2
 )
 
@@ -188,22 +194,26 @@ type FastScanStats struct {
 }
 
 type fastQueue struct {
-	mu             sync.Mutex
-	cond           *sync.Cond
-	items          []*fastItem // chunks, sorted by distance to the center
-	next           int         // first chunk in items that may still be unsent
-	probes         []*fastItem
-	retry          []*fastItem
-	open           int  // items not done yet
-	coverageOpen   int  // chunks (not probes) whose coverage is not decided yet
-	stopped        bool // complete post found, coverage finished, or fatal error
-	draining       bool // the scan completed on its own: answers in flight read out instead of being cut
-	retries        int
-	failed         int
-	failedArticles uint64
-	inFlight       map[*fastReq]struct{}
-	drainCh        chan struct{}   // closed when the scan starts draining
-	chunkTimes     []time.Duration // how long finished copies read, for the reaper's p90
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []*fastItem // chunks, sorted by distance to the center
+	next   int         // first chunk in items that may still be unsent
+	probes []*fastItem
+	retry  []*fastItem
+	// probeCoarse: the probes of the coarse grid, read by every connection; the finer
+	// ones only by keepProbing connections at a time while the others scan
+	probeCoarse, keepProbing int
+	probesTaken              int
+	open                     int  // items not done yet
+	coverageOpen             int  // chunks (not probes) whose coverage is not decided yet
+	stopped                  bool // complete post found, coverage finished, or fatal error
+	draining                 bool // the scan completed on its own: answers in flight read out instead of being cut
+	retries                  int
+	failed                   int
+	failedArticles           uint64
+	inFlight                 map[*fastReq]struct{}
+	drainCh                  chan struct{}   // closed when the scan starts draining
+	chunkTimes               []time.Duration // how long finished copies read, for the reaper's p90
 	// outage detection: while no request at all gets data the server or the
 	// line is probably down, so failures do not count against their ranges
 	lastOK     time.Time            // the last time any request got data
@@ -404,9 +414,16 @@ func (q *fastQueue) take(n int) []*fastItem {
 }
 
 func (q *fastQueue) pop() *fastItem {
+	if len(q.probes) > 0 && len(q.items) > 0 && q.next >= len(q.items) && len(q.retry) == 0 {
+		q.dropProbesLocked() // every chunk is out: the probes can find nothing new
+	}
 	for len(q.probes) > 0 {
+		if q.keepProbing > 0 && q.probesTaken >= q.probeCoarse && q.probesInFlight() >= q.keepProbing {
+			break // the finer grids: a few connections only, the others scan
+		}
 		it := q.probes[0]
 		q.probes = q.probes[1:]
+		q.probesTaken++
 		if it.queued && !it.done {
 			return it
 		}
@@ -425,6 +442,31 @@ func (q *fastQueue) pop() *fastItem {
 		}
 	}
 	return nil
+}
+
+// dropProbesLocked drops the probes not sent yet (holds q.mu).
+func (q *fastQueue) dropProbesLocked() {
+	for _, it := range q.probes {
+		if it.queued && !it.done {
+			it.done = true
+			q.open--
+		}
+	}
+	q.probes = nil
+}
+
+// probesInFlight: requests out for probes (holds q.mu).
+func (q *fastQueue) probesInFlight() int {
+	n := 0
+	for r := range q.inFlight {
+		for _, it := range r.items {
+			if it.probe {
+				n++
+				break
+			}
+		}
+	}
+	return n
 }
 
 // hasPending reports whether pop would hand out an item: anything queued that
@@ -853,13 +895,7 @@ func (q *fastQueue) stop() {
 func (q *fastQueue) recenter(c uint) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, it := range q.probes {
-		if it.queued && !it.done {
-			it.done = true
-			q.open--
-		}
-	}
-	q.probes = nil
+	q.dropProbesLocked()
 	rest := q.items[q.next:]
 	sort.SliceStable(rest, func(i, j int) bool { return absDiff(chunkMid(rest[i]), c) < absDiff(chunkMid(rest[j]), c) })
 }
@@ -1105,27 +1141,40 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			break
 		}
 	}
+	dist := func(a uint) uint { return absDiff(a, center) }
+	if opts.Also >= first && opts.Also <= last && opts.Also != center {
+		dist = func(a uint) uint { return min(absDiff(a, center), absDiff(a, opts.Also)) }
+	}
 	sort.SliceStable(chunks, func(i, j int) bool {
-		return absDiff(chunkMid(chunks[i]), center) < absDiff(chunkMid(chunks[j]), center)
+		return dist(chunkMid(chunks[i])) < dist(chunkMid(chunks[j]))
 	})
 	var probes []*fastItem
+	coarse := 0
 	if opts.ProbeSpacing > 0 && last-first+1 >= probeMinRange {
-		for k := uint(1); len(probes) < probeMax; k++ {
-			added := false
-			if d := k * opts.ProbeSpacing; d <= center-first {
-				probes = append(probes, &fastItem{first: center - d, last: min(center-d+probeSize-1, last), probe: true})
-				added = true
+		add := func(off uint) bool {
+			ok := false
+			if off <= last-center && len(probes) < probeMax {
+				probes = append(probes, &fastItem{first: center + off, last: min(center+off+probeSize-1, last), probe: true})
+				ok = true
 			}
-			if d := k * opts.ProbeSpacing; center+d <= last {
-				probes = append(probes, &fastItem{first: center + d, last: min(center+d+probeSize-1, last), probe: true})
-				added = true
+			if off > 0 && off <= center-first && len(probes) < probeMax {
+				probes = append(probes, &fastItem{first: center - off, last: min(center-off+probeSize-1, last), probe: true})
+				ok = true
 			}
-			if !added {
-				break
+			return ok
+		}
+		// the coarse grid, then grids of half the pitch in between (nzblnk-turbo's
+		// ProbeGrid): a post spanning fewer articles than the spacing is not stepped over
+		for k := uint(1); add(k * opts.ProbeSpacing); k++ {
+		}
+		coarse = len(probes)
+		for pitch := opts.ProbeSpacing; pitch/2 >= probeMinPitch && len(probes) < probeMax; pitch /= 2 {
+			for k := uint(0); add(k*pitch + pitch/2); k++ {
 			}
 		}
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
+	q.probeCoarse, q.keepProbing = coarse, max(4, int(ds.config.Connections)/5)
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
