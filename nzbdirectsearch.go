@@ -232,8 +232,30 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 			}
 			processResult(nzb, name)
 		}
+		// (a post without file counters never counts as complete: its files may be
+		// spread over the groups)
+		if directSearch.FoundComplete() && i < len(args.Groups)-1 {
+			Log.Info("Complete post found in '%s': skipping the remaining groups", group)
+			return nil
+		}
 	}
 	return nil
+}
+
+// centerMessage estimates the article at the given time between the first and last
+// message the boundaries scan found (linear in time; the middle if their dates are
+// unusable).
+func centerMessage(b nntpDirectSearch.BoundariesScannerResult, unixDate int64) uint {
+	first, last := b.FirstMessage.MessageID, b.LastMessage.MessageID
+	t0, t1 := b.FirstMessage.Date.Unix(), b.LastMessage.Date.Unix()
+	if last <= first {
+		return first
+	}
+	if t1 <= t0 {
+		return first + (last-first)/2
+	}
+	frac := min(max(float64(unixDate-t0)/float64(t1-t0), 0), 1)
+	return first + uint(frac*float64(last-first))
 }
 
 // initCacheBackend validates the cache configuration, initializes the cache
@@ -512,7 +534,14 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 		getLinesRead = func() uint64 { return directSearch.GetLinesRead() }
 		getBytesRead = func() uint64 { return directSearch.GetBytesRead() }
 		scan = func() {
-			nzbFiles, scanErr = directSearch.MessageScanner(args.Header, firstMessageID, lastMessageID, iterationFunc)
+			// outward from the article at the link's date: with stop_when_complete the
+			// scan ends once the post is complete, usually after a small part of the window
+			center := firstMessageID
+			if conf.Directsearch.StopWhenComplete {
+				center = centerMessage(boundaries, args.UnixDate)
+				Log.Debug("Scanning outward from message %s (estimated at the link's date)", FormatNumberWithApostrophe(center))
+			}
+			nzbFiles, scanErr = directSearch.MessageScannerFrom(args.Header, firstMessageID, lastMessageID, center, conf.Directsearch.StopWhenComplete, iterationFunc)
 		}
 	}
 

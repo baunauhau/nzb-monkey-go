@@ -1487,6 +1487,7 @@ type completeness struct {
 type postFiles struct {
 	totalFiles int
 	files      map[string]*fileSegs
+	done       int // files with all their segments
 }
 
 type fileSegs struct {
@@ -1494,13 +1495,16 @@ type fileSegs struct {
 	segs  map[int]struct{}
 }
 
-func (c *completeness) add(subject string) {
+func (c *completeness) add(subject string) { c.addDone(subject) }
+
+// addDone adds a hit and reports whether its post is complete now.
+func (c *completeness) addDone(subject string) bool {
 	s, err := subjectparser.Parse(subject)
 	if err != nil || s.TotalFiles == 0 || s.TotalSegments == 0 {
-		return // without counters completeness cannot be judged
+		return false // without counters completeness cannot be judged
 	}
 	if s.File < 1 || s.File > s.TotalFiles || s.Segment < 1 || s.Segment > s.TotalSegments {
-		return // impossible counters must not satisfy completeness
+		return false // impossible counters must not satisfy completeness
 	}
 	key := s.Header + "\x00" + strconv.Itoa(s.TotalFiles)
 	p := c.posts[key]
@@ -1514,7 +1518,13 @@ func (c *completeness) add(subject string) {
 		f = &fileSegs{total: s.TotalSegments, segs: map[int]struct{}{}}
 		p.files[fk] = f
 	}
-	f.segs[s.Segment] = struct{}{}
+	if _, ok := f.segs[s.Segment]; !ok {
+		f.segs[s.Segment] = struct{}{}
+		if len(f.segs) == f.total {
+			p.done++
+		}
+	}
+	return p.done >= p.totalFiles && p.done == len(p.files)
 }
 
 // complete reports whether one post has all its files with all their segments.

@@ -250,8 +250,9 @@ boundaries_scanner_tolerance = 30
 # data only for matching articles (default = false; false keeps the classic
 # overview scanner)
 fast_scan = false
-# Stop the fast scan in a group once the matched subjects form a complete post
-# (default = true, only used with fast_scan = true)
+# Stop the scan in a group once the matched subjects form a complete post, and
+# skip the remaining groups; the classic scan then reads outward from the link's
+# date (default = true)
 stop_when_complete = true
 # Upper bound of one group's search window in articles (default = 100000000,
 # 0 = no limit): when date positioning fails to narrow the window it can span

@@ -32,6 +32,18 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: the classic scanner honours stop_when_complete too - it reads
+  its ranges outward from the article at the link's date and stops once the
+  matched subjects form a complete post (in 2,500-article ranges then, as the
+  fast scanner); the remaining groups are then skipped.
+  Posts without file counters never count as complete
+
+- directsearch: an empty overview answer no longer ends the date lookup - of
+  the parallel tries the first answer won even without lines, so one backend
+  answering a range empty ended the search with "no messages found within
+  search range" or turned the binary search the wrong way. The edge probes
+  also move inward when a group's first articles are expired
+
 #### v0.4.5
 
 - directsearch: servers that share one spool and so the same article numbering
