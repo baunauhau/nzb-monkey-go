@@ -374,36 +374,36 @@ func TestFastBoundariesEmptyGroup(t *testing.T) {
 // window lands deep inside the group instead of collapsing. Regression test
 // for the beyond-retention pathology of issue #32.
 func TestFastBoundariesBeyondRetentionForgedRegion(t *testing.T) {
-        f := newFakeNNTP()
-        target := fakeEpoch.Add(-10 * time.Hour) // before every honest date
-        f.dateFunc = func(n int) (time.Time, bool) {
-                switch {
-                case n <= 60000:
-                        return time.Time{}, false // expired low-water articles - a deep dead zone
-                case n >= 150000 && n <= 190000:
-                        // repost region: dates spread across the target
-                        return target.Add(time.Duration(n-170000) * 2 * time.Second), true
-                }
-                return f.date(n), true
-        }
-        ds, done := newTestSearch(t, f)
-        defer done()
-        cache := newMemoryDateCache()
-        cache.set(
-                DatePoint{Article: 160000, Date: target.Add(-time.Hour)},
-                DatePoint{Article: 180000, Date: target.Add(time.Hour)},
-        )
-        var stats FastDateStats
-        res, err := ds.FastBoundariesWithOptions([]time.Time{target, target.Add(time.Hour)}, FastDateOptions{
-                Cache: cache, Tolerance: 30 * time.Second, Stats: &stats})
-        if err != nil {
-                t.Fatal(err)
-        }
-        // the window must collapse onto the checked group-start anchor, not
-        // land in the repost region
-        if res[0].Low != res[0].High || res[0].Low != res[1].High || res[0].Low > 1000 {
-                t.Fatalf("beyond-retention window did not collapse: %d..%d (%d probes)", res[0].Low, res[1].High, stats.Probes)
-        }
+	f := newFakeNNTP()
+	target := fakeEpoch.Add(-10 * time.Hour) // before every honest date
+	f.dateFunc = func(n int) (time.Time, bool) {
+		switch {
+		case n <= 60000:
+			return time.Time{}, false // expired low-water articles - a deep dead zone
+		case n >= 150000 && n <= 190000:
+			// repost region: dates spread across the target
+			return target.Add(time.Duration(n-170000) * 2 * time.Second), true
+		}
+		return f.date(n), true
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	cache := newMemoryDateCache()
+	cache.set(
+		DatePoint{Article: 160000, Date: target.Add(-time.Hour)},
+		DatePoint{Article: 180000, Date: target.Add(time.Hour)},
+	)
+	var stats FastDateStats
+	res, err := ds.FastBoundariesWithOptions([]time.Time{target, target.Add(time.Hour)}, FastDateOptions{
+		Cache: cache, Tolerance: 30 * time.Second, Stats: &stats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the window must collapse onto the checked group-start anchor, not
+	// land in the repost region
+	if res[0].Low != res[0].High || res[0].Low != res[1].High || res[0].Low > 1000 {
+		t.Fatalf("beyond-retention window did not collapse: %d..%d (%d probes)", res[0].Low, res[1].High, stats.Probes)
+	}
 }
 
 // A cached point at the group end whose check keeps failing is kept as a last
@@ -411,22 +411,22 @@ func TestFastBoundariesBeyondRetentionForgedRegion(t *testing.T) {
 // target beyond the group. Only a checked median read by this search may
 // anchor the collapse.
 func TestFastBoundariesUncheckedAnchorCannotCollapse(t *testing.T) {
-        f := newFakeNNTP()
-        target := fakeEpoch.Add(100000 * time.Second) // inside the group
-        f.dateRefuse = func(a, b int) bool { return a >= 199990 }
-        ds, done := newTestSearch(t, f)
-        defer done()
-        cache := newMemoryDateCache()
-        // honest bracket for the target, plus one poisoned point at the
-        // group end claiming its newest articles are ancient
-        cache.set(
-                DatePoint{Article: 99000, Date: target.Add(-time.Hour)},
-                DatePoint{Article: 101000, Date: target.Add(time.Hour)},
-                DatePoint{Article: 199996, Date: fakeEpoch},
-        )
-        res, err := ds.FastBoundariesWithOptions([]time.Time{target}, FastDateOptions{Cache: cache, Tolerance: 30 * time.Second})
-        if err != nil {
-                t.Fatal(err)
-        }
-        checkBrackets(t, f, []time.Time{target}, res)
+	f := newFakeNNTP()
+	target := fakeEpoch.Add(100000 * time.Second) // inside the group
+	f.dateRefuse = func(a, b int) bool { return a >= 199990 }
+	ds, done := newTestSearch(t, f)
+	defer done()
+	cache := newMemoryDateCache()
+	// honest bracket for the target, plus one poisoned point at the
+	// group end claiming its newest articles are ancient
+	cache.set(
+		DatePoint{Article: 99000, Date: target.Add(-time.Hour)},
+		DatePoint{Article: 101000, Date: target.Add(time.Hour)},
+		DatePoint{Article: 199996, Date: fakeEpoch},
+	)
+	res, err := ds.FastBoundariesWithOptions([]time.Time{target}, FastDateOptions{Cache: cache, Tolerance: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBrackets(t, f, []time.Time{target}, res)
 }

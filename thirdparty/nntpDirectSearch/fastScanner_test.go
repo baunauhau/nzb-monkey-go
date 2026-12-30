@@ -25,18 +25,18 @@ import (
 // fake NNTP server: articles 1..total; the wanted post (3 files, 2+2+1 segments) is
 // spread around article 70,000; one XHDR chunk hangs once to exercise re-requesting.
 type fakeNNTP struct {
-	total          int
-	hits           map[int]string
-	hangChunk      int // first article of the chunk that hangs on its first request
-	hung           atomic.Bool
-	badChunk       int    // first article of a subject chunk the server always fails (0 = none)
-	deadChunk      int    // first article of a subject chunk the server never answers (0 = none)
-	cutRange       [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
-	overHang       int    // the first XOVER covering this article sends the lines before it, then hangs
-	overHung       atomic.Bool
-	dateDelay      func(a, b int) time.Duration  // optional: delay of an XHDR Date answer
-	subjectDelay   func(a, b int) time.Duration  // optional: delay of an XHDR Subject answer
-	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
+	total        int
+	hits         map[int]string
+	hangChunk    int // first article of the chunk that hangs on its first request
+	hung         atomic.Bool
+	badChunk     int    // first article of a subject chunk the server always fails (0 = none)
+	deadChunk    int    // first article of a subject chunk the server never answers (0 = none)
+	cutRange     [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
+	overHang     int    // the first XOVER covering this article sends the lines before it, then hangs
+	overHung     atomic.Bool
+	dateDelay    func(a, b int) time.Duration  // optional: delay of an XHDR Date answer
+	subjectDelay func(a, b int) time.Duration  // optional: delay of an XHDR Subject answer
+	dateFunc     func(n int) (time.Time, bool) // optional: custom/missing article date
 	// dateRefuse, if set, makes the XHDR Date answer for the given range fail
 	// with an error (the check fails, no dates are read).
 	dateRefuse     func(a, b int) bool
