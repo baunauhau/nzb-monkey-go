@@ -520,6 +520,16 @@ func TestFastMessageScanner(t *testing.T) {
 			if progress.Load() == 0 {
 				t.Fatal("no progress reported")
 			}
+			stats := ds.GetFastScanStats()
+			// the snapshot happens when phase 1 ends; workers still draining may
+			// deliver a few more lines after it, so the counts cannot be equal -
+			// but the snapshot can never exceed the final counter
+			if stats.Subjects == 0 || stats.Subjects > int(ds.GetLinesRead()) {
+				t.Fatalf("stats.Subjects = %d, GetLinesRead %d - want 0 < subjects <= lines read", stats.Subjects, ds.GetLinesRead())
+			}
+			if stats.Overviews < 5 {
+				t.Fatalf("stats.Overviews = %d, want at least the 5 hit lines of the post", stats.Overviews)
+			}
 		})
 	}
 }

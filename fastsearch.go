@@ -517,8 +517,8 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 	Log.Info("Scan completed in %s, %s subjects read", time.Since(t0).Round(100*time.Millisecond),
 		FormatNumberWithApostrophe(uint(p.ds.GetLinesRead())))
 	if st := p.ds.GetFastScanStats(); st.Requests > 0 {
-		Log.Info("Scan machinery: %d requests (%d hedged, %d retried), %d reaped, %d split, outage pauses %d, probes %d/%d answered",
-			st.Requests, st.Hedges, st.Retries, st.Reaped, st.Splits, st.Pauses, st.ProbeOK, st.Probes)
+		Log.Info("Scan machinery: %d requests (%d hedged, %d retried), %d reaped, %d split, outage pauses %d, probes %d/%d answered, %d subjects scanned, %d overview lines read",
+			st.Requests, st.Hedges, st.Retries, st.Reaped, st.Splits, st.Pauses, st.ProbeOK, st.Probes, st.Subjects, st.Overviews)
 	}
 	if dropped := p.ds.GetDroppedRanges(); dropped > 0 && err == nil {
 		Log.Warn("Fast scan skipped %d subject range(s) after repeated failures - results may be incomplete", dropped)

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -165,14 +166,16 @@ type fastReq struct {
 // log line: how many copies went out, how much of them was speculative or
 // repeated work, and how often the outage and reaper machinery engaged.
 type FastScanStats struct {
-	Requests int // copies sent in total
-	Hedges   int // speculative extra copies of silent or slow ranges
-	Retries  int // copies sent again after a failure
-	Reaped   int // ranges declared dead while still silent
-	Splits   int // chunks read in pieces after repeated failures
-	Pauses   int // outage pause rounds engaged
-	Probes   int // alive probes sent
-	ProbeOK  int // alive probes the server answered
+	Requests  int // copies sent in total
+	Hedges    int // speculative extra copies of silent or slow ranges
+	Retries   int // copies sent again after a failure
+	Reaped    int // ranges declared dead while still silent
+	Splits    int // chunks read in pieces after repeated failures
+	Pauses    int // outage pause rounds engaged
+	Probes    int // alive probes sent
+	ProbeOK   int // alive probes the server answered
+	Subjects  int // articles the subject scan read (phase 1)
+	Overviews int // lines the hit-range overview read received (phase 2)
 }
 
 type fastQueue struct {
@@ -956,6 +959,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	if err != nil {
 		return nil, err
 	}
+	stats.Subjects = int(ms.messagesRead.Load())
 	ds.log(fmt.Sprintf("Fast scan: %d subjects read, %d hits, %s", ms.messagesRead.Load(), len(hits), time.Since(t0).Round(time.Millisecond)))
 	if len(hits) == 0 {
 		ms.fastStats.Store(stats)
@@ -973,6 +977,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	stats.Pauses += stats2.Pauses
 	stats.Probes += stats2.Probes
 	stats.ProbeOK += stats2.ProbeOK
+	stats.Overviews += stats2.Overviews
 	ms.fastStats.Store(stats)
 	return ms.nzbs(), nil
 }
@@ -1166,9 +1171,11 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
 	seen := map[uint]struct{}{} // a line that arrives twice (two copies) is used once
+	var overviewLines atomic.Int64
 	ds.fastWorkers(ctx, q, 1, false, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		lines := 0
 		err := conn.OverviewLines(int(r.starts[0]), int(r.items[0].last), func(l []byte) error {
+			overviewLines.Add(1)
 			if lines++; lines%500 == 0 {
 				q.mu.Lock()
 				if !q.draining { // do not override a drain deadline
@@ -1222,6 +1229,7 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	stats = *q.stats
 	fatal, failed := q.fatal, q.failed
 	q.mu.Unlock()
+	stats.Overviews = int(overviewLines.Load())
 	if lastErr := ms.lastError.Load(); lastErr != nil {
 		return stats, lastErr.(error)
 	}
