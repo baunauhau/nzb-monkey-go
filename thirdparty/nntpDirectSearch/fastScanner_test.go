@@ -530,6 +530,9 @@ func TestFastMessageScanner(t *testing.T) {
 			if stats.Overviews < 5 {
 				t.Fatalf("stats.Overviews = %d, want at least the 5 hit lines of the post", stats.Overviews)
 			}
+			if stats.ScanMS <= 0 {
+				t.Fatalf("stats.ScanMS = %d after a scan that took real time", stats.ScanMS)
+			}
 		})
 	}
 }

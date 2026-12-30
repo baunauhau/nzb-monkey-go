@@ -7,8 +7,8 @@ how many copies went out, how many of them hedged or retried, how often ranges
 were reaped or split and whether the outage detection engaged - so silent-tail
 and server-trouble behavior is visible without the debug log; the summary also
 counts the articles of the subject scan and the lines of the hit-range overview
-read separately, the numbers that decide whether fusing the two scan phases
-would pay off
+read separately plus how long each phase ran, the numbers that decide whether
+fusing the two scan phases would pay off
 
 - directsearch: a scan chunk that is still receiving lines, but slowly, is
 taken over at the scan tail once it has run twice the median chunk time - the

@@ -176,6 +176,8 @@ type FastScanStats struct {
 	ProbeOK   int // alive probes the server answered
 	Subjects  int // articles the subject scan read (phase 1)
 	Overviews int // lines the hit-range overview read received (phase 2)
+	ScanMS    int // milliseconds the subject scan ran (phase 1)
+	NzbMS     int // milliseconds the hit-range overview read ran (phase 2)
 }
 
 type fastQueue struct {
@@ -960,11 +962,13 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		return nil, err
 	}
 	stats.Subjects = int(ms.messagesRead.Load())
+	stats.ScanMS = int(time.Since(t0).Round(time.Millisecond).Milliseconds())
 	ds.log(fmt.Sprintf("Fast scan: %d subjects read, %d hits, %s", ms.messagesRead.Load(), len(hits), time.Since(t0).Round(time.Millisecond)))
 	if len(hits) == 0 {
 		ms.fastStats.Store(stats)
 		return nil, nil
 	}
+	t1 := time.Now()
 	stats2, err := ds.fastOverviews(ctx, hits)
 	if err != nil {
 		return nil, err
@@ -978,6 +982,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	stats.Probes += stats2.Probes
 	stats.ProbeOK += stats2.ProbeOK
 	stats.Overviews += stats2.Overviews
+	stats.NzbMS = int(time.Since(t1).Round(time.Millisecond).Milliseconds())
 	ms.fastStats.Store(stats)
 	return ms.nzbs(), nil
 }
