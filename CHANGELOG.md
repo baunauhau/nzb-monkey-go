@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.4
 
 - directsearch: scan chunks near found hits can be read as overview lines
 instead of subject headers (new xover_scan setting: off = never, near = chunks
@@ -32,6 +32,16 @@ from nzblnk-turbo's slow copies)
 
 - nzbking, easynews: strip tildes from the search string - a tilde breaks the
 search backends and the query came back empty (ported from upstream v0.4.1)
+
+- directsearch: date positioning can no longer be hijacked by forged repost
+dates - reposted articles keep their original Date headers, so a big repost
+forms a dense old-dated region inside the group that a beyond-retention
+target's bracket could converge onto whenever the group-start end check found
+nothing (expired edge articles or a transient failure). The edge probes are
+now anchors that march inward geometrically until a checked 5-article median
+proves the real timeline edge, and only such a verified anchor may collapse a
+target window to the group edge - a scan that ground 6.7 million garbage
+articles on this path now ends in under a second (issue #32)
 
 #### v0.4.3
 
