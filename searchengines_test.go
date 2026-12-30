@@ -199,6 +199,15 @@ func TestCleanSearchString(t *testing.T) {
 		t.Errorf("cleanSearchString = %q, want %q", got, "some release name x264")
 	}
 
+	// tildes break the nzbking and easynews search backends (upstream issue #72)
+	if got := nzbking.cleanSearchString("some~release~~name"); got != "somereleasename" {
+		t.Errorf("cleanSearchString = %q, want %q", got, "somereleasename")
+	}
+	easynews := searchEngines["easynews"]
+	if got := easynews.cleanSearchString("some~release~~name"); got != "somereleasename" {
+		t.Errorf("cleanSearchString = %q, want %q", got, "somereleasename")
+	}
+
 	broken := SearchEngine{stringRegx: []RegexPattern{
 		{pattern: `([unclosed`, replacement: "X"},
 		{pattern: `\.`, replacement: " "},

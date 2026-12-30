@@ -1,5 +1,10 @@
 ## Change log
 
+#### Unreleased
+
+- nzbking, easynews: strip tildes from the search string - a tilde breaks the
+search backends and the query came back empty (ported from upstream v0.4.1)
+
 #### v0.4.3
 
 - directsearch: a scan where nothing arrives anywhere no longer burns the ranges' retries on what is really a dead server or line: such failures pause the sends for a moment that grows from 0.5 to 8 s while an alive probe re-reads an article the server delivered before - it answering clears the pause at once - and a scan that still sees nothing after a minute ends as "the server answered nothing" instead of a pile of failed ranges (adapted from nzblnk-turbo's outage detection)
