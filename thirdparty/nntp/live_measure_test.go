@@ -129,6 +129,215 @@ func TestLiveXoverVsXhdrCost(t *testing.T) {
 	}
 }
 
+// TestLiveXoverVsXhdrCold measures generation cost on cold ranges: at spread
+// positions XHDR reads one range and XOVER the disjoint neighbor, so neither
+// form profits from the other warming the server's storage cache. This is the
+// cost structure a real scan sees - the warm measurement answers the wire
+// question, this one the server question.
+//
+//	NZBLNK_LIVE_MEASURE=1 NNTP_HOST=... NNTP_COLD=1 go test -run TestLiveXoverVsXhdrCold -v ./...
+func TestLiveXoverVsXhdrCold(t *testing.T) {
+	if os.Getenv("NZBLNK_LIVE_MEASURE") == "" {
+		t.Skip("set NZBLNK_LIVE_MEASURE=1 to measure against a live server")
+	}
+	c := liveConn(t)
+	defer c.Quit()
+
+	group := os.Getenv("NNTP_GROUP")
+	if group == "" {
+		group = "alt.binaries.test"
+	}
+	_, low, high, err := c.Group(group)
+	if err != nil {
+		t.Fatalf("group: %v", err)
+	}
+	t.Logf("%s: articles %d-%d", group, low, high)
+
+	const size = 2500   // production scan chunk
+	const samples = 8   // positions per form pairing
+	const stride = 5000 // gap between sample pairs, keeps them cache-disjoint
+	// sample the fresh end of the group where articles certainly exist, walking
+	// backwards so reruns of the measurement do not hit what earlier runs read
+	base := high - 1000 - samples*2*stride
+	if base-size*2 < low {
+		t.Fatalf("group too small for the cold measurement")
+	}
+	var xhdrCost, xoverCost []time.Duration
+	for s := 0; s < samples; s++ {
+		p := base + s*2*stride
+		a := [2]int{p, p + size - 1}
+		b := [2]int{p + size, p + 2*size - 1}
+		// alternate which form reads the lower range - position bias cancels
+		ranges := map[string][2]int{"xhdr": a, "xover": b}
+		if s%2 == 1 {
+			ranges["xhdr"], ranges["xover"] = b, a
+		}
+		for _, form := range []string{"xhdr", "xover"} {
+			r := ranges[form]
+			start := time.Now()
+			lines := 0
+			var err error
+			switch form {
+			case "xhdr":
+				_, err = c.HeaderLinesPipelinedDetailed("Subject", [][2]int{r}, func(_, n int, v []byte) error {
+					lines++
+					return nil
+				})
+			case "xover":
+				err = c.OverviewLines(r[0], r[1], func(l []byte) error {
+					lines++
+					return nil
+				})
+			}
+			if err != nil {
+				t.Fatalf("%s %v: %v", form, r, err)
+			}
+			if lines == 0 {
+				continue
+			}
+			d := time.Since(start) / time.Duration(lines)
+			if form == "xhdr" {
+				xhdrCost = append(xhdrCost, d)
+			} else {
+				xoverCost = append(xoverCost, d)
+			}
+		}
+	}
+	median := func(ds []time.Duration) time.Duration {
+		if len(ds) == 0 {
+			return 0
+		}
+		for i := 0; i < len(ds); i++ {
+			for j := i + 1; j < len(ds); j++ {
+				if ds[j] < ds[i] {
+					ds[i], ds[j] = ds[j], ds[i]
+				}
+			}
+		}
+		return ds[len(ds)/2]
+	}
+	mx, mo := median(xhdrCost), median(xoverCost)
+	t.Logf("cold xhdr median %v/line over %d samples: %v", mx, len(xhdrCost), xhdrCost)
+	t.Logf("cold xover median %v/line over %d samples: %v", mo, len(xoverCost), xoverCost)
+	if mx > 0 && mo > 0 {
+		t.Logf("cold cost ratio xover/xhdr: %.2f", float64(mo)/float64(mx))
+	}
+}
+
+// TestLiveConcurrentThroughput measures how per-connection throughput scales
+// when many connections read at once, reproducing the production scan pattern:
+// pipelined chunk pairs, cold disjoint ranges. The question behind it: single
+// cold reads measure tens of microseconds per line, production scans aggregate
+// a millisecond per line per connection - where does the concurrency go?
+//
+//	NZBLNK_LIVE_MEASURE=1 NNTP_HOST=... go test -run TestLiveConcurrentThroughput -v ./...
+func TestLiveConcurrentThroughput(t *testing.T) {
+	if os.Getenv("NZBLNK_LIVE_MEASURE") == "" {
+		t.Skip("set NZBLNK_LIVE_MEASURE=1 to measure against a live server")
+	}
+	group := os.Getenv("NNTP_GROUP")
+	if group == "" {
+		group = "alt.binaries.frogs"
+	}
+
+	// group bounds via a probe connection
+	probe := liveConn(t)
+	_, low, high, err := probe.Group(group)
+	probe.Quit()
+	if err != nil {
+		t.Fatalf("group: %v", err)
+	}
+	const size = 2500
+	for _, connsWanted := range []int{1, 4, 8, 12, 16, 20} {
+		// disjoint cold ranges per connection, fresh end, stride apart
+		type result struct {
+			lines int
+			d     time.Duration
+			err   error
+		}
+		results := make(chan result, connsWanted)
+		start := time.Now()
+		for w := 0; w < connsWanted; w++ {
+			go func(w int) {
+				c, err := dialLive()
+				if err != nil {
+					results <- result{err: err}
+					return
+				}
+				defer c.Quit()
+				if _, _, _, err := c.Group(group); err != nil {
+					results <- result{err: err}
+					return
+				}
+				// each worker owns a contiguous 400k-article slab strided from the
+				// group end and reads forward through it for 20 seconds, sustained
+				base := high - 2000 - (w+1)*400000
+				if base < low {
+					results <- result{err: fmt.Errorf("range outside group")}
+					return
+				}
+				lines := 0
+				wstart := time.Now()
+				deadline := wstart.Add(20 * time.Second)
+				pos := base
+				for time.Now().Before(deadline) {
+					a := base + (pos-base)%(400000-4*size)
+					ranges := [][2]int{{a, a + size - 1}, {a + size, a + 2*size - 1}}
+					_, err := c.HeaderLinesPipelinedDetailed("Subject", ranges, func(_, n int, v []byte) error {
+						lines++
+						return nil
+					})
+					if err != nil {
+						results <- result{err: err}
+						return
+					}
+					pos = a + 2*size
+				}
+				results <- result{lines: lines, d: time.Since(wstart)}
+			}(w)
+		}
+		totalLines := 0
+		var maxD time.Duration
+		for w := 0; w < connsWanted; w++ {
+			r := <-results
+			if r.err != nil {
+				t.Fatalf("conn %d conns: %v", connsWanted, r.err)
+			}
+			totalLines += r.lines
+			if r.d > maxD {
+				maxD = r.d
+			}
+		}
+		wall := time.Since(start)
+		perConn := float64(totalLines) / float64(connsWanted) / maxD.Seconds()
+		agg := float64(totalLines) / wall.Seconds()
+		t.Logf("%2d conns: %.0f lines/s per conn, %.0f lines/s aggregate (%d lines in %v wall)",
+			connsWanted, perConn, agg, totalLines, wall.Round(time.Millisecond))
+	}
+}
+
+// dialLive is liveConn without the testing.T helper, for use in goroutines.
+func dialLive() (*Conn, error) {
+	host, port := os.Getenv("NNTP_HOST"), os.Getenv("NNTP_PORT")
+	var c *Conn
+	var err error
+	if os.Getenv("NNTP_SSL") == "1" {
+		c, err = DialTLS("tcp", host+":"+port, &tls.Config{ServerName: host})
+	} else {
+		c, err = Dial("tcp", host+":"+port)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u, p := os.Getenv("NNTP_USER"), os.Getenv("NNTP_PASS"); u != "" {
+		if err := c.Authenticate(u, p); err != nil {
+			return nil, err
+		}
+	}
+	c.EnableCompression()
+	return c, nil
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a
