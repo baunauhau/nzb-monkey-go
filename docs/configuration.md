@@ -262,3 +262,4 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `date_cache` | `true` | Fast scanner only: keep a persistent per-server/group date-point cache so later date lookups need far fewer probes. Cached points are re-verified on the server, so they only save time - they can never produce a wrong window. |
 | `date_cache_path` | `""` | Directory for the date cache; empty uses a `datecache` subdirectory inside `cache_path` (or the OS user cache dir). `~/` is expanded. Independent of `cache` and its backend. |
 | `date_cache_size` | `1` | Maximum date cache size in MB; the oldest group files are evicted first. |
+| `dates_as` | `""` | Pairs of configured servers (`host` or `host:port`, two tokens per pair) that share the same article numbering, e.g. two hosts of one provider; their date cache points are shared. Pairs are also auto-detected from the cached points, so normally nothing needs to be set here. |

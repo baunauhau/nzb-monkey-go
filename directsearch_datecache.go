@@ -47,7 +47,8 @@ type directsearchDateCache struct {
 	root      string // <configured root>/v1
 	dir       string // root/serverKey
 	serverKey string
-	limit     int64 // bytes
+	peers     []string // other server keys sharing the article numbering
+	limit     int64    // bytes
 	mu        sync.Mutex
 	groups    map[string]*dateCacheGroup
 	// Err, if set, gets errors reading or writing the cache (the search goes
@@ -103,6 +104,11 @@ func initDirectsearchDateCache(server *UsenetServer) *directsearchDateCache {
 	cache.Err = func(err error) { Log.Warn("Date cache: %v", err) }
 	if err := cache.maintain(); err != nil {
 		Log.Warn("Date cache maintenance failed: %v", err)
+	}
+	runSameNumberingDetection(cache.root)
+	cache.peers = sameNumbering(cache.root)[cache.serverKey]
+	if len(cache.peers) > 0 {
+		Log.Info("Date cache: sharing date points with '%s' (same article numbering)", strings.Join(cache.peers, "', '"))
 	}
 	Log.Info("Using date cache at '%s'", cache.dir)
 	return cache
@@ -163,12 +169,16 @@ func (c *directsearchDateCache) path(group string) string {
 
 func dayOfDatePoint(p nntpDirectSearch.DatePoint) int64 { return p.Date.Unix() / 86400 }
 
-// read parses a cache file. Malformed lines are ignored; a valid metadata
-// header describes the article range of that file generation.
 func (c *directsearchDateCache) read(group string) (dateCacheMeta, map[int64]nntpDirectSearch.DatePoint) {
+	return readDateCacheFile(c.path(group))
+}
+
+// readDateCacheFile parses a cache file. Malformed lines are ignored; a valid
+// metadata header describes the article range of that file generation.
+func readDateCacheFile(path string) (dateCacheMeta, map[int64]nntpDirectSearch.DatePoint) {
 	var meta dateCacheMeta
 	days := map[int64]nntpDirectSearch.DatePoint{}
-	f, err := os.Open(c.path(group))
+	f, err := os.Open(path)
 	if err != nil {
 		return meta, days
 	}
@@ -260,6 +270,19 @@ func (c *directsearchDateCache) points(group string, first, last int) []nntpDire
 	for _, p := range g.days {
 		if p.Article > first && p.Article < last {
 			out = append(out, p)
+		}
+	}
+	// Servers with the same article numbering share one spool: their points
+	// are valid here too (see same-numbering.txt).
+	for _, peer := range c.peers {
+		peerMeta, peerDays := readDateCacheFile(filepath.Join(c.root, peer, namespaceKey(group)+".txt"))
+		if staleGeneration(peerMeta, first, last) {
+			continue
+		}
+		for _, p := range peerDays {
+			if p.Article > first && p.Article < last {
+				out = append(out, p)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Article < out[j].Article })
@@ -358,7 +381,7 @@ func (c *directsearchDateCache) maintain() error {
 		if err != nil {
 			return nil
 		}
-		if info.IsDir() || !info.Mode().IsRegular() || !strings.HasSuffix(info.Name(), ".txt") {
+		if info.IsDir() || !info.Mode().IsRegular() || !strings.HasSuffix(info.Name(), ".txt") || info.Name() == sameNumberingFile {
 			return nil
 		}
 		files = append(files, file{path: path, size: info.Size(), modTime: info.ModTime()})
@@ -395,6 +418,12 @@ func (c *directsearchDateCache) estimateWindow(group string, from, to time.Time)
 	var pts []nntpDirectSearch.DatePoint
 	for _, p := range g.days {
 		pts = append(pts, p)
+	}
+	for _, peer := range c.peers {
+		_, peerDays := readDateCacheFile(filepath.Join(c.root, peer, namespaceKey(group)+".txt"))
+		for _, p := range peerDays {
+			pts = append(pts, p)
+		}
 	}
 	if len(pts) == 0 {
 		return 0, 0, false

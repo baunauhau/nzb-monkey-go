@@ -1,5 +1,14 @@
 ## Change log
 
+#### Unreleased
+
+- directsearch: servers that share one spool and so the same article numbering
+  now share their date cache points - a date lookup that already ran on one
+  needs no new positioning on the other. Pairs come from the cached points
+  themselves (auto-detected once enough days are recorded on both) or from the
+  new dates_as setting in section DIRECTSEARCH, and are kept in
+  same-numbering.txt in the date cache (issue #17, ported from nzblnk-turbo)
+
 #### v0.4.4
 
 - directsearch: scan chunks near found hits can be read as overview lines

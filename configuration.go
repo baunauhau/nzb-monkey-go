@@ -147,6 +147,10 @@ type DirectSearch struct {
 	DateCache                  bool   `ini:"date_cache"`
 	DateCachePath              string `ini:"date_cache_path"`
 	DateCacheSize              int    `ini:"date_cache_size"`
+	// DatesAs lists pairs of configured servers (host or host:port, two
+	// tokens per pair) that share one spool and so the same article
+	// numbering. Their date cache points are shared.
+	DatesAs string `ini:"dates_as"`
 	// Servers lists additional usenet servers in fallback order. It is
 	// populated by the sabnzbd.ini import (all enabled servers by priority)
 	// and cannot be configured directly; without it the flat fields above

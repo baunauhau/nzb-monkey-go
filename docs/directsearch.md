@@ -109,6 +109,12 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   `cache_path`/`datecache`, 1 MB). It is independent of the `cache` overview
   store and its backend; points expire only with the article itself and are
   evicted oldest-first once the size limit is exceeded.
+- `dates_as` - pairs of configured servers (host or host:port, two tokens per
+  pair) that share one spool and so the same article numbering, e.g. two hosts
+  of one provider in different regions. Their date points are shared, so a
+  lookup that already ran on one needs no new positioning on the other. Known
+  pairs are recorded in `same-numbering.txt` in the date cache; pairs are also
+  discovered automatically from the cached points themselves.
 - `compression` - request compressed NNTP bodies when the server supports it
   (default true). Fast scans use `XFEATURE COMPRESS GZIP`; on a server that
   refuses it but lists `XZHDR`/`XZVER` in CAPABILITIES, the compressed XZHDR/
