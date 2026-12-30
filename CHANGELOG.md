@@ -2,6 +2,17 @@
 
 #### Unreleased
 
+- directsearch: a scan now ends with a machinery summary in the regular log -
+how many copies went out, how many of them hedged or retried, how often ranges
+were reaped or split and whether the outage detection engaged - so silent-tail
+and server-trouble behavior is visible without the debug log
+
+- directsearch: a scan chunk that is still receiving lines, but slowly, is
+taken over at the scan tail once it has run twice the median chunk time - the
+silence-based doubling never fires for it because it never goes quiet (adapted
+from nzblnk-turbo's slow copies)
+
+
 - nzbking, easynews: strip tildes from the search string - a tilde breaks the
 search backends and the query came back empty (ported from upstream v0.4.1)
 

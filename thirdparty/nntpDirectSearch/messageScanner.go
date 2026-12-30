@@ -40,6 +40,7 @@ type messageScanner struct {
 	messagesRead           atomic.Uint64
 	bytesRead              atomic.Uint64
 	droppedRanges          atomic.Int64
+	fastStats              atomic.Value // FastScanStats of the last fast scan
 }
 
 var (

@@ -207,6 +207,19 @@ func (ds *DirectSearch) GetDroppedRanges() int64 {
 	return ds.messageScanner.droppedRanges.Load()
 }
 
+// GetFastScanStats returns the machinery counters of the last fast scan: how
+// many copies went out and how often the hedge, reaper and outage machinery
+// engaged. The zero value means no fast scan has run yet.
+func (ds *DirectSearch) GetFastScanStats() FastScanStats {
+	if ds.messageScanner == nil {
+		return FastScanStats{}
+	}
+	if v := ds.messageScanner.fastStats.Load(); v != nil {
+		return v.(FastScanStats)
+	}
+	return FastScanStats{}
+}
+
 // GetMatchedLines returns the raw overview lines selected by a fast message
 // scan. The result is a copy and is empty for scans that have not selected
 // overview lines yet.

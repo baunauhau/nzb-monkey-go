@@ -161,6 +161,20 @@ type fastReq struct {
 
 // fastQueue hands out ranges to the workers: copies of slow requests first, then
 // probes, then failed ranges, then new chunks in order of distance to the center.
+// FastScanStats counts what the scan machinery did in one scan, for the scan-end
+// log line: how many copies went out, how much of them was speculative or
+// repeated work, and how often the outage and reaper machinery engaged.
+type FastScanStats struct {
+	Requests int // copies sent in total
+	Hedges   int // speculative extra copies of silent or slow ranges
+	Retries  int // copies sent again after a failure
+	Reaped   int // ranges declared dead while still silent
+	Splits   int // chunks read in pieces after repeated failures
+	Pauses   int // outage pause rounds engaged
+	Probes   int // alive probes sent
+	ProbeOK  int // alive probes the server answered
+}
+
 type fastQueue struct {
 	mu             sync.Mutex
 	cond           *sync.Cond
@@ -192,6 +206,8 @@ type fastQueue struct {
 	// still run while a scan already returned, and the package-level vars are
 	// not safe to read from them
 	deadAfter, outage, pauseMin, pauseMax time.Duration
+	typical                               time.Duration // the median time of a whole chunk (0 = not known yet)
+	stats                                 *FastScanStats
 }
 
 // errServerDown: no request got any data for fastOutage.
@@ -267,7 +283,7 @@ func splitFastItem(it *fastItem, from uint) []*fastItem {
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
-	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}, drainCh: make(chan struct{}), lastOK: time.Now(),
+	q := &fastQueue{items: items, probes: probes, retries: retries, inFlight: map[*fastReq]struct{}{}, drainCh: make(chan struct{}), lastOK: time.Now(), stats: &FastScanStats{},
 		deadAfter: fastDeadAfter, outage: fastOutage, pauseMin: fastPauseMin, pauseMax: fastPauseMax}
 	q.cond = sync.NewCond(&q.mu)
 	q.open = len(items) + len(probes)
@@ -308,6 +324,7 @@ func (q *fastQueue) take(n int) []*fastItem {
 			it.queued = false
 			it.sent = now
 			it.sents++
+			q.stats.Requests++
 			batch = append(batch, it)
 		}
 		// a copy of the oldest silent request: one that received nothing for
@@ -315,8 +332,17 @@ func (q *fastQueue) take(n int) []*fastItem {
 		// With nothing new left to send the tail waits on its slowest chunk anyway,
 		// so a silent chunk is doubled after only fastIdleHedge then.
 		hedge := fastHedge
-		if !q.hasPending() {
+		idle := !q.hasPending()
+		if idle {
 			hedge = min(hedge, fastIdleHedge)
+		}
+		// a chunk still getting lines, but slowly, is taken over at the scan
+		// tail as well: once it has run twice the typical chunk time
+		// (nzblnk-turbo's slow copies). Until the median is known the
+		// regular hedge time bounds it.
+		slowAfter := fastHedge
+		if q.typical > 0 {
+			slowAfter = max(fastIdleHedge, 2*q.typical)
 		}
 		var slow *fastItem
 		for r := range q.inFlight {
@@ -328,7 +354,8 @@ func (q *fastQueue) take(n int) []*fastItem {
 				if it.lastData.After(it.sent) {
 					quiet = now.Sub(it.lastData)
 				}
-				if quiet > hedge && (slow == nil || it.sent.Before(slow.sent)) {
+				slowTalker := idle && now.Sub(it.sent) > slowAfter*time.Duration(len(it.reqs))
+				if (quiet > hedge || slowTalker) && (slow == nil || it.sent.Before(slow.sent)) {
 					slow = it
 				}
 			}
@@ -337,12 +364,16 @@ func (q *fastQueue) take(n int) []*fastItem {
 			// one extra copy per attempt: a copy that fails while the other still runs must
 			// not start the next one, or a range the server never answers is never given up
 			slow.hedged = true
+			q.stats.Hedges++
 			pick(slow)
 		}
 		for len(batch) < n {
 			it := q.pop()
 			if it == nil {
 				break
+			}
+			if it.sents > 0 {
+				q.stats.Retries++
 			}
 			pick(it)
 		}
@@ -513,6 +544,7 @@ func (q *fastQueue) reap() {
 			quiet := now.Sub(last)
 			if it.sents >= 2 && quiet > deadAfter || quiet > 2*deadAfter {
 				it.dead = true
+				q.stats.Reaped++
 				for _, other := range it.reqs {
 					q.cancel(other)
 				}
@@ -563,6 +595,7 @@ func (q *fastQueue) isOutage(err error, sent time.Time) bool {
 	}
 	if q.good > 0 && !q.checking && q.aliveProbe != nil {
 		q.checking = true
+		q.stats.Probes++
 		good, probe := q.good, q.aliveProbe
 		go func() {
 			alive := probe(good)
@@ -571,6 +604,7 @@ func (q *fastQueue) isOutage(err error, sent time.Time) bool {
 			if alive {
 				// the server answers: the next failures count, and there is no
 				// need to wait any longer
+				q.stats.ProbeOK++
 				q.aliveAt = time.Now()
 				q.pauseUntil = time.Time{}
 			}
@@ -582,6 +616,7 @@ func (q *fastQueue) isOutage(err error, sent time.Time) bool {
 	if !now.Before(q.pauseUntil) { // once per round, not for each request of it
 		q.pause = min(max(2*q.pause, q.pauseMin), q.pauseMax)
 		q.pauseUntil = now.Add(q.pause)
+		q.stats.Pauses++
 	}
 	if q.outage > 0 && now.Sub(q.lastOK) > q.outage && now.Sub(q.aliveAt) > q.outage && q.fatal == nil {
 		q.fatal = fmt.Errorf("%w for %s (%v)", errServerDown, q.outage, err)
@@ -618,6 +653,13 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 				q.chunkTimes = append(q.chunkTimes, time.Since(r.sentAt))
 				if len(q.chunkTimes) > 128 {
 					q.chunkTimes = q.chunkTimes[1:]
+				}
+				if n := len(q.chunkTimes); n >= 4 && n&(n-1) == 0 {
+					// at 4, 8, 16, … chunks: the median so far, for the
+					// slow-copy takeover at the scan tail
+					ts := append([]time.Duration(nil), q.chunkTimes...)
+					sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+					q.typical = ts[n/2]
 				}
 			}
 		}
@@ -675,6 +717,7 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			// different bounds produce a different compressed stream and often a
 			// different backend request. Only a piece that fails as well is given up.
 			if !it.probe && !it.piece && it.last-cov > fastRescueMin {
+				q.stats.Splits++
 				pieces := splitFastItem(it, cov+1)
 				it.done = true
 				q.open--
@@ -909,22 +952,34 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 	ds.messageScanner = ms
 
 	t0 := time.Now()
-	hits, err := ds.fastSubjects(ctx, header, firstMessage, lastMessage, opts)
+	hits, stats, err := ds.fastSubjects(ctx, header, firstMessage, lastMessage, opts)
 	if err != nil {
 		return nil, err
 	}
 	ds.log(fmt.Sprintf("Fast scan: %d subjects read, %d hits, %s", ms.messagesRead.Load(), len(hits), time.Since(t0).Round(time.Millisecond)))
 	if len(hits) == 0 {
+		ms.fastStats.Store(stats)
 		return nil, nil
 	}
-	if err := ds.fastOverviews(ctx, hits); err != nil {
+	stats2, err := ds.fastOverviews(ctx, hits)
+	if err != nil {
 		return nil, err
 	}
+	stats.Requests += stats2.Requests
+	stats.Hedges += stats2.Hedges
+	stats.Retries += stats2.Retries
+	stats.Reaped += stats2.Reaped
+	stats.Splits += stats2.Splits
+	stats.Pauses += stats2.Pauses
+	stats.Probes += stats2.Probes
+	stats.ProbeOK += stats2.ProbeOK
+	ms.fastStats.Store(stats)
 	return ms.nzbs(), nil
 }
 
 // phase 1: subjects
-func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, last uint, opts FastScanOptions) (map[uint]struct{}, error) {
+func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, last uint, opts FastScanOptions) (map[uint]struct{}, FastScanStats, error) {
+	var stats FastScanStats
 	center := opts.Center
 	if center < first || center > last {
 		center = last
@@ -1062,10 +1117,10 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		return firstErr
 	})
 	if lastErr := ms.lastError.Load(); lastErr != nil {
-		return nil, lastErr.(error)
+		return nil, stats, lastErr.(error)
 	}
 	if ctx.Err() != nil {
-		return nil, ErrMessageScannerCancelled
+		return nil, stats, ErrMessageScannerCancelled
 	}
 	// workers may still be draining in the background: their hit inserts hold
 	// mu, so locking it once here is the join that keeps the returned map safe
@@ -1073,20 +1128,22 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	mu.Unlock()
 	q.mu.Lock()
 	fatal, failed, failedArticles := q.fatal, q.failed, q.failedArticles
+	stats = *q.stats
 	q.mu.Unlock()
 	if fatal != nil {
-		return nil, fatal
+		return nil, stats, fatal
 	}
 	ms.droppedRanges.Store(int64(failed))
 	totalArticles := uint64(last - first + 1)
 	if failedArticles*2 > totalArticles {
-		return nil, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", failedArticles, totalArticles, failed))
+		return nil, stats, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", failedArticles, totalArticles, failed))
 	}
-	return hits, nil
+	return hits, stats, nil
 }
 
 // phase 2: the overview lines of the hits, built into NZBs by the line scanner
-func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{}) error {
+func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{}) (FastScanStats, error) {
+	var stats FastScanStats
 	nums := make([]uint, 0, len(hits))
 	for n := range hits {
 		nums = append(nums, n)
@@ -1161,19 +1218,23 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits map[uint]struct{
 	})
 	close(ms.linesScannerChannel)
 	ms.linesScannerWG.Wait()
+	q.mu.Lock()
+	stats = *q.stats
+	fatal, failed := q.fatal, q.failed
+	q.mu.Unlock()
 	if lastErr := ms.lastError.Load(); lastErr != nil {
-		return lastErr.(error)
+		return stats, lastErr.(error)
 	}
 	if ctx.Err() != nil {
-		return ErrMessageScannerCancelled
+		return stats, ErrMessageScannerCancelled
 	}
-	if q.fatal != nil {
-		return q.fatal
+	if fatal != nil {
+		return stats, fatal
 	}
-	if q.failed > 0 {
-		return ErrRetrievingMessageOverview(ranges[0].first, ranges[len(ranges)-1].last, fmt.Errorf("%d of %d ranges failed", q.failed, len(ranges)))
+	if failed > 0 {
+		return stats, ErrRetrievingMessageOverview(ranges[0].first, ranges[len(ranges)-1].last, fmt.Errorf("%d of %d ranges failed", failed, len(ranges)))
 	}
-	return nil
+	return stats, nil
 }
 
 // nzbs collects the results of the line scanner, as MessageScanner does.

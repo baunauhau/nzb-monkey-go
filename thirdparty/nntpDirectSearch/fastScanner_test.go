@@ -1718,3 +1718,160 @@ func TestFastQueueSoftStopDrainsInFlight(t *testing.T) {
 		t.Fatal("hard stop left the queue in drain mode")
 	}
 }
+
+// A chunk that is still receiving lines, but slowly, is taken over at the scan
+// tail once it has run twice the typical chunk time: it never goes silent, so
+// the silence hedge alone would never fire for it.
+func TestFastQueueSlowTalkerHedgedAtTail(t *testing.T) {
+	quickTimes(t, 400*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	q.mu.Lock()
+	// the chunk has run for 300ms and its last line arrived just now: never
+	// silent, but way past twice the typical 100ms chunk time
+	chunk.sent = time.Now().Add(-300 * time.Millisecond)
+	chunk.lastData = time.Now()
+	q.typical = 100 * time.Millisecond
+	q.mu.Unlock()
+
+	start := time.Now()
+	batch2 := q.take(1)
+	if len(batch2) != 1 || batch2[0] != chunk {
+		t.Fatalf("slow-talking chunk was not taken over at the tail: %v", batch2)
+	}
+	if took := time.Since(start); took > 250*time.Millisecond {
+		t.Fatalf("takeover waited %v although the chunk was already past twice the typical time", took)
+	}
+}
+
+// While the chunk is fast enough - within twice the typical time - or new work
+// remains, a talking chunk is not doubled.
+func TestFastQueueSlowTalkerNotHedgedWhenFastOrBusy(t *testing.T) {
+	quickTimes(t, 400*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	pending := &fastItem{first: 2501, last: 5000, queued: true}
+	q := newFastQueue([]*fastItem{chunk, pending}, nil, 0)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	q.mu.Lock()
+	chunk.sent = time.Now().Add(-300 * time.Millisecond)
+	chunk.lastData = time.Now()
+	q.typical = 100 * time.Millisecond
+	q.mu.Unlock()
+
+	// pending work: no takeover even past twice the typical time
+	if batch2 := q.take(1); len(batch2) != 1 || batch2[0] != pending {
+		t.Fatalf("expected the pending chunk, got %v", batch2)
+	}
+	if chunk.hedged {
+		t.Fatal("talking chunk was doubled although new work remained")
+	}
+
+	// nothing pending any more, but the chunk is young: within twice the typical.
+	// a large typical keeps the elapsed time from growing past the threshold while
+	// the test runs - a small one would make the outcome depend on the wall clock
+	q.mu.Lock()
+	pending.done = true
+	chunk.sent = time.Now().Add(-100 * time.Millisecond)
+	chunk.lastData = time.Now()
+	q.typical = time.Hour
+	q.mu.Unlock()
+	// hand out nothing: take must block, not double the chunk
+	done := make(chan []*fastItem, 1)
+	go func() { done <- q.take(1) }()
+	select {
+	case batch3 := <-done:
+		t.Fatalf("young talking chunk was doubled: %v", batch3)
+	case <-time.After(300 * time.Millisecond):
+	}
+	q.stop() // lets the waiting take goroutine return
+	<-done
+}
+
+// The typical chunk time is the median of the times finished copies needed.
+func TestFastQueueTypicalMedian(t *testing.T) {
+	quickTimes(t, 400*time.Millisecond, 20*time.Second)
+	var items []*fastItem
+	for i := 0; i < 4; i++ {
+		items = append(items, &fastItem{first: uint(i*100 + 1), last: uint(i*100 + 100), queued: true})
+	}
+	q := newFastQueue(items, nil, 0)
+	// finish the chunks with recorded durations of 100, 200, 300, 400ms: median of
+	// the sorted times at index n/2=2 is 300ms (nzblnk-turbo's rule)
+	for i, d := range []time.Duration{100, 200, 300, 400} {
+		batch := q.take(1)
+		r := &fastReq{items: batch}
+		q.start(r)
+		r.sentAt = time.Now().Add(-d * time.Millisecond)
+		r.readTos[0] = items[i].last
+		q.finish(r, []bool{true}, nil, func(string) {})
+	}
+	q.mu.Lock()
+	typical := q.typical
+	q.mu.Unlock()
+	if typical < 290*time.Millisecond || typical > 310*time.Millisecond {
+		t.Fatalf("typical = %v, want the median near 300ms", typical)
+	}
+}
+
+// The scan statistics count the machinery: requests, hedges, retries, reaps.
+func TestFastQueueStatsCounters(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 3)
+
+	batch := q.take(1)
+	r := &fastReq{items: batch}
+	q.start(r)
+
+	q.mu.Lock()
+	if q.stats.Requests != 1 {
+		t.Fatalf("Requests = %d after the first copy, want 1", q.stats.Requests)
+	}
+	q.mu.Unlock()
+
+	// the copy stalls and fails: the range is queued again, and its next copy
+	// counts as a retry
+	q.finish(r, []bool{false}, context.DeadlineExceeded, func(string) {})
+	batch2 := q.take(1)
+	if len(batch2) != 1 {
+		t.Fatalf("no retry copy handed out: %v", batch2)
+	}
+	r2 := &fastReq{items: batch2}
+	q.start(r2)
+	q.mu.Lock()
+	if q.stats.Retries != 1 || q.stats.Requests != 2 {
+		t.Fatalf("Retries = %d, Requests = %d after the re-sent copy, want 1/2", q.stats.Retries, q.stats.Requests)
+	}
+	// the copy in flight goes silent: a hedge copy goes out. 300ms is past
+	// the 200ms hedge time but inside the 600ms dead-after, or the reaper
+	// would take the chunk before the hedge can fire
+	chunk.sent = time.Now().Add(-300 * time.Millisecond)
+	q.mu.Unlock()
+
+	batch3 := q.take(1)
+	if len(batch3) != 1 {
+		t.Fatalf("no hedge copy handed out: %v", batch3)
+	}
+	r3 := &fastReq{items: batch3}
+	q.start(r3)
+	q.mu.Lock()
+	if q.stats.Hedges != 1 || q.stats.Requests != 3 {
+		t.Fatalf("Hedges = %d, Requests = %d after the hedge copy, want 1/3", q.stats.Hedges, q.stats.Requests)
+	}
+	// silent past dead-after although doubled: the reaper takes it
+	chunk.sent = time.Now().Add(-time.Second)
+	q.reap()
+	if q.stats.Reaped != 1 {
+		t.Fatalf("Reaped = %d, want 1", q.stats.Reaped)
+	}
+	q.mu.Unlock()
+}
