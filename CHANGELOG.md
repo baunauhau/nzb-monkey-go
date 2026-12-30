@@ -2,6 +2,14 @@
 
 #### Unreleased
 
+- directsearch: scan chunks near found hits can be read as overview lines
+instead of subject headers (new xover_scan setting: off = never, near = chunks
+within 10,000 articles of a hit, all = always; default off, fast_scan only).
+Hit lines then feed the NZB build during the scan itself and their ranges need
+no second read in phase 2. Fusion only engages once hits are known, so scans
+of large posts benefit most while misses never pay the higher per-line cost
+of overview lines (issue #31)
+
 - directsearch: new max_scan_articles limit for one group's search window
 (default 100,000,000, 0 disables). When date positioning fails to narrow the
 window it can span the whole group - billions of articles on big servers -
