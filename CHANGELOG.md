@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.5
 
 - directsearch: servers that share one spool and so the same article numbering
   now share their date cache points - a date lookup that already ran on one
