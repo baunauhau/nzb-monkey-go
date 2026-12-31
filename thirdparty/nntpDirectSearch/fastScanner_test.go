@@ -69,6 +69,7 @@ type fakeNNTP struct {
 	// xoverHook, if set, makes an XOVER answer come after delay, and without lines if empty
 	xoverHook func(a, b int) (empty bool, delay time.Duration)
 	groupCmds atomic.Int64 // GROUP commands
+	overDates bool         // XOVER lines carry the articles' own dates, not one for all
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -370,7 +371,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				if hang && n == f.overHang {
 					break
 				}
-				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\tSat, 05 Dec 2026 00:00:00 GMT\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), n)
+				date := "Sat, 05 Dec 2026 00:00:00 GMT"
+				if f.overDates {
+					date = f.date(n).Format(time.RFC1123Z)
+				}
+				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\t%s\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), date, n)
 			}
 			if hang { // the lines so far, then nothing until the client gives up
 				if compress || xz {

@@ -276,3 +276,16 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `date_cache_path` | `""` | Directory for the date cache; empty uses a `datecache` subdirectory inside `cache_path` (or the OS user cache dir). `~/` is expanded. Independent of `cache` and its backend. |
 | `date_cache_size` | `1` | Maximum date cache size in MB; the oldest group files are evicted first. |
 | `dates_as` | `""` | Pairs of configured servers (`host` or `host:port`, two tokens per pair) that share the same article numbering, e.g. two hosts of one provider; their date cache points are shared. Pairs are also auto-detected from the cached points, so normally nothing needs to be set here. |
+
+## Coming from v0.4.0-turbo
+
+A config file of the v0.4.0-turbo releases works unchanged. Differences:
+
+- `header_index`, `header_index_max_mb`, `probe_connections` and `probe_delay` no longer
+  exist and are ignored. The probes always start with all connections.
+- `--build-header-index`, `--build-date-cache`, `--from`, `--to` and `--cache-days` are gone.
+- A new config file searches 12 hours back instead of 30 (`hours`); the window is doubled
+  twice when nothing is found (`widen_window`), so it still reaches 48 hours. A value in an
+  existing file stays as it is.
+- Passwords and keys are hidden on the terminal too, not only in the log (`show_secrets`).
+- After switching, new settings are missing from an old file and have their default values.
