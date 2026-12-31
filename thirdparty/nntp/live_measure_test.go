@@ -248,8 +248,11 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 		t.Fatalf("group: %v", err)
 	}
 	const size = 2500
-	for _, connsWanted := range []int{1, 4, 8, 12, 16, 20} {
-		// disjoint cold ranges per connection, fresh end, stride apart
+	for level, connsWanted := range []int{1, 4, 8, 12, 16, 20} {
+		// disjoint cold ranges per connection, strided apart - and every level
+		// shifted 20M articles deeper, so no level re-reads what an earlier one
+		// warmed in the server's cache and the levels spread over a wider span
+		// of the group instead of only its newest end
 		type result struct {
 			lines int
 			d     time.Duration
@@ -271,7 +274,7 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 				}
 				// each worker owns a contiguous 400k-article slab strided from the
 				// group end and reads forward through it for 20 seconds, sustained
-				base := high - 2000 - (w+1)*400000
+				base := high - 2000 - level*20_000_000 - (w+1)*400000
 				if base < low {
 					results <- result{err: fmt.Errorf("range outside group")}
 					return
