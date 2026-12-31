@@ -2,6 +2,12 @@
 
 #### Unreleased
 
+- passwords, API keys, tokens and other credentials are shown as *** in the
+  output and in the debug log, there user names and the title too. New option
+  show_secrets / --show-secrets shows them
+- control characters from links, servers and search engines no longer reach the
+  terminal or the log
+- NZB_MONKEY_LOG (environment): another log file for this run
 - directsearch: a link without a date is searched too: the date is asked for
   (5 s), else the search goes backwards from now (no_date_hours)
 - directsearch: nothing found: the fast scan doubles the time window twice

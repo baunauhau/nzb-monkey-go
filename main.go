@@ -124,7 +124,11 @@ func main() {
 		Log.Info("Header:   %s", blue(args.Header))
 	}
 	if args.Password != "" {
-		Log.Info("Password: %s", blue(args.Password))
+		password := args.Password
+		if hideSecrets() { // also one too short to be masked in the text
+			password = secretMask
+		}
+		Log.Info("Password: %s", blue(password))
 	}
 	if len(args.Groups) > 0 {
 		Log.Info("Groups:   %s", blue(strings.Join(args.Groups[:], ", ")))

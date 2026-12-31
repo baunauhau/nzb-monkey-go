@@ -22,6 +22,7 @@ be quoted. `#` starts a comment.
 | `success_wait_time` | `3` | Seconds to wait before closing the window after success. |
 | `error_wait_time` | `10` | Seconds to wait before closing the window after an error. |
 | `debug` | `false` | Write a debug log (`logfile.txt` next to the binary on Windows, `/tmp/nzb-monkey-go.log` on Linux, `~/Library/Logs/nzb-monkey-go.log` on macOS). |
+| `show_secrets` | `false` | Show passwords, API keys, tokens and user names in the output and the debug log. By default they are replaced by `***`. |
 
 ## [EXECUTE]
 

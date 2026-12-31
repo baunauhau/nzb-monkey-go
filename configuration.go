@@ -18,6 +18,7 @@ type General struct {
 	Success_wait_time int      `ini:"success_wait_time"`
 	Error_wait_time   int      `ini:"error_wait_time"`
 	Debug             bool     `ini:"debug"`
+	ShowSecrets       bool     `ini:"show_secrets"`
 }
 
 type Execute struct {

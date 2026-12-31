@@ -84,12 +84,17 @@ func logDebug(logText string, vars ...interface{}) {
 }
 
 func logEntry(logType string, logText string, vars ...interface{}) {
-	message := fmt.Sprintf(logText, vars...)
+	message := printable(fmt.Sprintf(logText, vars...))
+	console := maskConsole(message)
 
 	// init logger once if debug is enabled
 	if args.Debug {
 		logInitOnce.Do(func() {
 			if loggerFile == nil {
+				// NZB_MONKEY_LOG: another log file, e.g. one per run for analysis
+				if p := os.Getenv("NZB_MONKEY_LOG"); p != "" {
+					logFile = p
+				}
 				initLogger(logFile)
 			}
 		})
@@ -98,44 +103,44 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// log error
 	if logType == "error" {
 		if args.Debug {
-			logger.Printf("ERROR: %s\n", stripansi.Strip(strings.Trim(message, "\n")))
+			logger.Printf("ERROR: %s\n", maskLog(stripansi.Strip(strings.Trim(message, "\n"))))
 		}
 		color.Set(color.FgRed)
-		fmt.Printf("   ERROR:    %s\n", message)
+		fmt.Printf("   ERROR:    %s\n", console)
 		color.Unset()
 	}
 
 	// log warn
 	if logType == "warn" {
 		if args.Debug {
-			logger.Printf("WARNING: %s\n", stripansi.Strip(strings.Trim(message, "\n")))
+			logger.Printf("WARNING: %s\n", maskLog(stripansi.Strip(strings.Trim(message, "\n"))))
 		}
 		color.Set(color.FgYellow)
-		fmt.Printf("   WARNING:  %s\n", message)
+		fmt.Printf("   WARNING:  %s\n", console)
 		color.Unset()
 	}
 
 	// log info
 	if logType == "info" {
 		if args.Debug {
-			logger.Printf("INFO: %s\n", stripansi.Strip(strings.Trim(message, "\n")))
+			logger.Printf("INFO: %s\n", maskLog(stripansi.Strip(strings.Trim(message, "\n"))))
 		}
-		fmt.Printf("   %s\n", message)
+		fmt.Printf("   %s\n", console)
 	}
 
 	// log success
 	if logType == "success" {
 		if args.Debug {
-			logger.Printf("SUCCESS: %s\n", stripansi.Strip(strings.Trim(message, "\n")))
+			logger.Printf("SUCCESS: %s\n", maskLog(stripansi.Strip(strings.Trim(message, "\n"))))
 		}
 		color.Set(color.FgGreen)
-		fmt.Printf("   SUCCESS:  %s\n", message)
+		fmt.Printf("   SUCCESS:  %s\n", console)
 		color.Unset()
 	}
 
 	// log debug
 	if logType == "debug" && args.Debug {
-		logger.Printf("DEBUG: %s\n", stripansi.Strip(strings.Trim(message, "\n")))
+		logger.Printf("DEBUG: %s\n", maskLog(stripansi.Strip(strings.Trim(message, "\n"))))
 	}
 
 }

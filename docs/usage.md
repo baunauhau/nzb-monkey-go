@@ -5,7 +5,7 @@
 ```text
 Usage: nzb-monkey-go [--subject SUBJECT] [--title TITLE] [--password PASSWORD]
        [--group GROUP [GROUP ...]] [--date DATE] [--category CATEGORY]
-       [--config CONFIG] [--debug] [--register] [--serve] [NZBLNK]
+       [--config CONFIG] [--debug] [--show-secrets] [--register] [--serve] [NZBLNK]
 ```
 
 | Argument | Description |
@@ -19,6 +19,7 @@ Usage: nzb-monkey-go [--subject SUBJECT] [--title TITLE] [--password PASSWORD]
 | `-c`, `--category` | The category to use for the target (if supported by the target). |
 | `--config` | Path to the configuration file. |
 | `--debug` | Log output to the log file. |
+| `--show-secrets` | Show passwords, keys and user names instead of `***`. |
 | `--register` | Register the `nzblnk` URL protocol handler and exit. |
 | `--serve` | Run as a web service accepting NZBLNK URIs via a web page and API. See [Web service mode](web-service.md). |
 | `-h`, `--help` | Show usage. |
@@ -80,8 +81,8 @@ configuration, a log file is written:
 - Linux: `/tmp/nzb-monkey-go.log`
 - macOS: `~/Library/Logs/nzb-monkey-go.log`
 
-**CAUTION:** If debug logging is enabled, the log file contains all NZBLNK
-information, including passwords where specified, as well as the URLs accessed.
-These URLs may contain sensitive information such as usernames, passwords and/or
-API keys. The debug log file should be inspected and any sensitive information
-removed before the log file is shared with third parties.
+Passwords, API keys, tokens and other credentials are replaced by `***` in the
+output and in the log file, the log file also hides user names and the title. Set
+`show_secrets = true` or pass `--show-secrets` to see them, for example to copy
+the password of an archive. **CAUTION:** remove them from a log written that way
+before sharing it with third parties.

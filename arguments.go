@@ -29,6 +29,7 @@ type Args struct {
 	IsTimestamp bool      `arg:"-"` // will indicate if exact timestamp was passed as date
 	Config      string    `arg:"--config" help:"path to the config file"`
 	Debug       bool      `arg:"--debug" help:"logs output to log file"`
+	ShowSecrets bool      `arg:"--show-secrets" help:"shows passwords, keys and user names in the output and the log file"`
 	Register    bool      `arg:"--register" help:"register the NZBLNK protocol"`
 	Serve       bool      `arg:"--serve" help:"run as web service accepting NZBLNK URIs via a web page and API"`
 	NoWait      bool      `arg:"--no-wait" help:"exit immediately without the countdown pause (for non-interactive use)"`

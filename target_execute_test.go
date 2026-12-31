@@ -91,7 +91,7 @@ func TestExecutePushCategoryFolderValidation(t *testing.T) {
 	}
 }
 
-func TestExecutePushLogsPasswordFilenames(t *testing.T) {
+func TestExecutePushHidesPasswordsInFilenames(t *testing.T) {
 	for _, failWrite := range []bool{false, true} {
 		name := "saved file"
 		if failWrite {
@@ -131,11 +131,11 @@ func TestExecutePushLogsPasswordFilenames(t *testing.T) {
 				}
 			})
 			for _, output := range []string{stdout, debug} {
-				if !strings.Contains(output, "older-test-password") {
-					t.Error("cleanup diagnostics did not include the password-bearing filename")
+				if strings.Contains(output, "test-password") {
+					t.Errorf("a password in a file name was not hidden: %q", output)
 				}
-				if failWrite && !strings.Contains(output, "current-test-password") {
-					t.Error("write error did not include the password-bearing filename")
+				if !strings.Contains(output, "Older{{***}}.nzb") {
+					t.Errorf("cleanup diagnostics lost the file name: %q", output)
 				}
 			}
 			if _, err := os.Stat(oldFile); !os.IsNotExist(err) {

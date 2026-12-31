@@ -11,8 +11,9 @@ import (
 	"testing"
 )
 
-func TestLoggerPreservesSecretsInConsoleAndDebugLog(t *testing.T) {
+func TestLoggerShowSecrets(t *testing.T) {
 	stdout, debug := captureLogs(t, func() {
+		args.ShowSecrets = true
 		args.Password = "test-pass & value"
 		args.Nzblnk = "nzblnk://?h=test-header&p=" + url.QueryEscape(args.Password)
 		for _, output := range []func(string, ...interface{}){Log.Info, Log.Warn, Log.Error, Log.Succ, Log.Debug} {

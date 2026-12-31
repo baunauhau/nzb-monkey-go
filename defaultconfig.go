@@ -19,10 +19,11 @@ success_wait_time = 3
 # Seconds to wait befor ending/closing the window after an error
 error_wait_time = 10
 # Write debug log (macOS: ~/Library/Logs/nzb-monkey-go.log, Linux: /tmp/nzb-monkey-go.log, Windows: same directory as nzb-monkey-go)
-# CAUTION: If debug logging is enabled, the log file contains all NZBLNK information, including passwords where specified, as well as the URLs accessed.
-# These URLs may contain sensitive information such as usernames, passwords and/or API keys.
-# Inspect the debug log and remove any sensitive information before sharing it with third parties.
+# Passwords, keys, user names and the title are replaced by *** in it (see show_secrets).
 debug = false
+# Show passwords, API keys and other credentials in the output and in the debug log (default = false: ***).
+# CAUTION: remove them yourself before sharing a log written with this option.
+show_secrets = false
 
 [EXECUTE]
 # Extend password to filename {{password}}
