@@ -32,6 +32,10 @@
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
 
+- directsearch: the coarse probe grid has 400 probes at most (the finer grids
+  stay inside it): on a busy group's two-day window it had ~1,000, and every
+  connection probed for 10+ s before the chunks at the start were read
+
 - directsearch: links with a day only are read outward from the afternoon
   (16:00) and the morning (06:00) at once instead of from noon; the first
   hit moves both fronts to it

@@ -82,12 +82,13 @@ var (
 )
 
 const (
-	fastCopies    = 2      // copies of a request at the same time
-	probeSize     = 100    // subjects per probe
-	probeMinRange = 250000 // probe only ranges of at least this many articles
-	probeMax      = 20000  // probes per scan at most (coarse grid and finer ones)
-	probeMinPitch = 5000   // the finest probe grid
-	overviewChunk = 2000   // articles per XOVER request in phase 2
+	fastCopies     = 2      // copies of a request at the same time
+	probeSize      = 100    // subjects per probe
+	probeMinRange  = 250000 // probe only ranges of at least this many articles
+	probeMax       = 20000  // probes per scan at most (coarse grid and finer ones)
+	probeCoarseMax = 400    // probes of the coarse grid at most
+	probeMinPitch  = 5000   // the finest probe grid
+	overviewChunk  = 2000   // articles per XOVER request in phase 2
 )
 
 // fastItem is one range to read: a chunk of the scan, a probe, or a range of overviews.
@@ -1151,7 +1152,14 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	var probes []*fastItem
 	coarse := 0
 	if opts.ProbeSpacing > 0 && last-first+1 >= probeMinRange {
+		// the coarse grid reaches probeCoarseMax/2 pitches each way: on a huge window
+		// (a busy group, two days) a longer grid keeps every connection probing for
+		// many seconds before any chunk near the start is read
+		reach := probeCoarseMax / 2 * opts.ProbeSpacing
 		add := func(off uint) bool {
+			if off > reach {
+				return false
+			}
 			ok := false
 			if off <= last-center && len(probes) < probeMax {
 				probes = append(probes, &fastItem{first: center + off, last: min(center+off+probeSize-1, last), probe: true})

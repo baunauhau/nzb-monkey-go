@@ -46,3 +46,25 @@ func TestFastScanSecondStart(t *testing.T) {
 		t.Logf("also %d: XHDR articles %d", also, a)
 	}
 }
+
+// On a huge window (a busy group over two days) the coarse grid stays near the start: the
+// post next to Center is read after a few hundred probes, not after a grid over the whole
+// window (20,000 probes, 2 M articles).
+func TestFastScanCoarseGridCapped(t *testing.T) {
+	f := newFakeNNTP()
+	f.total = 200_000_000
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 70000, StopWhenComplete: true, ProbeSpacing: 10000,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if a := f.xhdrArts.Load(); a > 300000 {
+		t.Fatalf("read %d articles via XHDR before the post next to the start", a)
+	}
+	t.Logf("XHDR articles %d", f.xhdrArts.Load())
+}
