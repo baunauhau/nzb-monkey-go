@@ -673,9 +673,13 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 		}
 		// the span this copy certainly read: its whole range when it ended complete
 		// (the articles the server does not have are covered then although no line
-		// for them exists), up to the last line it delivered otherwise
+		// for them exists), up to the last line it delivered otherwise. A cancelled
+		// copy (reaped) can still end complete from an answer buffered already, but
+		// the lines after the cancel were dropped unchecked: only what it delivered
+		// counts.
+		complete := ok[i] && !r.cancelled
 		end := r.readTos[i]
-		if ok[i] {
+		if complete {
 			end = it.last
 			if !it.probe {
 				q.chunkTimes = append(q.chunkTimes, time.Since(r.sentAt))
@@ -708,14 +712,16 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			}
 			if !q.draining { // while draining the other copies read out on purpose
 				for _, other := range it.reqs { // the slower copies are not needed any more
-					q.cancelSoft(other)
+					if !other.movedOn(it) { // unless they already read it whole and read on
+						q.cancelSoft(other)
+					}
 				}
 			}
 			continue
 		}
 		// a range declared dead goes to the pieces at once instead of
 		// through more copies of the same range (nzblnk-turbo's rule)
-		if !ok[i] && it.dead {
+		if !complete && it.dead {
 			it.fails = max(it.fails, q.retries+1)
 		}
 		// only a copy that read nothing counts against the range: one that
@@ -781,6 +787,24 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 	// cancelled copy that still read its stream out (cancelSoft) is reusable
 	// although cancelled, a hard-cut one errors anyway
 	return err == nil
+}
+
+// movedOn: this copy read the completed chunk to its end itself and is reading other
+// chunks of its pipeline that are not done: it is healthy, and cutting it would only
+// drop their rest. A copy still in the middle of the completed chunk (slow, maybe stuck,
+// with the chunks behind it waiting) is cut as before; what it delivered of the others
+// counts, the rest is read again. Holds q.mu.
+func (r *fastReq) movedOn(done *fastItem) bool {
+	open := false
+	for j, it := range r.items {
+		if it == done && r.readTos[j] < it.last {
+			return false
+		}
+		if it != done && !it.done {
+			open = true
+		}
+	}
+	return open
 }
 
 // stop ends the scan: nothing new is handed out and all requests in flight are cancelled.
