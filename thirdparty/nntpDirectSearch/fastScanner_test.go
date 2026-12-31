@@ -1218,6 +1218,7 @@ func TestFastQueueIdleHedge(t *testing.T) {
 	// silent longer than the idle threshold but not the hedge time
 	q.mu.Lock()
 	r.items[0].sent = time.Now().Add(-200 * time.Millisecond)
+	r.sentAt, r.lastData = r.items[0].sent, r.items[0].sent
 	q.mu.Unlock()
 
 	start := time.Now()
@@ -2207,5 +2208,51 @@ func TestFastQueueDoneChunkCancelsIdleCopy(t *testing.T) {
 	defer q.mu.Unlock()
 	if !slow.cancelled {
 		t.Fatal("the slower copy of a completed chunk was not cancelled")
+	}
+}
+
+// hedgeQueue: a queue of three chunks, the first two sent on one connection age ago.
+func hedgeQueue(age time.Duration) (*fastQueue, []*fastItem, *fastReq) {
+	items := []*fastItem{{first: 1, last: 100}, {first: 101, last: 200}, {first: 201, last: 300}}
+	q := newFastQueue(items, nil, 3)
+	r := &fastReq{items: q.take(2)}
+	q.start(r)
+	r.sentAt = time.Now().Add(-age)
+	r.lastData = r.sentAt
+	for _, it := range r.items {
+		it.sent = r.sentAt
+	}
+	return q, items, r
+}
+
+// On a server whose usual answer takes seconds a chunk is copied later than on a fast one.
+func TestFastHedgeWaitsForSlowServer(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		age, typical time.Duration
+		copied       bool
+	}{
+		{"fast server", 5 * time.Second, 500 * time.Millisecond, true},
+		{"slow server, usual wait", 5 * time.Second, 3 * time.Second, false},
+		{"slow server, too long", 7 * time.Second, 3 * time.Second, true},
+		{"very slow server, bounded", 13 * time.Second, 30 * time.Second, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q, items, _ := hedgeQueue(c.age)
+			q.typical = c.typical
+			if got := q.take(1)[0] != items[2]; got != c.copied {
+				t.Errorf("copied = %v, want %v", got, c.copied)
+			}
+		})
+	}
+}
+
+// A chunk behind another one on the same connection is not silent while that one is read.
+func TestFastHedgePipelinedChunkWaits(t *testing.T) {
+	q, items, r := hedgeQueue(6 * time.Second)
+	items[0].lastData = time.Now()
+	r.lastData = items[0].lastData
+	if got := q.take(1)[0]; got != items[2] {
+		t.Errorf("took %d-%d, want the new chunk", got.first, got.last)
 	}
 }
