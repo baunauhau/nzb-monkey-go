@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.6
 
 - directsearch: a copy cancelled or cut with its answer still buffered no
   longer counts its whole range as read - only what it actually delivered
