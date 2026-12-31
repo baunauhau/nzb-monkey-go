@@ -706,8 +706,12 @@ func TestJobUsesDirectsearch(t *testing.T) {
 	if !jobUsesDirectsearch("nzblnk://?h=abc&g=a.b.test&d=1700000000") {
 		t.Fatal("expected directsearch detection for groups+date nzblnk")
 	}
-	if jobUsesDirectsearch("nzblnk://?h=abc") {
-		t.Fatal("false positive for nzblnk without groups/date")
+	// without a date the search goes backwards from now
+	if !jobUsesDirectsearch("nzblnk://?h=abc&g=a.b.test") {
+		t.Fatal("expected directsearch detection for a nzblnk without date")
+	}
+	if jobUsesDirectsearch("nzblnk://?h=abc&d=1700000000") {
+		t.Fatal("false positive for nzblnk without groups")
 	}
 	// the builtin is always present in the searchEngines map - enablement must
 	// come from the configured engine list, not the map
@@ -729,5 +733,22 @@ func TestIsLoopbackListen(t *testing.T) {
 		if got := isLoopbackListen(listen); got != want {
 			t.Errorf("isLoopbackListen(%q) = %v, want %v", listen, got, want)
 		}
+	}
+}
+
+// The job list shows the link without its password unless secrets are to be shown.
+func TestServeJobsHidePassword(t *testing.T) {
+	s := testServeState(t, func(context.Context, string, func([]byte)) error { return nil })
+	link := "nzblnk://?h=abc123&p=letmein99&g=a.b.test"
+	job := s.jobs.add(link)
+	for _, path := range []string{"/api/jobs", fmt.Sprintf("/api/jobs/%d", job.ID)} {
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if body := w.Body.String(); strings.Contains(body, "letmein99") || !strings.Contains(body, "abc123") {
+			t.Errorf("%s: %s", path, body)
+		}
+	}
+	if job.Nzblnk != link {
+		t.Errorf("the job lost its password: %s", job.Nzblnk)
 	}
 }

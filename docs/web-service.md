@@ -112,7 +112,7 @@ is lost on restart.
 ## SABnzbd coordination
 
 With `sabnzbd_pause = true`, every job that can use the direct search (the NZBLNK
-carries groups and a date and `directsearch` is enabled) pauses the SABnzbd queue
+carries groups and `directsearch` is enabled, with or without a date) pauses the SABnzbd queue
 first and resumes it afterwards, so the shared usenet connection limit of the
 account is not exceeded. Non-directsearch jobs do not pause the queue. A leftover
 pause from a previous run is cleared at startup.

@@ -353,7 +353,7 @@ func (s *serveState) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	out := []jobJSON{}
 	for _, j := range s.jobs.list() {
 		s.jobs.mu.Lock()
-		out = append(out, jobJSON{j.ID, j.Nzblnk, j.Status, j.Created, j.Finished, j.Error})
+		out = append(out, jobJSON{j.ID, maskConsole(j.Nzblnk), j.Status, j.Created, j.Finished, j.Error})
 		s.jobs.mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -370,7 +370,7 @@ func (s *serveState) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	s.jobs.mu.Lock()
 	defer s.jobs.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": j.ID, "nzblnk": j.Nzblnk, "status": j.Status,
+		"id": j.ID, "nzblnk": maskConsole(j.Nzblnk), "status": j.Status,
 		"created": j.Created, "finished": j.Finished, "error": j.Error,
 		"log": string(j.logTail),
 	})
@@ -430,7 +430,8 @@ func serveWorker(s *serveState) {
 }
 
 // jobUsesDirectsearch reports whether the job can end up on the NNTP direct
-// search (directsearch enabled and the nzblnk carries groups + date).
+// search (directsearch enabled and the nzblnk carries groups; a link without a
+// usable date is searched backwards from now).
 // Enablement is decided by the configured engine list - the searchEngines
 // map itself always contains directsearch as a builtin.
 func jobUsesDirectsearch(nzblnk string) bool {
@@ -448,7 +449,7 @@ func jobUsesDirectsearch(nzblnk string) bool {
 	if err != nil {
 		return false
 	}
-	return len(link.groups) > 0 && link.date != ""
+	return len(link.groups) > 0
 }
 
 func runServeJob(s *serveState, job *serveJob) {
