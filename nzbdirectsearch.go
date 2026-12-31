@@ -45,9 +45,6 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	if len(args.Groups) == 0 {
 		return errors.New("no group provided - the direct search needs the 'g' parameter(s) of the NZBLNK to locate the post")
 	}
-	if args.UnixDate == 0 {
-		return errors.New("no date provided - the direct search needs the 'd' parameter of the NZBLNK to locate the post")
-	}
 	if conf.Directsearch.Hours <= 0 {
 		conf.Directsearch.Hours = 12
 	}
@@ -73,11 +70,11 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		initCacheBackend()
 	}
 
-	// set start and end date for search
-	startDate = args.UnixDate - int64(conf.Directsearch.Hours*60*60)
-	endDate = args.UnixDate + int64(60*60*conf.Directsearch.ForwardHours)
-	if !args.IsTimestamp {
-		endDate += 60 * 60 * 24
+	if conf.Directsearch.NoDateHours <= 0 {
+		conf.Directsearch.NoDateHours = 72
+	}
+	if args.UnixDate == 0 {
+		chooseDate()
 	}
 
 	// acquire lock if configured to allow only one instance of the direct search
@@ -89,17 +86,33 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		defer lock.Unlock()
 	}
 
-	// try each configured usenet server until one produces results; a miss
-	// or a failure on one server falls back to the next (different provider,
-	// different retention)
+	// nothing found on any server: the window is widened and searched again,
+	// without the parts already read (fast scan only)
+	widenFactor, scanned = 1, map[string][2]uint{}
+	resultsBefore := len(results)
+	for {
+		setSearchWindow()
+		searched, err := searchServers(name)
+		if len(results) > resultsBefore || !searched {
+			return err
+		}
+		if !conf.Directsearch.FastScan || !widenWindow() {
+			return err
+		}
+	}
+}
+
+// searchServers tries each configured usenet server until one produces results; a miss or
+// a failure on one server falls back to the next (different provider, different
+// retention). searched is false when no server could be searched at all.
+func searchServers(name string) (searched bool, lastErr error) {
 	servers := directSearchServerList()
 	resultsBefore := len(results)
-	var lastErr error
 	for i := range servers {
 		server := &servers[i]
 		if err := validateUsenetServer(server); err != nil {
 			if len(servers) == 1 {
-				return err
+				return false, err
 			}
 			Log.Warn("Skipping usenet server '%s': %v", server.Name, err)
 			continue
@@ -112,14 +125,15 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 			lastErr = err
 			continue
 		}
+		searched = true
 		if len(results) > resultsBefore {
-			return nil
+			return true, nil
 		}
 		if i+1 < len(servers) {
 			Log.Warn("No result on usenet server '%s' - trying next server", server.Name)
 		}
 	}
-	return lastErr
+	return searched, lastErr
 }
 
 // directSearchServerList returns the usenet servers to try in order. Without
@@ -201,7 +215,7 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 	go forwardDirectSearchLog(directSearchCtx, directSearch)
 
 	if conf.Directsearch.FastScan {
-		return fastSearchGroups(directSearchCtx, directSearchConfig, name, initDirectsearchDateCache(server))
+		return fastSearchGroups(directSearchCtx, directSearchConfig, name, initDirectsearchDateCache(server), server)
 	}
 
 	// iterate over groups

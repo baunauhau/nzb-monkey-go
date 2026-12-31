@@ -2,6 +2,15 @@
 
 #### Unreleased
 
+- directsearch: a link without a date is searched too: the date is asked for
+  (5 s), else the search goes backwards from now (no_date_hours)
+- directsearch: nothing found: the fast scan doubles the time window twice
+  (widen_window) without reading again what was searched, then asks whether to
+  search one four times as wide
+- directsearch: a time on the full hour is a placeholder, not the exact time
+  of the post: the window is sampled before the scan starts there
+- pool: a connection the server ended frees its slot at once; only connections
+  cut by us hold it for 5 s
 - merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at
   the indexers, NZBIndex and Binsearch skipped for posts older than their 400
   days, a choice between several results ([INDEXER] section). With --no-wait

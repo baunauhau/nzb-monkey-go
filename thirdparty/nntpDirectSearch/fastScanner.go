@@ -20,6 +20,7 @@ import (
 	"html"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,9 @@ type FastScanOptions struct {
 	// a guess: no connection waits for the coarse grid, all but the few that keep probing
 	// scan from Center at once (as nzblnk-turbo does).
 	ExactCenter bool
+	// Skip (0,0 = none): articles first..last not to read again, a range searched in full
+	// before the window was widened.
+	Skip [2]uint
 }
 
 // variables only so that tests can shorten them
@@ -962,8 +966,15 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				if q.finish(r, ok, err, ds.log) {
 					conn.SetDeadline(time.Time{})
 				} else {
+					q.mu.Lock()
+					cut := r.cancelled || ctx.Err() != nil
+					q.mu.Unlock()
 					conn.SetDeadline(time.Now())
-					conn.Close()
+					if cut {
+						conn.Close()
+					} else {
+						conn.CloseAfter(err)
+					}
 				}
 				ds.pool.Put(conn)
 			}
@@ -1146,6 +1157,11 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			break
 		}
 	}
+	skip := func(it *fastItem) bool { return it.first >= opts.Skip[0] && it.last <= opts.Skip[1] }
+	if opts.Skip[1] >= opts.Skip[0] && opts.Skip[1] > 0 {
+		// only whole chunks inside it: the few articles at its edges are read again
+		chunks = slices.DeleteFunc(chunks, skip)
+	}
 	dist := func(a uint) uint { return absDiff(a, center) }
 	if opts.Also >= first && opts.Also <= last && opts.Also != center {
 		dist = func(a uint) uint { return min(absDiff(a, center), absDiff(a, opts.Also)) }
@@ -1157,6 +1173,11 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	coarse := 0
 	if opts.ProbeSpacing > 0 && last-first+1 >= probeMinRange {
 		probes, coarse = probeGrid(center, first, last, opts.ProbeSpacing, probeCoarseMax)
+		if opts.Skip[1] > 0 {
+			near := slices.DeleteFunc(slices.Clone(probes[:coarse]), skip)
+			probes = append(near, slices.DeleteFunc(slices.Clone(probes[coarse:]), skip)...)
+			coarse = len(near)
+		}
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
 	if opts.ExactCenter {

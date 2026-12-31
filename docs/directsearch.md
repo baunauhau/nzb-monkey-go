@@ -24,8 +24,8 @@ be located on the server.
 
 ## How it works
 
-There are two scanner implementations. The classic scanner is the default;
-`fast_scan = true` enables the subject-first scanner adapted from nzblnk-turbo.
+There are two scanner implementations. The subject-first scanner
+adapted from nzblnk-turbo is the default; `fast_scan = false` selects the classic one.
 
 ### Classic scanner
 
@@ -74,6 +74,19 @@ especially in large groups or wide date windows. It does not use or populate the
 block overview cache; the exact-result cache described below still applies.
 Set `fast_scan = false` to return to the classic scanner.
 
+**No date in the link:** you are asked for an approximate one (a day, or `3d`, `12h`
+ago). After 5 s without an answer, with `--no-wait` and in the web service the search
+goes backwards from now over `no_date_hours`.
+
+**A time in the link** is where the scan starts at once, while half the connections
+sample the rest of the window, so a post is found quickly even when the time is some
+hours off. A time on the full hour (12:00:00) is taken as a placeholder: the window is
+sampled first.
+
+**Nothing found:** the fast scanner doubles the window `widen_window` times (default 2)
+and searches again without the articles already read. Then you are asked whether to
+search a window four times as wide.
+
 Both scanners report progress while running (`use_ansi_codes`, `show_counter`).
 
 ## Important options
@@ -91,7 +104,8 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   subjects form a complete post (default true).
 - `hours` / `forward_hours` - the search window around the provided date
   (default ±12 h). Widen it when posts are frequently found outside the default
-  window; a wider window means more headers to scan.
+  window; a wider window means more headers to scan. The fast scanner widens it by
+  itself when nothing was found (`widen_window`, 0 = never).
 - `step` - articles per overview request of the classic scanner (default 20000).
 - `overview_timeout` / `overview_retries` - per-request timeout and retry count.
 - `skip` - skip the direct search when `best_nzb` already produced a complete NZB

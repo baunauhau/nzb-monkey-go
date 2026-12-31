@@ -146,3 +146,30 @@ func TestProbeGridTakesTurns(t *testing.T) {
 		t.Errorf("the coarse probe at the far end comes as probe %d after the coarse grid", far)
 	}
 }
+
+// Skip: what an earlier round searched is neither probed nor read again, the rest is.
+func TestFastScanSkip(t *testing.T) {
+	f := newFakeNNTP()
+	f.total = 600000
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 350000, StopWhenComplete: true, ProbeSpacing: 10000, Skip: [2]uint{100001, 600000},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if a := f.xhdrArts.Load(); a > 110000 {
+		t.Fatalf("read %d articles via XHDR, only 100,000 are not skipped", a)
+	}
+
+	// the post lies in the skipped part: nothing is found
+	nzbs, err = ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 350000, StopWhenComplete: true, ProbeSpacing: 10000, Skip: [2]uint{1, 590000},
+	}, nil)
+	if err != nil || len(nzbs) != 0 {
+		t.Fatalf("%d NZBs, %v from a skipped range", len(nzbs), err)
+	}
+}

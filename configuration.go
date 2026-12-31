@@ -123,6 +123,8 @@ type DirectSearch struct {
 	Connections                int    `ini:"connections"`
 	Hours                      int    `ini:"hours"`
 	ForwardHours               int    `ini:"forward_hours"`
+	NoDateHours                int    `ini:"no_date_hours"`
+	WidenWindow                int    `ini:"widen_window"`
 	Step                       int    `ini:"step"`
 	OverviewTimeout            int    `ini:"overview_timeout"`
 	OverviewRetries            int    `ini:"overview_retries"`
@@ -207,6 +209,8 @@ func loadConfig() {
 			Connections:                20,
 			Hours:                      12,
 			ForwardHours:               12,
+			NoDateHours:                72,
+			WidenWindow:                2,
 			Step:                       20000,
 			OverviewTimeout:            5,
 			OverviewRetries:            3,

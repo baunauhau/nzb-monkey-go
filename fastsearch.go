@@ -35,7 +35,8 @@ type fastPlan struct {
 	group               string
 	ds                  *nntpDirectSearch.DirectSearch
 	first, center, last uint
-	also                uint // a second start (a link with a day only), 0 = none
+	also                uint    // a second start (a link with a day only), 0 = none
+	skip                [2]uint // searched in full before the window was widened
 	narrowed            bool
 	err                 error
 }
@@ -361,7 +362,7 @@ func (p *fastPlanner) scan(plan *fastPlan) ([]*nzbparser.Nzb, error) {
 	return fastScanGroupCached(plan)
 }
 
-func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, name string, dateCache *directsearchDateCache) error {
+func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, name string, dateCache *directsearchDateCache, server *UsenetServer) error {
 	searchCtx, cancel := context.WithCancel(ctx)
 	var logForwarders sync.WaitGroup
 	centerDate := args.UnixDate
@@ -434,6 +435,13 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			continue
 		}
 		searched = true
+		key := scannedKey(server, plan.group)
+		if !plan.narrowed {
+			if old, ok := scanned[key]; ok {
+				plan.skip = old
+				Log.Info("Not reading again the %s articles searched before widening", FormatNumberWithApostrophe(old[1]-old[0]+1))
+			}
+		}
 		Log.Info("Searching in group '%s' (%s articles) ...", plan.group, FormatNumberWithApostrophe(plan.size()))
 		nzbs, err := planner.scan(plan)
 		lastScanOK = err == nil
@@ -442,6 +450,9 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			continue
 		}
 		if len(nzbs) == 0 {
+			if !plan.narrowed && plan.size() > 0 && plan.ds.GetDroppedRanges() == 0 {
+				markScanned(key, plan.first, plan.last)
+			}
 			Log.Warn("No result found in group '%s'", plan.group)
 			continue
 		}
@@ -523,7 +534,8 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 		Also:             p.also,
 		StopWhenComplete: conf.Directsearch.StopWhenComplete,
 		ProbeSpacing:     probeSpacing(p.size()),
-		ExactCenter:      args.IsTimestamp,
+		ExactCenter:      exactTime(),
+		Skip:             p.skip,
 	}, func() { bar.Add(1) })
 	bar.ChangeMax64(int64(p.ds.GetLinesRead()))
 	bar.Finish()

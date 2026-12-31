@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 var tinyEpoch = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
 var tinyGroups = map[string]int{"alt.binaries.small": 100000, "alt.binaries.big": 400000}
+
+// tinySubjects, when set, is called for every article range read as subjects
+var tinySubjects atomic.Pointer[func(first, last int)]
 
 func serveTinyNNTP(t *testing.T) net.Listener {
 	t.Helper()
@@ -62,6 +66,9 @@ func serveTinyNNTP(t *testing.T) net.Listener {
 						var first, last int
 						fmt.Sscanf(fields[2], "%d-%d", &first, &last)
 						n := tinyGroups[group]
+						if f := tinySubjects.Load(); f != nil && strings.EqualFold(fields[1], "Subject") {
+							(*f)(first, min(last, n))
+						}
 						fmt.Fprint(w, "221 follows\r\n")
 						for i := first; i <= last && i <= n; i++ {
 							// the same 100,000 seconds for every group: big posts four articles a second
@@ -348,7 +355,7 @@ func TestFastSearchGroupsNoResult(t *testing.T) {
 		BoundariesScannerStep:      500,
 		BoundariesScannerTolerance: 30,
 	}
-	if err := fastSearchGroups(context.Background(), cfg, "test", nil); err != nil {
+	if err := fastSearchGroups(context.Background(), cfg, "test", nil, &UsenetServer{Host: "test"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -521,7 +528,7 @@ func TestFastSearchGroupsTwoGroupsNoResult(t *testing.T) {
 		BoundariesScannerTolerance: 30,
 	}
 	done := make(chan error, 1)
-	go func() { done <- fastSearchGroups(context.Background(), cfg, "test", nil) }()
+	go func() { done <- fastSearchGroups(context.Background(), cfg, "test", nil, &UsenetServer{Host: "test"}) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -565,7 +572,7 @@ func TestFastSearchGroupsSkipsOversizedWindow(t *testing.T) {
 	}
 	stdout, _ := captureLogs(t, func() {
 		done := make(chan error, 1)
-		go func() { done <- fastSearchGroups(context.Background(), cfg, "test", nil) }()
+		go func() { done <- fastSearchGroups(context.Background(), cfg, "test", nil, &UsenetServer{Host: "test"}) }()
 		select {
 		case err := <-done:
 			if err != nil {

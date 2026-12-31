@@ -232,6 +232,12 @@ connections = 20
 hours = 12
 # Number of hours to search forward from the provided date (default = 12)
 forward_hours = 12
+# Without a date in the link you are asked for one (5 s); without an answer the search goes
+# backwards from now over this many hours (default = 72)
+no_date_hours = 72
+# How often the time window is doubled when nothing was found (fast_scan only, default = 2,
+# 0 = never). The parts already searched are not read again
+widen_window = 2
 # Number of articles to read per overview request (default = 20000)
 step = 20000
 # Timeout in seconds for overview requests (default = 5)

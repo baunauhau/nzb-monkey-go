@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fatih/color"
 )
@@ -95,8 +96,49 @@ func checkCategories(target string, defaultConfig string) string {
 // between the prompts of the manual category selection
 var stdinReader = bufio.NewReader(os.Stdin)
 
+type inputLine struct {
+	text string
+	err  error
+}
+
+// pendingInput: a read still waiting after its prompt timed out (nil = none). The next
+// prompt takes its line, two readers of stdin would steal each other's input.
+var pendingInput chan inputLine
+
+// inputWithin reads a line, waiting at most d (0 = no limit). ok is false when nothing was
+// entered in time or the input ended.
+func inputWithin(d time.Duration) (text string, ok bool) {
+	if pendingInput == nil {
+		ch, reader := make(chan inputLine, 1), stdinReader
+		pendingInput = ch
+		go func() {
+			text, err := reader.ReadString('\n')
+			ch <- inputLine{text, err}
+		}()
+	}
+	var timeout <-chan time.Time
+	if d > 0 {
+		timeout = time.After(d)
+	}
+	select {
+	case line := <-pendingInput:
+		pendingInput = nil
+		return strings.TrimSpace(line.text), line.err == nil
+	case <-timeout:
+		return "", false
+	}
+}
+
 func inputReader() string {
-	input, err := stdinReader.ReadString('\n')
+	var input string
+	var err error
+	if pendingInput != nil {
+		line := <-pendingInput
+		pendingInput = nil
+		input, err = line.text, line.err
+	} else {
+		input, err = stdinReader.ReadString('\n')
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) { // prefered way by GoLang doc
 			os.Exit(0)

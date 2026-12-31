@@ -144,6 +144,16 @@ movies = "(x264|xvid|bluray|720p|1080p|untouched)"
 With `categorize = "manual"` the category list is fetched from the first configured
 target that supports it (SABnzbd, NZBGet) and you pick one interactively.
 
+## [INDEXER]
+
+How the search engines are asked (NZBIndex, NZBKing, Binsearch, Easynews).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `use_date` | `false` | Search around the link's date where the engine can. NZBIndex and Binsearch are skipped for posts older than 400 days, which they do not keep. |
+| `date_range` | `0` | Days searched before and after the date (0 = the day itself). |
+| `prompt_for_multiple_results` | `false` | Ask which result to take when an engine finds several. Never asked with `--no-wait` or in the web service: the first is taken. |
+
 ## [SEARCHENGINES]
 
 Each engine gets a weight of `0-9`. `0` disables the engine, `1-9` enables it and
@@ -235,6 +245,8 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `connections` | `20` | Number of NNTP connections used by the scan. Must not exceed your provider's connection limit. |
 | `hours` | `12` | Hours to search backwards from the provided date. |
 | `forward_hours` | `12` | Hours to search forward from the provided date. |
+| `no_date_hours` | `72` | Hours to search backward from now when the link has no date and none is entered. |
+| `widen_window` | `2` | How often the window is doubled when nothing was found (fast scan only, `0` = never). |
 | `step` | `20000` | Articles per overview request of the classic scanner. |
 | `overview_timeout` | `5` | Timeout in seconds for overview requests of the classic scanner and for group commands. Fast-scan data requests use adaptive stall detection. |
 | `overview_retries` | `3` | Retries per overview request. |
