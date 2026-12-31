@@ -2054,3 +2054,134 @@ func TestFastQueueDrainedLoserConnReusable(t *testing.T) {
 		t.Fatal("cut connection reported reusable")
 	}
 }
+
+// A reaped copy whose answer was buffered already can still end "complete": the
+// lines it read after the cancel were dropped unchecked, so its range must not count
+// as read whole. The rest after its last delivered line is read again.
+func TestFastQueueReapedCopyEndingCompleteKeepsTheRest(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	chunk := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{chunk}, nil, 3)
+
+	r := &fastReq{items: q.take(1)}
+	q.start(r)
+	q.mu.Lock()
+	r.readTos[0] = 1000 // delivered up to here, then silent
+	chunk.sent = time.Now().Add(-2 * time.Second)
+	chunk.lastData = chunk.sent
+	q.reap()
+	q.mu.Unlock()
+	if !chunk.dead || !r.cancelled {
+		t.Fatal("silent chunk was not reaped")
+	}
+
+	q.finish(r, []bool{true}, nil, func(string) {}) // the buffered answer ended cleanly
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var rest []*fastItem
+	for _, it := range q.retry {
+		if !it.done {
+			rest = append(rest, it)
+		}
+	}
+	if chunk.done && len(rest) == 0 {
+		t.Fatal("articles 1001-2500 count as read although the cancelled copy dropped them")
+	}
+	if len(rest) == 0 || rest[0].first != 1001 || rest[len(rest)-1].last != 2500 {
+		t.Fatalf("rest queued again = %v, want pieces of 1001-2500", spans(rest))
+	}
+}
+
+func spans(its []*fastItem) [][2]uint {
+	var out [][2]uint
+	for _, it := range its {
+		out = append(out, [2]uint{it.first, it.last})
+	}
+	return out
+}
+
+// A request carrying several chunks is not cancelled when one of them completes through
+// another copy: it is still reading the others (cutting it lost their rest in benches).
+// A copy that carries only completed chunks is cancelled as before.
+func TestFastQueueDoneChunkKeepsCopyWithOtherWork(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	x := &fastItem{first: 1, last: 2500, queued: true}
+	y := &fastItem{first: 2501, last: 5000, queued: true}
+	q := newFastQueue([]*fastItem{x, y}, nil, 3)
+
+	both := &fastReq{items: q.take(2)} // x and y in one pipeline
+	q.start(both)
+	if len(both.items) != 2 {
+		t.Fatalf("took %d chunks, want 2", len(both.items))
+	}
+	q.mu.Lock()
+	x.queued = true // a second copy of x only
+	q.mu.Unlock()
+	alone := &fastReq{items: []*fastItem{x}}
+	q.start(alone)
+	q.mu.Lock()
+	both.readTos[0], both.readTos[1] = 2500, 3000 // read x whole, now in y
+	q.mu.Unlock()
+
+	q.finish(alone, []bool{false}, errors.New("i/o timeout"), func(string) {}) // x closes: both read it
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !x.done {
+		t.Fatal("x not done although a copy read it whole")
+	}
+	if both.cancelled {
+		t.Fatal("the request reading y was cancelled because x completed")
+	}
+}
+
+// A pipelined copy still in the middle of the completed chunk is cut as before (it may be
+// stuck, with its other chunks waiting behind it); its other chunks are read again.
+func TestFastQueueDoneChunkCutsCopyStillInIt(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	x := &fastItem{first: 1, last: 2500, queued: true}
+	y := &fastItem{first: 2501, last: 5000, queued: true}
+	q := newFastQueue([]*fastItem{x, y}, nil, 3)
+	both := &fastReq{items: q.take(2)}
+	q.start(both)
+	q.mu.Lock()
+	x.queued = true
+	both.readTos[0] = 1200 // still inside x
+	q.mu.Unlock()
+	alone := &fastReq{items: []*fastItem{x}}
+	q.start(alone)
+	q.finish(alone, []bool{true}, nil, func(string) {})
+	q.mu.Lock()
+	if !both.cancelled {
+		q.mu.Unlock()
+		t.Fatal("a copy still inside the completed chunk was not cut")
+	}
+	q.mu.Unlock()
+	q.finish(both, []bool{true, true}, nil, func(string) {}) // its buffered answer ends "complete"
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if y.done {
+		t.Fatal("y counts as read although the cut copy delivered none of it")
+	}
+}
+
+// A slower copy that carries only the completed chunk is still cancelled.
+func TestFastQueueDoneChunkCancelsIdleCopy(t *testing.T) {
+	quickTimes(t, 200*time.Millisecond, 20*time.Second)
+	x := &fastItem{first: 1, last: 2500, queued: true}
+	q := newFastQueue([]*fastItem{x}, nil, 3)
+	slow := &fastReq{items: q.take(1)}
+	q.start(slow)
+	q.mu.Lock()
+	x.queued = true
+	q.mu.Unlock()
+	fast := &fastReq{items: []*fastItem{x}}
+	q.start(fast)
+	q.finish(fast, []bool{true}, nil, func(string) {})
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !slow.cancelled {
+		t.Fatal("the slower copy of a completed chunk was not cancelled")
+	}
+}
