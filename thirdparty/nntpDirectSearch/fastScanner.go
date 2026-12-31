@@ -51,6 +51,10 @@ type FastScanOptions struct {
 	// Also (0 = none): a second start, for a link with a day only (the morning as well as
 	// the afternoon): chunks are read by their distance to the nearer of the two.
 	Also uint
+	// ExactCenter: Center is where the post was made (the link gives its exact time), not
+	// a guess: no connection waits for the coarse grid, all but the few that keep probing
+	// scan from Center at once (as nzblnk-turbo does).
+	ExactCenter bool
 }
 
 // variables only so that tests can shorten them
@@ -1184,6 +1188,9 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		}
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
+	if opts.ExactCenter {
+		coarse = 0
+	}
 	q.probeCoarse, q.keepProbing = coarse, max(4, int(ds.config.Connections)/5)
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }

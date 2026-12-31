@@ -90,3 +90,28 @@ func TestFastScanCoarseGridToTheEnds(t *testing.T) {
 	}
 	t.Logf("XHDR articles %d", f.xhdrArts.Load())
 }
+
+// With the post's exact time, no connection waits for the coarse grid: the post at the
+// center is read with fewer subjects than when every connection probes first.
+func TestFastScanExactCenter(t *testing.T) {
+	read := func(exact bool) int64 {
+		f := newFakeNNTP()
+		f.total = 2_000_000
+		f.hangChunk = 0
+		ds, done := newTestSearch(t, f)
+		defer done()
+		nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+			Center: 70000, StopWhenComplete: true, ProbeSpacing: 1000, ExactCenter: exact,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPost(t, nzbs)
+		return f.xhdrArts.Load()
+	}
+	guess, exact := read(false), read(true)
+	t.Logf("XHDR articles: center a guess %d, exact %d", guess, exact)
+	if exact >= guess {
+		t.Fatalf("exact center read %d articles, a guessed one %d", exact, guess)
+	}
+}

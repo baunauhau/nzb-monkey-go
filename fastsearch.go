@@ -523,6 +523,7 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 		Also:             p.also,
 		StopWhenComplete: conf.Directsearch.StopWhenComplete,
 		ProbeSpacing:     probeSpacing(p.size()),
+		ExactCenter:      args.IsTimestamp,
 	}, func() { bar.Add(1) })
 	bar.ChangeMax64(int64(p.ds.GetLinesRead()))
 	bar.Finish()
