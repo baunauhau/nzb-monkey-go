@@ -158,16 +158,40 @@ func checkArguments() {
 		args.Title = args.Header
 	}
 
-	// replace a.b. prefix in groups
+	// replace a.b. prefix in groups, also when a link maker wrote a prefix
+	// twice ("a.b.alt.binaries.x", "a.b.a.b.x", "alt.binaries.alt.binaries.x"):
+	// no such group exists, they all read as alt.binaries.x
 	for i, group := range args.Groups {
-		if strings.HasPrefix(group, "a.b.") {
-			args.Groups[i] = "alt.binaries." + strings.TrimPrefix(group, "a.b.")
-		}
+		args.Groups[i] = expandGroupPrefix(group)
 	}
 
 	// unescape title
 	args.Title = html.UnescapeString(args.Title)
 
+}
+
+// expandGroupPrefix expands the a.b. abbreviation at the start of a group
+// name. A link maker who writes a prefix twice ("a.b.alt.binaries.x",
+// "a.b.a.b.x", "alt.binaries.alt.binaries.x") still names the group: the
+// doubling is stripped. Prefixes match case-insensitively while the rest of
+// the name keeps its case - real groups are not consistently lower case.
+func expandGroupPrefix(g string) string {
+	const abbrev, full = "a.b.", "alt.binaries."
+	hasPrefixFold := func(s, prefix string) bool {
+		return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+	}
+	for {
+		if hasPrefixFold(g, abbrev) {
+			g = full + g[len(abbrev):]
+		}
+		if len(g) > len(full) && strings.EqualFold(g[:len(full)], full) {
+			if r := g[len(full):]; hasPrefixFold(r, abbrev) || hasPrefixFold(r, full) {
+				g = r
+				continue
+			}
+		}
+		return g
+	}
 }
 
 // parsedNzblnk holds the extracted values of a NZBLNK URI.

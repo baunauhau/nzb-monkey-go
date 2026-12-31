@@ -125,6 +125,31 @@ func TestCheckArgumentsGroupPrefixExpansion(t *testing.T) {
 	}
 }
 
+// a prefix written twice still names the group; the rest of the name keeps
+// its case
+func TestExpandGroupPrefixDoubled(t *testing.T) {
+	cases := map[string]string{
+		"a.b.a.b.test":                   "alt.binaries.test",
+		"a.b.alt.binaries.test":          "alt.binaries.test",
+		"alt.binaries.alt.binaries.test": "alt.binaries.test",
+		"A.B.A.B.test":                   "alt.binaries.test",
+		"a.b.a.b.a.b.deep":               "alt.binaries.deep",
+		"alt.binaries.a.b.mixed":         "alt.binaries.mixed",
+		"a.b.Case.Kept":                  "alt.binaries.Case.Kept",
+		"alt.binaries.alternative":       "alt.binaries.alternative",
+		"a.b.test":                       "alt.binaries.test",
+		"alt.binaries.test":              "alt.binaries.test",
+		"misc.a.b.mid":                   "misc.a.b.mid",
+		"misc":                           "misc",
+		"":                               "",
+	}
+	for in, want := range cases {
+		if got := expandGroupPrefix(in); got != want {
+			t.Errorf("expandGroupPrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // date in DD.MM.YYYY format parses and is not flagged as timestamp
 func TestCheckArgumentsDateFormat(t *testing.T) {
 	resetArgs(Args{Header: "h", Date: "14.02.2009"})

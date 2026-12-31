@@ -18,6 +18,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -248,7 +251,30 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 		t.Fatalf("group: %v", err)
 	}
 	const size = 2500
-	for level, connsWanted := range []int{1, 4, 8, 12, 16, 20} {
+	levels := []int{1, 4, 8, 12, 16, 20}
+	if v := os.Getenv("NNTP_LEVELS"); v != "" {
+		levels = nil
+		for _, s := range strings.Split(v, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil {
+				t.Fatalf("NNTP_LEVELS %q: %v", v, err)
+			}
+			levels = append(levels, n)
+		}
+	}
+	rest := time.Duration(0)
+	if v := os.Getenv("NNTP_REST"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			t.Fatalf("NNTP_REST %q: %v", v, err)
+		}
+		rest = time.Duration(n) * time.Second
+	}
+	for level, connsWanted := range levels {
+		if rest > 0 {
+			t.Logf("resting %v before level %d conns", rest, connsWanted)
+			time.Sleep(rest)
+		}
 		// disjoint cold ranges per connection, strided apart - and every level
 		// shifted 20M articles deeper, so no level re-reads what an earlier one
 		// warmed in the server's cache and the levels spread over a wider span
@@ -259,6 +285,27 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 			err   error
 		}
 		results := make(chan result, connsWanted)
+		var binned int64
+		binStop := make(chan struct{})
+		binDone := make(chan struct{})
+		go func() {
+			defer close(binDone)
+			tick := time.NewTicker(5 * time.Second)
+			defer tick.Stop()
+			last := int64(0)
+			started := time.Now()
+			for {
+				select {
+				case <-binStop:
+					return
+				case now := <-tick.C:
+					cur := atomic.LoadInt64(&binned)
+					t.Logf("  %2d conns +%4.0fs: %d lines (%.0f lines/s in bin)",
+						connsWanted, now.Sub(started).Seconds(), cur, float64(cur-last)/5)
+					last = cur
+				}
+			}
+		}()
 		start := time.Now()
 		for w := 0; w < connsWanted; w++ {
 			go func(w int) {
@@ -288,6 +335,7 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 					ranges := [][2]int{{a, a + size - 1}, {a + size, a + 2*size - 1}}
 					_, err := c.HeaderLinesPipelinedDetailed("Subject", ranges, func(_, n int, v []byte) error {
 						lines++
+						atomic.AddInt64(&binned, 1)
 						return nil
 					})
 					if err != nil {
@@ -311,6 +359,8 @@ func TestLiveConcurrentThroughput(t *testing.T) {
 				maxD = r.d
 			}
 		}
+		close(binStop)
+		<-binDone
 		wall := time.Since(start)
 		perConn := float64(totalLines) / float64(connsWanted) / maxD.Seconds()
 		agg := float64(totalLines) / wall.Seconds()

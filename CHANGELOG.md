@@ -1,5 +1,12 @@
 ## Change log
 
+#### Unreleased
+
+- nzblnk: a group with its prefix written twice ("a.b.alt.binaries.x",
+  "a.b.a.b.x", "alt.binaries.alt.binaries.x") now reads as the group it
+  names instead of a group no server has (issue #35, ported from
+  nzblnk-turbo)
+
 #### v0.4.6
 
 - directsearch: a copy cancelled or cut with its answer still buffered no
