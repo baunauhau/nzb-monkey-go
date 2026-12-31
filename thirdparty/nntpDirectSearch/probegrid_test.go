@@ -68,3 +68,25 @@ func TestFastScanCoarseGridCapped(t *testing.T) {
 	}
 	t.Logf("XHDR articles %d", f.xhdrArts.Load())
 }
+
+// The coarse grid goes on past the probeCoarseMax probes near the center, out to the window's
+// ends: with a spacing of 1,000 the first 400 probes reach 200,000 articles from 500,000,
+// the post at 70,010 lies 430,000 away.
+func TestFastScanCoarseGridToTheEnds(t *testing.T) {
+	f := newFakeNNTP()
+	f.total = 600000
+	f.hangChunk = 0
+	ds, done := newTestSearch(t, f)
+	defer done()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+		Center: 500000, StopWhenComplete: true, ProbeSpacing: 1000,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPost(t, nzbs)
+	if a := f.xhdrArts.Load(); a > 250000 {
+		t.Fatalf("read %d articles via XHDR: no probe hit", a)
+	}
+	t.Logf("XHDR articles %d", f.xhdrArts.Load())
+}
