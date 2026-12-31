@@ -64,6 +64,7 @@ type FastScanOptions struct {
 // variables only so that tests can shorten them
 var (
 	fastHedge     = 4 * time.Second  // a request without an answer this long is sent again
+	fastHedgeMax  = 12 * time.Second // the longest that wait grows on a slow server
 	fastStall     = 20 * time.Second // a request that receives nothing this long fails
 	fastDrain     = 2 * time.Second  // answers in flight read out this long when the scan completes
 	fastIdleHedge = time.Second      // a silent chunk at the scan tail is doubled this soon
@@ -178,6 +179,7 @@ type fastReq struct {
 	conn      *nntpPool.NNTPConn
 	cancelled bool // another copy finished first, or the scan stopped
 	sentAt    time.Time
+	lastData  time.Time // the last line of any of its items (sentAt before the first)
 }
 
 // fastQueue hands out ranges to the workers: copies of slow requests first, then
@@ -367,6 +369,14 @@ func (q *fastQueue) take(n int) []*fastItem {
 		if idle {
 			hedge = min(hedge, fastIdleHedge)
 		}
+		// A slow server is not a silent one: while its usual answer takes seconds, a
+		// copy after a fixed time only doubles its work, and cutting the losing copy
+		// costs a connection the server goes on counting for a while.
+		usual := 2 * q.typical
+		if idle {
+			usual = q.typical * 3 / 2
+		}
+		hedge = max(hedge, min(usual, fastHedgeMax))
 		// a chunk still getting lines, but slowly, is taken over at the scan
 		// tail as well: once it has run twice the typical chunk time
 		// (nzblnk-turbo's slow copies). Until the median is known the
@@ -385,6 +395,9 @@ func (q *fastQueue) take(n int) []*fastItem {
 				if it.lastData.After(it.sent) {
 					quiet = now.Sub(it.lastData)
 				}
+				// the answers of one connection come one after another: a chunk behind
+				// one that is being read waits, it is not silent
+				quiet = min(quiet, now.Sub(r.lastData))
 				slowTalker := idle && now.Sub(it.sent) > slowAfter*time.Duration(len(it.reqs))
 				if (quiet > hedge || slowTalker) && (slow == nil || it.sent.Before(slow.sent)) {
 					slow = it
@@ -501,6 +514,7 @@ func (q *fastQueue) start(r *fastReq) {
 	defer q.mu.Unlock()
 	q.inFlight[r] = struct{}{}
 	r.sentAt = time.Now()
+	r.lastData = r.sentAt
 	r.starts = make([]uint, len(r.items))
 	r.readTos = make([]uint, len(r.items))
 	for j, it := range r.items {
@@ -1268,6 +1282,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				r.readTos[i] = nu
 			}
 			it.lastData = time.Now()
+			r.lastData = it.lastData
 			if it.bit(nu) {
 				// another copy delivered this article already: the sink sees it once
 				q.mu.Unlock()
@@ -1503,6 +1518,7 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[u
 				r.readTos[0] = nu
 			}
 			r.items[0].lastData = time.Now()
+			r.lastData = r.items[0].lastData
 			q.mu.Unlock()
 			if _, hit := hits[uint(n)]; !hit {
 				return nil

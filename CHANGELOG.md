@@ -17,6 +17,11 @@
   of the post: the window is sampled before the scan starts there
 - pool: a connection the server ended frees its slot at once; only connections
   cut by us hold it for 5 s
+- directsearch: on a slow server a request is sent a second time only after
+  twice its usual answer time (at least 4 s, at most 12 s), and a chunk
+  waiting behind another one on the same connection no longer counts as
+  silent. Fewer connections are cut, so fewer are refused and more stay open:
+  on a simulated slow server 45 instead of 270 copies and 58 instead of 73 s
 - merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at
   the indexers, NZBIndex and Binsearch skipped for posts older than their 400
   days, a choice between several results ([INDEXER] section). With --no-wait
