@@ -1162,7 +1162,10 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	if opts.ExactCenter {
 		coarse = 0
 	}
-	q.probeCoarse, q.keepProbing = coarse, max(4, int(ds.config.Connections)/5)
+	// half the connections keep probing until the first hit (any first hit drops the
+	// probes left): with a fifth, the finer grids of a long window took 14-28 s to reach a
+	// narrow post the scan was far from, with half 10-12 s
+	q.probeCoarse, q.keepProbing = coarse, max(4, int(ds.config.Connections)/2)
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
