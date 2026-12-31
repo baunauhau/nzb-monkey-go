@@ -1052,6 +1052,10 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	// hits whose overview lines the scan already fed to the NZB build: the hit
 	// range read afterwards skips them
 	delivered := map[uint]struct{}{}
+	fusionHits := 0 // (under mu, as delivered: overview lines fed during the scan)
+	// sends of fed lines still on their way to the line scanner: added under mu
+	// while the scan runs, waited for at its end, so none is sent after it
+	var feeding sync.WaitGroup
 	// article span the hits cover so far - decides which chunks fusion reads
 	// as overview lines (0 = no hit yet)
 	var hitLo, hitHi uint
@@ -1191,14 +1195,26 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 					if !scanLine(i, int(n), subj) {
 						return nil
 					}
+					// marked delivered and its send counted before the line goes
+					// out, under mu and only while the scan has not ended, as
+					// scanLine keeps hits: the join at the scan's end then sees
+					// every mark and waits for every send, so no mark lands and
+					// no line is sent after it (phase 2 reads delivered, and the
+					// channel is closed when the search ends)
+					mu.Lock()
+					select {
+					case <-q.drainCh:
+						mu.Unlock()
+						return nil // the scan ended: phase 2 reads this hit's line
+					default:
+					}
+					delivered[uint(n)] = struct{}{}
+					fusionHits++
+					feeding.Add(1)
+					mu.Unlock()
+					defer feeding.Done()
 					select {
 					case ms.linesScannerChannel <- string(l):
-						mu.Lock()
-						delivered[uint(n)] = struct{}{}
-						mu.Unlock()
-						q.mu.Lock()
-						q.stats.FusionHits++
-						q.mu.Unlock()
 					case <-ctx.Done():
 						return ctx.Err()
 					}
@@ -1244,14 +1260,18 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	if ctx.Err() != nil {
 		return nil, delivered, stats, ErrMessageScannerCancelled
 	}
-	// workers may still be draining in the background: their hit inserts hold
-	// mu, so locking it once here is the join that keeps the returned map safe
+	// workers may still be draining in the background: their hit inserts and
+	// delivered marks hold mu, so locking it once here is the join that keeps
+	// the returned maps safe
 	mu.Lock()
+	fed := fusionHits
 	mu.Unlock()
+	feeding.Wait() // (no Add after the join: the scan has ended or every worker is done)
 	q.mu.Lock()
 	fatal, failed, failedArticles := q.fatal, q.failed, q.failedArticles
 	stats = *q.stats
 	q.mu.Unlock()
+	stats.FusionHits = fed
 	if fatal != nil {
 		return nil, delivered, stats, fatal
 	}
