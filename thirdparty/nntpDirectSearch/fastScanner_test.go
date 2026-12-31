@@ -2018,3 +2018,39 @@ func TestFastQueueStatsCounters(t *testing.T) {
 	}
 	q.mu.Unlock()
 }
+
+// a losing copy is only soft-cancelled: its lines stop counting, but the rest
+// of the answer is read out. One that finishes its stream then returns its
+// connection reusable although cancelled - only a copy cut in the middle of
+// the answer does not.
+func TestFastQueueDrainedLoserConnReusable(t *testing.T) {
+	chunk := &fastItem{first: 1, last: 100}
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+	items := q.take(1)
+
+	winner := &fastReq{items: items}
+	q.start(winner)
+	loser := &fastReq{items: items}
+	q.start(loser)
+
+	if reuse := q.finish(winner, []bool{true}, nil, func(string) {}); !reuse {
+		t.Fatal("clean winner connection not reusable")
+	}
+	if !loser.cancelled {
+		t.Fatal("losing copy not cancelled after the winner closed the range")
+	}
+	if reuse := q.finish(loser, []bool{true}, nil, func(string) {}); !reuse {
+		t.Fatal("losing copy that read its stream out was not reusable")
+	}
+
+	// a copy cut mid-answer (error) is not reusable, cancelled or not
+	chunk2 := &fastItem{first: 200, last: 300}
+	q2 := newFastQueue([]*fastItem{chunk2}, nil, 0)
+	items2 := q2.take(1)
+	r := &fastReq{items: items2}
+	q2.start(r)
+	r.cancelled = true
+	if reuse := q2.finish(r, []bool{false}, context.DeadlineExceeded, func(string) {}); reuse {
+		t.Fatal("cut connection reported reusable")
+	}
+}

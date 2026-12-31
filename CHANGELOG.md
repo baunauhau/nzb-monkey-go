@@ -1,5 +1,15 @@
 ## Change log
 
+#### Unreleased
+
+- directsearch: a losing hedge copy is no longer cut mid-answer but read out
+  within the drain grace (fastDrain, 2 s): a connection cut in the middle of
+  an answer keeps the request counting on the server for seconds after and
+  feeds the 502 bursts under load (measured by nzblnk-turbo on Eweka: median
+  ~1 s, up to ~5 s). A copy that reads its stream out now returns its
+  connection to the pool although cancelled; black-hole chunks and shutdown
+  paths still cut at once (issue #33)
+
 #### v0.4.5
 
 - directsearch: servers that share one spool and so the same article numbering

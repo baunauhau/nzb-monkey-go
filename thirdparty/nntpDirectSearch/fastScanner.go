@@ -524,6 +524,23 @@ func (q *fastQueue) cancel(r *fastReq) {
 	}
 }
 
+// cancelSoft stops a losing copy counting: its lines are dropped as before,
+// but instead of the connection being cut in the middle of the answer the
+// worker reads the rest of it out, bounded by fastDrain. A cut mid-answer
+// leaves the request counting on the server for seconds after (nzblnk-turbo
+// measured Eweka: median ~1 s, up to ~5 s) and feeds the 502 bursts; a
+// stream read out returns the connection clean - finish() may then reuse it
+// although the copy was cancelled. Used only where a live stream is expected
+// (another copy won the range); black-hole and shutdown paths keep the cut.
+func (q *fastQueue) cancelSoft(r *fastReq) {
+	if !r.cancelled {
+		r.cancelled = true
+		if r.conn != nil && r.conn.Conn != nil {
+			r.conn.SetReadDeadline(time.Now().Add(fastDrain))
+		}
+	}
+}
+
 // finish records the end of a request: ok[i] tells whether its i-th range was read
 // completely. It returns whether the connection may be reused.
 // reap declares chunks dead whose newest copy received nothing for deadAfter
@@ -691,7 +708,7 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			}
 			if !q.draining { // while draining the other copies read out on purpose
 				for _, other := range it.reqs { // the slower copies are not needed any more
-					q.cancel(other)
+					q.cancelSoft(other)
 				}
 			}
 			continue
@@ -760,7 +777,10 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 		q.retry = append(q.retry, it)
 	}
 	q.coverageFinished()
-	return err == nil && !r.cancelled
+	// the connection may be reused when the answers were consumed clean: a
+	// cancelled copy that still read its stream out (cancelSoft) is reusable
+	// although cancelled, a hard-cut one errors anyway
+	return err == nil
 }
 
 // stop ends the scan: nothing new is handed out and all requests in flight are cancelled.
@@ -830,7 +850,14 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				connFailures = 0
 				r := &fastReq{items: items, conn: conn}
 				q.start(r)
-				conn.SetReadDeadline(time.Now().Add(fastStall))
+				// under q.mu so a cancelSoft in between is not overwritten:
+				// a copy already lost before its first line keeps the drain
+				// deadline instead of the full stall timeout
+				q.mu.Lock()
+				if !r.cancelled {
+					conn.SetReadDeadline(time.Now().Add(fastStall))
+				}
+				q.mu.Unlock()
 				stop := closeOnCancel(ctx, conn)
 				err = read(conn, r, ok)
 				stop()
@@ -1079,8 +1106,10 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				q.mu.Unlock()
 				return false
 			}
-			if lines%500 == 0 {
-				// inside q.mu so it cannot override a drain deadline
+			if lines%500 == 0 && !r.cancelled {
+				// inside q.mu so it cannot override a drain deadline; a
+				// cancelled copy keeps its drain deadline, scan-end draining
+				// never reaches this line
 				conn.SetReadDeadline(time.Now().Add(fastStall))
 			}
 			if r.cancelled || it.done || nu < r.starts[i] || nu > it.last {
