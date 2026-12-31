@@ -2,6 +2,21 @@
 
 #### Unreleased
 
+- directsearch: a copy cancelled or cut with its answer still buffered no
+  longer counts its whole range as read - only what it actually delivered
+  counts, the rest is read again. Before, segments behind such a cut copy
+  could be missing from the NZB (observed on a 2 GB post: hundreds to
+  thousands of missing segments in 3 of 8 runs). And a pipelined copy that
+  already read the completed chunk whole and moved on to other open chunks
+  is not cut any more (PR #36, thanks @baunauhau)
+- directsearch: the fusion scan's end now waits for the overview hits its
+  workers still have in flight - before, a hit could be counted after the
+  stats were taken, race with phase 2 reading the delivered map, or be sent
+  after the line channel closed (PR #37, thanks @baunauhau)
+- pool: a cut connection's dial slot is now held for 5 s instead of 3 s -
+  measured on Eweka a mid-answer cut counts server-side for up to ~5 s, and
+  the longer hold removed the 502 refusal bursts in nzblnk-turbo's busiest
+  scan test (309 refusals before, 0 after)
 - directsearch: a losing hedge copy is no longer cut mid-answer but read out
   within the drain grace (fastDrain, 2 s): a connection cut in the middle of
   an answer keeps the request counting on the server for seconds after and

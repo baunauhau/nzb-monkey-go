@@ -80,13 +80,13 @@ const healthCheckGrace = 5 * time.Second
 const silentRefusalWait = 60 * time.Second
 
 // abortGrace: a connection cut in the middle of an answer still counts on the
-// server for a moment (measured on a real provider: up to 2 s). Its pool slot
-// stays taken this long so that an immediate replacement is not refused as
-// "too many connections". settleTime: a refusal this soon after an own cut is
-// settling - the server still counting the cut connections - not proof of a
-// smaller account limit. Variables so that tests can shorten them.
+// server for a moment (measured on a real provider: median ~1 s, up to ~5 s).
+// Its pool slot stays taken this long so that an immediate replacement is not
+// refused as "too many connections". settleTime: a refusal this soon after an
+// own cut is settling - the server still counting the cut connections - not
+// proof of a smaller account limit. Variables so that tests can shorten them.
 var (
-	abortGrace = 3 * time.Second
+	abortGrace = 5 * time.Second
 	settleTime = 10 * time.Second
 )
 
