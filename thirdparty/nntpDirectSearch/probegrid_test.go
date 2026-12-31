@@ -115,3 +115,34 @@ func TestFastScanExactCenter(t *testing.T) {
 		t.Fatalf("exact center read %d articles, a guessed one %d", exact, guess)
 	}
 }
+
+// After the coarse grid near the center, the rest of the coarse grid and the finer grids
+// take turns: a narrow post near the center (met only by a half-pitch probe) does not
+// wait for the coarse grid out to a long window's far end, nor a post at the far end for
+// all of the finer grids.
+func TestProbeGridTakesTurns(t *testing.T) {
+	const sp = 20000
+	center := uint(1_060_000)
+	probes, coarse := probeGrid(center, 1, 20_000_000, sp, 400)
+	if coarse != 200+52 {
+		t.Fatalf("coarse grid near the center: %d probes, want 252", coarse)
+	}
+	idx := func(a uint) int {
+		for i, p := range probes {
+			if p.first <= a && a <= p.last {
+				return i - coarse
+			}
+		}
+		t.Fatalf("no probe covers article %d", a)
+		return 0
+	}
+	near := idx(center - 990_000)   // a half-pitch probe, the 50th of its grid
+	far := idx(center + 10_000_000) // the coarse grid, 300 pitches beyond its near part
+	t.Logf("after the near coarse grid: near narrow post at probe %d, far post at probe %d (of %d)", near, far, len(probes)-coarse)
+	if near > 250 {
+		t.Errorf("the half-pitch probe near the center comes as probe %d after the coarse grid", near)
+	}
+	if far > 650 {
+		t.Errorf("the coarse probe at the far end comes as probe %d after the coarse grid", far)
+	}
+}

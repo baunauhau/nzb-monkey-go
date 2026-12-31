@@ -1156,36 +1156,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	var probes []*fastItem
 	coarse := 0
 	if opts.ProbeSpacing > 0 && last-first+1 >= probeMinRange {
-		// every connection reads the coarse grid probeCoarseMax/2 pitches each way: on
-		// a huge window (a busy group, two days) a longer grid keeps every connection
-		// probing for many seconds before any chunk near the start is read. Its rest,
-		// out to the window's ends, comes first for the few connections that keep
-		// probing, then the finer grids.
-		reach := probeCoarseMax / 2 * opts.ProbeSpacing
-		add := func(off uint) bool {
-			ok := false
-			if off <= last-center && len(probes) < probeMax {
-				probes = append(probes, &fastItem{first: center + off, last: min(center+off+probeSize-1, last), probe: true})
-				ok = true
-			}
-			if off > 0 && off <= center-first && len(probes) < probeMax {
-				probes = append(probes, &fastItem{first: center - off, last: min(center-off+probeSize-1, last), probe: true})
-				ok = true
-			}
-			return ok
-		}
-		// the coarse grid, then grids of half the pitch in between (nzblnk-turbo's
-		// ProbeGrid): a post spanning fewer articles than the spacing is not stepped over
-		k := uint(1)
-		for ; k*opts.ProbeSpacing <= reach && add(k*opts.ProbeSpacing); k++ {
-		}
-		coarse = len(probes)
-		for ; len(probes) < probeMax && add(k*opts.ProbeSpacing); k++ {
-		}
-		for pitch := opts.ProbeSpacing; pitch/2 >= probeMinPitch && len(probes) < probeMax; pitch /= 2 {
-			for k := uint(0); add(k*pitch + pitch/2); k++ {
-			}
-		}
+		probes, coarse = probeGrid(center, first, last, opts.ProbeSpacing, probeCoarseMax)
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
 	if opts.ExactCenter {
@@ -1691,6 +1662,55 @@ func (c *completeness) complete() bool {
 		}
 	}
 	return false
+}
+
+// probeGrid lays out the probes around center ("battleship" probing): first the coarse
+// grid every spacing articles, coarseMax/2 pitches each way, which every connection reads
+// before scanning (on a busy group's two-day window a grid over all of it would keep
+// every connection probing for many seconds); then, for the few connections that keep
+// probing, the rest of the coarse grid out to the window's ends and the grids of half the
+// pitch in the gaps of the one before (down to probeMinPitch), by turns. A post far out
+// is met by the coarse grid, one narrower than the spacing nearer the center by a finer
+// grid, and neither waits for all of the other (nzblnk-turbo's ProbeGrid reads the whole
+// coarse grid, then the finer ones). coarse is the number of probes of the first part.
+func probeGrid(center, first, last, spacing, coarseMax uint) (probes []*fastItem, coarse int) {
+	if spacing == 0 {
+		return nil, 0
+	}
+	// the probes at center±off that lie in the window
+	at := func(list []*fastItem, off uint) []*fastItem {
+		if off <= last-center {
+			list = append(list, &fastItem{first: center + off, last: min(center+off+probeSize-1, last), probe: true})
+		}
+		if off <= center-first {
+			list = append(list, &fastItem{first: center - off, last: min(center-off+probeSize-1, last), probe: true})
+		}
+		return list
+	}
+	reach := coarseMax / 2 * spacing
+	ends := max(last-center, center-first)
+	for off := spacing; off <= reach && off <= ends; off += spacing {
+		probes = at(probes, off)
+	}
+	coarse = len(probes)
+	var far, fine []*fastItem
+	for off := reach + spacing; off <= ends && len(far) < probeMax; off += spacing {
+		far = at(far, off)
+	}
+	for pitch := spacing / 2; pitch >= probeMinPitch && len(fine) < probeMax; pitch /= 2 {
+		for off := pitch; off <= ends && len(fine) < probeMax; off += 2 * pitch {
+			fine = at(fine, off)
+		}
+	}
+	for i := 0; (i < len(far) || i < len(fine)) && len(probes) < probeMax; i++ {
+		if i < len(far) {
+			probes = append(probes, far[i])
+		}
+		if i < len(fine) && len(probes) < probeMax {
+			probes = append(probes, fine[i])
+		}
+	}
+	return probes, coarse
 }
 
 func absDiff(a, b uint) uint {
