@@ -2,6 +2,13 @@
 
 #### Unreleased
 
+- merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at
+  the indexers, NZBIndex and Binsearch skipped for posts older than their 400
+  days, a choice between several results ([INDEXER] section). With --no-wait
+  and in the web service the first result is taken without asking
+- a day in a link stays the local day (v0.5.0 reads it as UTC): on 58 links,
+  the four posts made between 0:00 and 1:00 German time name the German day
+
 - nzblnk: a group with its prefix written twice ("a.b.alt.binaries.x",
   "a.b.a.b.x", "alt.binaries.alt.binaries.x") now reads as the group it
   names instead of a group no server has (issue #35, ported from
@@ -220,8 +227,6 @@ articles on this path now ends in under a second (issue #32)
 
 ### v0.3.0
 
-#### New features
-
 - directsearch logic moved to a separate package for better modularity and maintainability with the following changes:
   - switch to parallel boundary scan for improved performance in finding first and last message numbers
   - highly improved scanner robustness and boundary date detection using average dates over a range of messages instead of relying on single messages
@@ -377,7 +382,7 @@ articles on this path now ends in under a second (issue #32)
 
 - Fix: ignore case if checking for categories (THX @shyper)
 
-#### v0.1.0
+### v0.1.0
 
 - New flag '--register' to force registering the NZBLNK
 

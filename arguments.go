@@ -17,20 +17,21 @@ import (
 
 // arguments structure
 type Args struct {
-	Nzblnk      string   `arg:"positional" help:"a qualified NZBLNK URI (nzblnk://?h=...)"`
-	Header      string   `arg:"-s,--subject" help:"the header/subject to search for"`
-	Title       string   `arg:"-t,--title" help:"the title/tag for the NZB file"`
-	Password    string   `arg:"-p,--password" help:"the password to extract the download"`
-	Groups      []string `arg:"-g,--group" help:"the group(s) to search in (several groups seperated with space)"`
-	Date        string   `arg:"-d,--date" help:"the date the upload was posted to Usenet (either in the format DD.MM.YYYY or as a Unix timestamp)"`
-	Category    string   `arg:"-c,--category" help:"the category to use for the target (if supportet by the target)"`
-	UnixDate    int64    `arg:"-"` // will hold the parsed Unix timestamp
-	IsTimestamp bool     `arg:"-"` // will indicate if exact timestamp was passed as date
-	Config      string   `arg:"--config" help:"path to the config file"`
-	Debug       bool     `arg:"--debug" help:"logs output to log file"`
-	Register    bool     `arg:"--register" help:"register the NZBLNK protocol"`
-	Serve       bool     `arg:"--serve" help:"run as web service accepting NZBLNK URIs via a web page and API"`
-	NoWait      bool     `arg:"--no-wait" help:"exit immediately without the countdown pause (for non-interactive use)"`
+	Nzblnk      string    `arg:"positional" help:"a qualified NZBLNK URI (nzblnk://?h=...)"`
+	Header      string    `arg:"-s,--subject" help:"the header/subject to search for"`
+	Title       string    `arg:"-t,--title" help:"the title/tag for the NZB file"`
+	Password    string    `arg:"-p,--password" help:"the password to extract the download"`
+	Groups      []string  `arg:"-g,--group" help:"the group(s) to search in (several groups seperated with space)"`
+	Date        string    `arg:"-d,--date" help:"the date the upload was posted to Usenet (either in the format DD.MM.YYYY or as a Unix timestamp)"`
+	Category    string    `arg:"-c,--category" help:"the category to use for the target (if supportet by the target)"`
+	UnixDate    int64     `arg:"-"` // will hold the parsed Unix timestamp
+	Time        time.Time `arg:"-"` // the same as time.Time
+	IsTimestamp bool      `arg:"-"` // will indicate if exact timestamp was passed as date
+	Config      string    `arg:"--config" help:"path to the config file"`
+	Debug       bool      `arg:"--debug" help:"logs output to log file"`
+	Register    bool      `arg:"--register" help:"register the NZBLNK protocol"`
+	Serve       bool      `arg:"--serve" help:"run as web service accepting NZBLNK URIs via a web page and API"`
+	NoWait      bool      `arg:"--no-wait" help:"exit immediately without the countdown pause (for non-interactive use)"`
 }
 
 // version information
@@ -134,15 +135,24 @@ func checkArguments() {
 		if match := dateRegexDate.FindStringIndex(args.Date); match != nil {
 			var date time.Time
 			if date, parseError = time.ParseInLocation("02.01.2006", args.Date, time.Local); parseError == nil {
-				args.UnixDate = date.Unix()
+				// the local day, not UTC: links with a day name the forum's (German) day
+				args.Time = date
 			}
 		} else if match := dateRegexTimestamp.FindStringIndex(args.Date); match != nil {
-			args.UnixDate, parseError = strconv.ParseInt(args.Date, 10, 64)
-			args.IsTimestamp = true
+			var timestamp int64
+			timestamp, parseError = strconv.ParseInt(args.Date, 10, 64)
+			if parseError == nil {
+				args.Time = time.Unix(timestamp, 0)
+				args.IsTimestamp = true
+			}
 		} else {
 			parseError = fmt.Errorf("ERROR")
 		}
+		if parseError == nil {
+			args.UnixDate = args.Time.Unix()
+		}
 		if parseError != nil || args.UnixDate == 0 {
+			args.Time = time.Time{}
 			if isNzblnk {
 				Log.Warn("Invalid NZBLNK URI: invalid input for parameter 'd'")
 			} else {
@@ -162,6 +172,11 @@ func checkArguments() {
 	// twice ("a.b.alt.binaries.x", "a.b.a.b.x", "alt.binaries.alt.binaries.x"):
 	// no such group exists, they all read as alt.binaries.x
 	for i, group := range args.Groups {
+		if !reNzblnkGroup.MatchString(group) {
+			writeUsage(argParser)
+			Log.Error("invalid group name: %q", group)
+			exit(1)
+		}
 		args.Groups[i] = expandGroupPrefix(group)
 	}
 

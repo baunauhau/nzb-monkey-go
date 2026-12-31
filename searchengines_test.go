@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testNzb = `<?xml version="1.0" encoding="UTF-8"?>
@@ -26,11 +28,12 @@ func testEngine(searchBody string) (SearchEngine, *httptest.Server) {
 		fmt.Fprint(w, testNzb)
 	}))
 	return SearchEngine{
-		name:        "TestEngine",
-		searchURL:   srv.URL + "/search?q=%s",
-		downloadURL: srv.URL + "/dl/%s.nzb",
-		jsonPath:    "data.content.0.id",
-		search:      jsonSearch,
+		name:            "TestEngine",
+		searchURL:       srv.URL + "/search?q=%s",
+		downloadURL:     srv.URL + "/dl/%s.nzb",
+		jsonPathResults: "data.content.0",
+		jsonPathId:      "id",
+		search:          jsonSearch,
 	}, srv
 }
 
@@ -98,11 +101,12 @@ func TestJsonSearchSuccess(t *testing.T) {
 	defer srv.Close()
 
 	engine := SearchEngine{
-		name:        "TestEngine",
-		searchURL:   srv.URL + "/search?q=%s",
-		downloadURL: srv.URL + "/dl/%s.nzb",
-		jsonPath:    "data.content.0.id",
-		search:      jsonSearch,
+		name:            "TestEngine",
+		searchURL:       srv.URL + "/search?q=%s",
+		downloadURL:     srv.URL + "/dl/%s.nzb",
+		jsonPathResults: "data.content.0",
+		jsonPathId:      "id",
+		search:          jsonSearch,
 	}
 
 	if err := engine.search(engine, engine.name); err != nil {
@@ -146,7 +150,7 @@ func TestHtmlSearchSuccess(t *testing.T) {
 		searchURL:   srv.URL + "/search?q=%s",
 		downloadURL: srv.URL + "/dl/%s.nzb",
 		regexString: `href="/nzb:(.+?)/"`,
-		groupNo:     1,
+		groupNoId:   1,
 		search:      htmlSearch,
 	}
 
@@ -181,8 +185,8 @@ func TestHtmlSearchErrors(t *testing.T) {
 			defer srv.Close()
 			engine.search = htmlSearch
 			engine.regexString = tc.regexString
-			engine.groupNo = tc.groupNo
-			engine.jsonPath = ""
+			engine.groupNoId = tc.groupNo
+			engine.jsonPathResults, engine.jsonPathId = "", ""
 
 			if err := engine.search(engine, engine.name); err == nil {
 				t.Error("expected error, got nil")
@@ -351,5 +355,68 @@ func TestNewznabSearchEscapedKeyRedaction(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), apikey) || strings.Contains(err.Error(), escaped) {
 		t.Errorf("apikey leaked into error message in raw or escaped form: %s", err.Error())
+	}
+}
+
+func TestCheckRetention(t *testing.T) {
+	oldIndexer, oldTime := conf.Indexer, args.Time
+	t.Cleanup(func() { conf.Indexer, args.Time = oldIndexer, oldTime })
+
+	for _, test := range []struct {
+		name         string
+		age          int
+		useDate      bool
+		maxRetention int
+		wantError    bool
+	}{
+		{name: "within retention despite date range", age: 399, useDate: true, maxRetention: 400},
+		{name: "beyond retention", age: 401, useDate: true, maxRetention: 400, wantError: true},
+		{name: "date disabled", age: 401, maxRetention: 400},
+		{name: "unlimited retention", age: 401, useDate: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf.Indexer.UseDate = test.useDate
+			conf.Indexer.DateRange = 7
+			args.Time = time.Now().AddDate(0, 0, -test.age)
+			err := (SearchEngine{maxRetention: test.maxRetention}).checkRetention()
+			if (err != nil) != test.wantError {
+				t.Errorf("checkRetention() error = %v, wantError %v", err, test.wantError)
+			}
+		})
+	}
+}
+
+func TestSearchReturnsRetentionError(t *testing.T) {
+	oldIndexer, oldTime := conf.Indexer, args.Time
+	t.Cleanup(func() { conf.Indexer, args.Time = oldIndexer, oldTime })
+	conf.Indexer.UseDate = true
+	args.Time = time.Now().AddDate(0, 0, -401)
+	engine := SearchEngine{maxRetention: 400}
+
+	for name, search := range map[string]func(SearchEngine, string) error{
+		"html": htmlSearch,
+		"json": jsonSearch,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := search(engine, "")
+			if err == nil || err.Error() != "search date is beyond the maximum retention period" {
+				t.Errorf("search() error = %v, want retention error", err)
+			}
+		})
+	}
+}
+
+// the web service runs the search without a terminal: the first result is taken
+// instead of a prompt nobody can answer
+func TestSelectSearchCandidateNoWait(t *testing.T) {
+	oldIndexer, oldNoWait := conf.Indexer, args.NoWait
+	t.Cleanup(func() { conf.Indexer, args.NoWait = oldIndexer, oldNoWait })
+	conf.Indexer.PromptForMultipleResults, args.NoWait = true, true
+	got, err := selectSearchCandidate([]searchCandidate{{id: "a"}, {id: "b"}}, func() string {
+		t.Fatal("prompted")
+		return ""
+	}, io.Discard)
+	if got != 0 || err != nil {
+		t.Errorf("selected %d, %v, want the first result", got, err)
 	}
 }

@@ -93,6 +93,12 @@ type CategorySettings struct {
 	regex string
 }
 
+type Indexer struct {
+	UseDate                  bool `ini:"use_date"`
+	DateRange                int  `ini:"date_range"`
+	PromptForMultipleResults bool `ini:"prompt_for_multiple_results"`
+}
+
 type Easynews struct {
 	Username          string `ini:"username"`
 	Password          string `ini:"password"`
@@ -180,6 +186,7 @@ type Configuration struct {
 	Nzbcheck      NZBcheck           `ini:"NZBCheck"`
 	Categories    []CategorySettings `ini:"-"` // will hold the categories regex patterns
 	Searchengines []string           `ini:"-"` // will hold the search engines
+	Indexer       Indexer            `ini:"INDEXER"`
 	Easynews      Easynews           `ini:"EASYNEWS"`
 	Nzbking       NZBKing            `ini:"NZBKING"`
 	Directsearch  DirectSearch       `ini:"DIRECTSEARCH"`

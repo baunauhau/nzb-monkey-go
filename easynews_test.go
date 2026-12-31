@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-// checkResponse must return only the results of the first setID group
-// and skip items without a setID
+// checkResponse must group the results by setID, in the order found, and skip
+// items without a setID
 func TestCheckResponseGrouping(t *testing.T) {
 	body := `{"data":[
 		{"0":"id-no-set","10":"a.rar","11":"rar","19":""},
@@ -20,10 +20,14 @@ func TestCheckResponseGrouping(t *testing.T) {
 		{"0":"id-2","10":"b.rar","11":"rar","19":"setA","sig":"s2"},
 		{"0":"id-3","10":"c.rar","11":"rar","19":"setB","sig":"s3"}
 	]}`
-	results, err := checkResponse([]byte(body))
+	groups, err := checkResponse([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if len(groups) != 2 || len(groups[1]) != 1 || groups[1][0].ID != "id-3" {
+		t.Fatalf("unexpected groups: %v", groups)
+	}
+	results := groups[0]
 	if len(results) != 2 {
 		t.Fatalf("expected 2 results from first setID group, got %d", len(results))
 	}

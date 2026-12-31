@@ -317,3 +317,22 @@ func TestParseNzblnkAcceptsMixedCaseGroups(t *testing.T) {
 		t.Fatalf("want 2 groups, got %v", link.groups)
 	}
 }
+
+// a day in a link is the local day (the forum's), not UTC
+func TestCheckArgumentsDateUsesLocalStartOfDay(t *testing.T) {
+	previousArgs, previousLocal := args, time.Local
+	t.Cleanup(func() { args, time.Local = previousArgs, previousLocal })
+	time.Local = time.FixedZone("test", -8*60*60)
+
+	for _, input := range []Args{
+		{Header: "test", Date: "10.03.2024"},
+		{Nzblnk: "nzblnk://?h=test&d=10.03.2024"},
+	} {
+		resetArgs(input)
+		checkArguments()
+		want := time.Date(2024, time.March, 10, 0, 0, 0, 0, time.Local)
+		if !args.Time.Equal(want) || args.UnixDate != want.Unix() {
+			t.Errorf("Time = %v (%d), want the local start of day %v", args.Time, args.UnixDate, want)
+		}
+	}
+}
