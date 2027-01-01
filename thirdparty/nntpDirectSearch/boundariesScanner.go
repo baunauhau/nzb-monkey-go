@@ -501,8 +501,14 @@ func (ds *DirectSearch) overview(overviewStart, overviewEnd uint) (results []nnt
 // boundariesScannerOverview fetches message overviews for the given range.
 func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.MessageOverview, error) {
 	ctx, cancel := context.WithTimeout(ds.boundariesScanner.ctx, time.Duration(ds.config.OverviewTimeout)*time.Second)
-	defer cancel()
 	messagesChannel := make(chan []nntp.MessageOverview, 1)
+	// answered: one copy has brought the lines. The others are not cut: the server goes on
+	// counting a cut connection, so the pool holds its slot for seconds, and two cut per
+	// step leave a small pool without connections. They read their short answer out, bounded
+	// by the timeout; one that has not sent its request yet does not send it.
+	var answered atomic.Bool
+	returned := make(chan struct{})
+	defer close(returned)
 	overviews := sync.WaitGroup{}
 	var lastError atomic.Value
 	var timedOut atomic.Uint64
@@ -541,6 +547,10 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 				return
 			default:
 			}
+			if answered.Load() {
+				healthy = true
+				return
+			}
 			messages, err := conn.Overview(int(begin), int(end))
 			if err != nil {
 				select {
@@ -559,6 +569,7 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 				empty.Add(1)
 				return
 			}
+			answered.Store(true)
 			select {
 			case <-ctx.Done():
 				return
@@ -570,6 +581,8 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	go func() {
 		overviews.Wait()
 		close(messagesChannel)
+		<-returned // (ctx ended earlier would look like a cancelled search below)
+		cancel()
 	}()
 	select {
 	case messageOverview, ok := <-messagesChannel:
