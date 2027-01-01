@@ -12,6 +12,9 @@
   waiting behind another one on the same connection no longer counts as
   silent. Fewer connections are cut, so fewer are refused and more stay open:
   on a simulated slow server 45 instead of 270 copies and 58 instead of 73 s
+- fast scan: a group the server hardly answers, or a large one without the post, no longer
+  holds up the others (parallel_groups): connections it has no work for go on to the next
+  group, and after 3 seconds up to half of them read samples there
 
 #### v0.4.7
 

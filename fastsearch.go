@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -218,38 +219,8 @@ func (p *fastPlanner) planOf(i int) (*fastPlan, error) {
 // window is larger. The search starts there while the others go on.
 func (p *fastPlanner) pick(rest []int) (int, error) {
 	for {
-		best := -1
-		for _, j := range rest {
-			if !p.isReady(j) {
-				continue
-			}
-			if p.plans[j].err != nil {
-				return j, nil
-			}
-			if best < 0 || p.plans[j].size() < p.plans[best].size() {
-				best = j
-			}
-		}
-		if best >= 0 {
-			size, pending, ok := int64(p.plans[best].size()), 0, true
-			p.lowerMu.Lock()
-			for _, j := range rest {
-				if j == best || p.isReady(j) {
-					continue
-				}
-				pending++
-				if mn, has := p.lower[args.Groups[j]]; !has || int64(mn) <= size {
-					ok = false
-				}
-			}
-			p.lowerMu.Unlock()
-			if ok {
-				if pending > 0 {
-					Log.Info("Search order: %s next (%s articles); %d more still being looked up, all larger",
-						args.Groups[best], FormatNumberWithApostrophe(p.plans[best].size()), pending)
-				}
-				return best, nil
-			}
+		if i := p.tryPick(rest); i >= 0 {
+			return i, nil
 		}
 		select {
 		case <-p.changed:
@@ -257,6 +228,42 @@ func (p *fastPlanner) pick(rest []int) (int, error) {
 			return -1, p.ctx.Err()
 		}
 	}
+}
+
+// tryPick is pick without waiting: -1 when it is not certain yet.
+func (p *fastPlanner) tryPick(rest []int) int {
+	best := -1
+	for _, j := range rest {
+		if !p.isReady(j) {
+			continue
+		}
+		if p.plans[j].err != nil {
+			return j
+		}
+		if best < 0 || p.plans[j].size() < p.plans[best].size() {
+			best = j
+		}
+	}
+	if best < 0 {
+		return -1
+	}
+	size, pending := int64(p.plans[best].size()), 0
+	p.lowerMu.Lock()
+	defer p.lowerMu.Unlock()
+	for _, j := range rest {
+		if j == best || p.isReady(j) {
+			continue
+		}
+		pending++
+		if mn, has := p.lower[args.Groups[j]]; !has || int64(mn) <= size {
+			return -1
+		}
+	}
+	if pending > 0 {
+		Log.Info("Search order: %s next (%s articles); %d more still being looked up, all larger",
+			args.Groups[best], FormatNumberWithApostrophe(p.plans[best].size()), pending)
+	}
+	return best
 }
 
 // startNarrowing looks up the post's narrower time span for all groups in
@@ -351,14 +358,87 @@ func (p *fastPlanner) pendingLookups() int {
 	return pending
 }
 
-// scan lets remaining date lookups yield to the scanner while it runs.
-func (p *fastPlanner) scan(plan *fastPlan) ([]*nzbparser.Nzb, error) {
-	pending := p.pendingLookups()
-	if pending > 0 {
+// capLookups lets remaining date lookups yield to the scanner while it runs.
+func (p *fastPlanner) capLookups() {
+	if pending := p.pendingLookups(); pending > 0 {
 		p.lookupCap.Store(int32(max(4, int(p.cfg.Connections)/4/pending)))
-		defer p.lookupCap.Store(0)
 	}
-	return fastScanGroupCached(plan)
+}
+
+// restartSize: a scan of more articles than this that found nothing yet is started again
+// in the narrower window once another group shows when the post was made
+const restartSize = 1_000_000
+
+// groupScan is one group being searched, maybe while others are.
+type groupScan struct {
+	index   int
+	plan    *fastPlan
+	lane    *nntpDirectSearch.ShareLane // nil: one group at a time
+	stop    chan struct{}
+	stopped bool // (main loop only)
+	nzbs    []*nzbparser.Nzb
+	err     error
+}
+
+// scanBar is one progress bar for all groups being searched at the same time.
+type scanBar struct {
+	mu    sync.Mutex
+	bar   *progressbar.ProgressBar
+	size  int64
+	scans int
+}
+
+func (b *scanBar) start(size uint) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.scans++
+	b.size += int64(size)
+	if b.scans > 1 {
+		b.bar.ChangeMax64(b.size)
+		return
+	}
+	b.size = int64(size)
+	opts := []progressbar.Option{
+		progressbar.OptionSetDescription("   Scanning ... "),
+		progressbar.OptionSetRenderBlankState(true),
+		progressbar.OptionThrottle(100 * time.Millisecond),
+		progressbar.OptionShowElapsedTimeOnFinish(),
+		progressbar.OptionUseANSICodes(conf.Directsearch.UseANSICodes),
+	}
+	if conf.Directsearch.ShowCounter {
+		opts = append(opts, progressbar.OptionShowCount())
+	}
+	b.bar = progressbar.NewOptions64(b.size, opts...)
+}
+
+func (b *scanBar) add() {
+	b.mu.Lock()
+	b.bar.Add(1)
+	b.mu.Unlock()
+}
+
+// end takes a scan that read this much out; the last one finishes the bar. It reports
+// whether other scans go on.
+func (b *scanBar) end(size uint, read uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.scans--
+	b.size += int64(read) - int64(size)
+	b.bar.ChangeMax64(b.size)
+	if b.scans == 0 {
+		b.bar.Finish()
+	}
+	fmt.Println()
+	return b.scans > 0
+}
+
+// breakLine ends the line of a bar still running, for a message.
+func (b *scanBar) breakLine() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.scans > 0 {
+		fmt.Println()
+	}
 }
 
 func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, name string, dateCache *directsearchDateCache) error {
@@ -388,57 +468,123 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 		planner.targets[0].Format("02.01.2006 15:04 MST"), planner.targets[1].Format("02.01.2006 15:04 MST"), len(args.Groups))
 	planner.start()
 
+	// more than one group at a time: the connections one group has no work for go on
+	// to the next, see ConnShare
+	parallel := conf.Directsearch.ParallelGroups && !conf.Directsearch.FirstGroupOnly && len(planner.order) > 1
+	share := nntpDirectSearch.NewConnShare(int(cfg.Connections))
+	finished := make(chan *groupScan, len(planner.order))
+	var running []*groupScan
+	var scans sync.WaitGroup
+	defer func() { // (before the lookups are waited for: a result may end the search early)
+		cancel()
+		scans.Wait()
+	}()
+	bar := &scanBar{}
+
 	var span []int64 // earliest and latest file date of a post found incomplete
 	searched := false
 	lastScanOK := false
 	usablePlans := 0
-	for len(planner.order) > 0 {
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	for len(planner.order) > 0 || len(running) > 0 {
 		if searched && conf.Directsearch.FirstGroupOnly && lastScanOK {
 			Log.Info("Skipping other groups based on config settings.")
 			return nil
 		}
-		i := planner.order[0]
-		if !conf.Directsearch.FirstGroupOnly && !planner.cacheOrder {
-			var err error
-			if i, err = planner.pick(planner.order); err != nil {
-				return err
+		share.SetMore(parallel && len(planner.order) > 0)
+		i := -1
+		switch {
+		case len(planner.order) == 0:
+		case len(running) == 0:
+			i = planner.order[0]
+			if !conf.Directsearch.FirstGroupOnly && !planner.cacheOrder {
+				var err error
+				if i, err = planner.pick(planner.order); err != nil {
+					return err
+				}
+			}
+		case parallel && share.Spare():
+			if planner.cacheOrder {
+				if planner.isReady(planner.order[0]) {
+					i = planner.order[0]
+				}
+			} else {
+				i = planner.tryPick(planner.order)
 			}
 		}
-		for k, j := range planner.order {
-			if j == i {
-				planner.order = append(planner.order[:k:k], planner.order[k+1:]...)
-				break
+		if i >= 0 {
+			for k, j := range planner.order {
+				if j == i {
+					planner.order = append(planner.order[:k:k], planner.order[k+1:]...)
+					break
+				}
 			}
-		}
-		base, err := planner.planOf(i)
-		if err != nil {
-			return err
-		}
-		if base.err != nil {
-			Log.Error("Group '%s': %v", base.group, base.err)
-			lastScanOK = false
-			continue
-		}
-		usablePlans++
-		plan := base
-		if span != nil {
-			planner.startNarrowing(span, append([]int{i}, planner.order...))
-			plan, err = planner.narrowedPlan(i, base, span)
+			base, err := planner.planOf(i)
 			if err != nil {
 				return err
 			}
-		}
-		if maxArts := uint(conf.Directsearch.MaxScanArticles); maxArts > 0 && plan.size() > maxArts {
-			Log.Warn("Skipping group '%s': the search window of %s articles exceeds max_scan_articles (%s) - the date positioning probably failed to narrow it",
-				plan.group, FormatNumberWithApostrophe(plan.size()), FormatNumberWithApostrophe(maxArts))
+			if base.err != nil {
+				Log.Error("Group '%s': %v", base.group, base.err)
+				lastScanOK = false
+				continue
+			}
+			usablePlans++
+			plan := base
+			if span != nil {
+				planner.startNarrowing(span, append([]int{i}, planner.order...))
+				plan, err = planner.narrowedPlan(i, base, span)
+				if err != nil {
+					return err
+				}
+			}
+			if maxArts := uint(conf.Directsearch.MaxScanArticles); maxArts > 0 && plan.size() > maxArts {
+				Log.Warn("Skipping group '%s': the search window of %s articles exceeds max_scan_articles (%s) - the date positioning probably failed to narrow it",
+					plan.group, FormatNumberWithApostrophe(plan.size()), FormatNumberWithApostrophe(maxArts))
+				continue
+			}
+			searched = true
+			how := ""
+			if len(running) > 0 {
+				how = " at the same time"
+			}
+			bar.breakLine()
+			Log.Info("Searching%s in group '%s' (%s articles) ...", how, plan.group, FormatNumberWithApostrophe(plan.size()))
+			planner.capLookups()
+			g := &groupScan{index: i, plan: plan, stop: make(chan struct{})}
+			if parallel {
+				g.lane = share.Lane()
+			}
+			running = append(running, g)
+			scans.Go(func() {
+				g.nzbs, g.err = fastScanGroupCached(g, bar)
+				if g.lane != nil {
+					g.lane.End()
+				}
+				finished <- g
+			})
 			continue
 		}
-		searched = true
-		Log.Info("Searching in group '%s' (%s articles) ...", plan.group, FormatNumberWithApostrophe(plan.size()))
-		nzbs, err := planner.scan(plan)
-		lastScanOK = err == nil
-		if err != nil {
-			Log.Error("Group '%s': %v", plan.group, err)
+
+		var g *groupScan
+		select {
+		case g = <-finished:
+		case <-poll.C:
+			continue
+		}
+		running = slices.DeleteFunc(running, func(o *groupScan) bool { return o == g })
+		if len(running) == 0 {
+			planner.lookupCap.Store(0)
+		}
+		plan, nzbs := g.plan, g.nzbs
+		if g.stopped { // its narrower window is searched instead
+			planner.order = append(planner.order, g.index)
+			usablePlans--
+			continue
+		}
+		lastScanOK = g.err == nil
+		if g.err != nil {
+			Log.Error("Group '%s': %v", plan.group, g.err)
 			continue
 		}
 		if len(nzbs) == 0 {
@@ -466,6 +612,13 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			if candidate := nzbDateSpan(nzbs); candidate != nil {
 				if reason, ok := usablePostSpan(candidate, args.UnixDate, args.IsTimestamp); ok {
 					span = candidate
+					for _, o := range running {
+						// a small window is read on, it is done as soon as a new lookup
+						if o.plan.size() > restartSize && !o.lane.Hit() {
+							o.stopped = true
+							close(o.stop)
+						}
+					}
 				} else {
 					Log.Info("Not narrowing later groups by the incomplete post: %s", reason)
 				}
@@ -481,7 +634,8 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 // fastScanGroupCached serves or stores the exact-search result cache when it is
 // enabled. Result objects are keyed to the configured wide date window, so a
 // group narrowed around an incomplete crosspost bypasses them deliberately.
-func fastScanGroupCached(p *fastPlan) ([]*nzbparser.Nzb, error) {
+func fastScanGroupCached(g *groupScan, bar *scanBar) ([]*nzbparser.Nzb, error) {
+	p := g.plan
 	cacheEnabled := conf.Directsearch.Cache && cacheStore != nil && !p.narrowed
 	if cacheEnabled {
 		if hit, lines, found := lookupSearchResult(cacheStore, cacheServerKey, p.group, args.Header); found {
@@ -496,7 +650,12 @@ func fastScanGroupCached(p *fastPlan) ([]*nzbparser.Nzb, error) {
 			Log.Warn("Result cache: cached hit lines did not produce a result - scanning again")
 		}
 	}
-	nzbs, err := fastScanGroup(p)
+	nzbs, err := fastScanGroup(g, bar)
+	select {
+	case <-g.stop:
+		return nzbs, err // not read to its end
+	default:
+	}
 	if err == nil && cacheEnabled && p.ds.GetDroppedRanges() == 0 {
 		storeSearchResult(cacheStore, cacheServerKey, namespaceKey(p.group), args.Header, p.ds.GetMatchedLines())
 	} else if err == nil && cacheEnabled {
@@ -505,18 +664,9 @@ func fastScanGroupCached(p *fastPlan) ([]*nzbparser.Nzb, error) {
 	return nzbs, err
 }
 
-func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
-	opts := []progressbar.Option{
-		progressbar.OptionSetDescription("   Scanning ... "),
-		progressbar.OptionSetRenderBlankState(true),
-		progressbar.OptionThrottle(100 * time.Millisecond),
-		progressbar.OptionShowElapsedTimeOnFinish(),
-		progressbar.OptionUseANSICodes(conf.Directsearch.UseANSICodes),
-	}
-	if conf.Directsearch.ShowCounter {
-		opts = append(opts, progressbar.OptionShowCount())
-	}
-	bar := progressbar.NewOptions(int(p.size()), opts...)
+func fastScanGroup(g *groupScan, bar *scanBar) ([]*nzbparser.Nzb, error) {
+	p := g.plan
+	bar.start(p.size())
 	t0 := time.Now()
 	nzbs, err := p.ds.FastMessageScanner(args.Header, p.first, p.last, nntpDirectSearch.FastScanOptions{
 		Center:           p.center,
@@ -524,11 +674,14 @@ func fastScanGroup(p *fastPlan) ([]*nzbparser.Nzb, error) {
 		StopWhenComplete: conf.Directsearch.StopWhenComplete,
 		ProbeSpacing:     probeSpacing(p.size()),
 		ExactCenter:      args.IsTimestamp,
-	}, func() { bar.Add(1) })
-	bar.ChangeMax64(int64(p.ds.GetLinesRead()))
-	bar.Finish()
-	fmt.Println()
-	Log.Info("Scan completed in %s, %s subjects read", time.Since(t0).Round(100*time.Millisecond),
+		Lane:             g.lane,
+		Stop:             g.stop,
+	}, bar.add)
+	where := ""
+	if bar.end(p.size(), p.ds.GetLinesRead()) {
+		where = " of '" + p.group + "'"
+	}
+	Log.Info("Scan%s completed in %s, %s subjects read", where, time.Since(t0).Round(100*time.Millisecond),
 		FormatNumberWithApostrophe(uint(p.ds.GetLinesRead())))
 	if st := p.ds.GetFastScanStats(); st.Requests > 0 {
 		Log.Info("Scan machinery: %d requests (%d hedged, %d retried), %d reaped, %d split, outage pauses %d, probes %d/%d answered, %d subjects scanned in %dms, %d overview lines read in %dms, %d xover chunks, %d hits fused",

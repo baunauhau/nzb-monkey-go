@@ -234,6 +234,9 @@ skip = true
 # Search only in the first group if several groups are provided
 # (the chance to get different results in different groups is virtually 0)
 first_group_only = false
+# Fast scan: search the next group with the connections the first one has no work for,
+# and sample it when the first takes longer than 3 seconds
+parallel_groups = true
 # Use ANSI codes for progress bar output
 use_ansi_codes = true
 # Show counter for progress bar
