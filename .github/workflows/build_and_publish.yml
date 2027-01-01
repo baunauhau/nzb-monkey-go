@@ -10,6 +10,10 @@ on:
         description: "Existing release tag to rebuild and upload to; empty = test build"
         required: false
         default: ""
+      macos_app_only:
+        description: "Build only the macOS apps (e.g. when their runner was not available)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,6 +27,7 @@ env:
 
 jobs:
   build:
+    if: ${{ !inputs.macos_app_only }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -129,13 +134,14 @@ jobs:
             --jq '[.runners[] | select(.status == "online" and .os == "macOS" and ([.labels[].name] | contains(["self-hosted"])))] | length' \
             2>/dev/null || echo 0)
           if [ "$count" = "0" ]; then
-            echo 'labels=["macos-15-intel"]' >> "$GITHUB_OUTPUT"
+            echo 'labels=["macos-15"]' >> "$GITHUB_OUTPUT"
           else
             echo 'labels=["self-hosted","macOS","X64"]' >> "$GITHUB_OUTPUT"
           fi
 
   build-macos-app:
-    # Build both packages in one Intel macOS job. Packaging is
+    # Build both packages in one macOS job, hosted on Apple silicon: the
+    # Intel runners were often not available for hours. Packaging is
     # architecture-independent; the Go compiler and clang still target the
     # selected macOS architecture.
     needs: pick-macos-runner
