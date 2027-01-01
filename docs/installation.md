@@ -10,7 +10,7 @@ single self-contained executable - no runtime or installer is required.
 | -------- | ------- |
 | Windows  | `nzb-monkey-go.exe` |
 | Linux    | `nzb-monkey-go` (amd64 / arm64) |
-| macOS    | `NZBMonkeyGo.app` beta bundle (see the v0.4.0-beta1 release) |
+| macOS    | `NZBMonkeyGo.app`, in the file ending in `.app.zip` (`arm64` = Apple silicon, `amd64` = Intel) |
 
 For Arch Linux / Manjaro an AUR package is kindly provided by
 [nzb-tuxxx](https://github.com/nzb-tuxxx): https://aur.archlinux.org/packages/nzb-monkey-go-bin
@@ -41,6 +41,16 @@ On Linux, a `config.txt` found next to the binary is automatically migrated to
 `~/.config/nzb-monkey-go.conf` on startup.
 
 ### macOS notes
+
+Take the file ending in `.app.zip`. The plain `.zip` holds only the command-line tool,
+which can search but cannot open links from the browser (`--register` fails). Put
+`NZBMonkeyGo.app` in `/Applications` or `~/Applications`, then create the configuration and
+register the links in Terminal:
+
+```bash
+/Applications/NZBMonkeyGo.app/Contents/MacOS/nzb-monkey-go --register
+open -t ~/Library/Application\ Support/nzb-monkey-go/config.txt
+```
 
 The app bundle receives `nzblnk://` links from macOS and forwards them to the bundled
 command-line tool. Its configuration is stored outside the signed application bundle at

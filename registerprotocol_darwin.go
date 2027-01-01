@@ -43,7 +43,8 @@ func registerProtocol() {
 }
 
 func exitWithError() {
-	Log.Warn("'--register' requires the NZBMonkeyGo.app bundle from the macOS release zip.")
+	Log.Warn("'--register' requires NZBMonkeyGo.app from the release file ending in '.app.zip'")
+	Log.Warn("(the plain '.zip' holds only this command-line tool).")
 	Log.Warn("Download, unzip, and place NZBMonkeyGo.app in /Applications or ~/Applications,")
 	Log.Warn("then run: NZBMonkeyGo.app/Contents/MacOS/nzb-monkey-go --register")
 	Log.Error("Unable to register 'nzblnk' URL protocol")
