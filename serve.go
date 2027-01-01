@@ -191,6 +191,7 @@ func serve() {
 		}
 		// un-stick a leftover queue pause from a previous run, best effort
 		if conf.Serve.SabnzbdPause {
+			warnSabnzbdKey()
 			if err := sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.Nzbkey, "resume"); err != nil {
 				Log.Debug("SABnzbd resume at startup skipped: %v", err)
 			}

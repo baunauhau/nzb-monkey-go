@@ -50,7 +50,7 @@ Uploads the NZB to SABnzbd via its API.
 | `port` | `8080` | SABnzbd port. |
 | `ssl` | `false` | Use HTTPS. |
 | `skip_check` | `false` | Skip TLS certificate verification (e.g. self-signed certificates). |
-| `nzbkey` | `""` | SABnzbd API key (NZB key). |
+| `nzbkey` | `""` | Key for SABnzbd. Enter its **API Key** (Config > General), although the setting is called `nzbkey`. SABnzbd's NZB Key works as well but can only add downloads: no pausing while searching (`pause_for_search`), no choosing of a category (`categorize = "manual"`). |
 | `basicauth_username` / `basicauth_password` | `""` | HTTP basic auth credentials, if the web server in front of SABnzbd requires them. |
 | `basepath` | `""` | URL base path if SABnzbd is behind a reverse proxy path prefix. |
 | `category` | `""` | SABnzbd category for the upload. |

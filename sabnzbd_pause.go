@@ -44,6 +44,9 @@ func pauseSabnzbd() {
 	}
 	err := sabnzbdCall(&state, url.Values{"mode": {"queue"}, "limit": {"1"}})
 	if err == nil && state.Error != "" { // the NZB key can only add downloads
+		if warnSabnzbdKey() {
+			return
+		}
 		err = errors.New(state.Error)
 	}
 	if err != nil {
@@ -70,6 +73,27 @@ func pauseSabnzbd() {
 	}
 	Log.Info("SABnzbd paused while searching (setting pause_for_search)")
 	time.Sleep(sabPauseSettle)
+}
+
+// warnSabnzbdKey asks SABnzbd which of its keys the setting nzbkey holds and says so if it
+// is not the API key. It reports whether it did.
+func warnSabnzbdKey() bool {
+	var answer struct {
+		Auth string `json:"auth"`
+	}
+	if err := sabnzbdCall(&answer, url.Values{"mode": {"auth"}, "key": {conf.Sabnzbd.Nzbkey}}); err != nil {
+		return false
+	}
+	switch answer.Auth {
+	case "nzbkey":
+		Log.Warn("The setting nzbkey holds SABnzbd's NZB Key: adding downloads works, pausing SABnzbd and choosing a category do not")
+	case "badkey":
+		Log.Warn("SABnzbd does not know the key in the setting nzbkey: adding downloads will fail")
+	default:
+		return false
+	}
+	Log.Warn("Enter the API Key there instead (in SABnzbd: Config > General > API Key)")
+	return true
 }
 
 // resumeSabnzbd ends the pause made by pauseSabnzbd, if there is one. It is called where

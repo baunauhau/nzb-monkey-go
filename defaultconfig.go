@@ -54,7 +54,10 @@ port = 8080
 ssl = false
 # skip SSL security checks (e.g. for self signed certificates)
 skip_check = false
-# NZB Key. If GENERAL -> categorize is set to "manual", this must be the API key.
+# Key for SABnzbd: enter the API KEY here, although this setting is called nzbkey.
+# In SABnzbd both are found in Config > General > Security:
+#   API Key = full access: add downloads, pause while searching, choose a category
+#   NZB Key = can only add downloads
 nzbkey = ""
 # Basic Auth Username
 basicauth_username = ""

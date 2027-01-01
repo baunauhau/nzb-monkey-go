@@ -36,6 +36,8 @@
   on for a complete version (enough_missing_segments_percent)
 - fast scan: ranges the server did not answer are read again at the end if they lie near the
   post, and a post found incomplete well inside the window no longer starts a wider search
+- SABnzbd: a warning if the setting nzbkey holds the NZB Key or a wrong one instead of the
+  API Key; the default configuration explains the two
 - SABnzbd is paused while the direct search runs, not only in the web service
   (pause_for_search), if it is downloading and is a target
 - merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -18,6 +19,10 @@ func fakeSabQueue(t *testing.T, queue, command string) (calls func() []string) {
 		q := r.URL.Query()
 		if q.Get("mode") == "queue" {
 			fmt.Fprint(w, queue)
+			return
+		}
+		if q.Get("mode") == "auth" {
+			fmt.Fprintf(w, `{"auth":%q}`, q.Get("key"))
 			return
 		}
 		mu.Lock()
@@ -61,6 +66,26 @@ func TestPauseSabnzbd(t *testing.T) {
 			resumeSabnzbd() // once only
 			if got := calls(); !slices.Equal(got, c.want) {
 				t.Errorf("calls %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestWarnSabnzbdKey(t *testing.T) {
+	for key, want := range map[string]string{
+		"nzbkey": "NZB Key: adding downloads works",
+		"badkey": "does not know the key",
+		"apikey": "",
+	} {
+		t.Run(key, func(t *testing.T) {
+			calls := fakeSabQueue(t, `{"status":false,"error":"API Key Incorrect"}`, `{"status":true}`)
+			conf.Sabnzbd.Nzbkey = key // the fake server answers with it
+			out, _ := captureLogs(t, pauseSabnzbd)
+			if want == "" && strings.Contains(out, "API Key there") || !strings.Contains(out, want) {
+				t.Errorf("output %q, want %q", out, want)
+			}
+			if got := calls(); len(got) != 0 {
+				t.Errorf("SABnzbd got commands: %v", got)
 			}
 		})
 	}
