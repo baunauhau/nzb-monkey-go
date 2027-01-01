@@ -102,6 +102,8 @@ func TestHTMLSearchCandidatesRelativeDates(t *testing.T) {
 		{name: "relative day", dateFormat: "relativeDay", value: "7", days: 7},
 		{name: "singular day", dateFormat: "relativeDayHour", value: "1 day", days: 1},
 		{name: "plural days", dateFormat: "relativeDayHour", value: "12 days", days: 12},
+		{name: "weeks", dateFormat: "relativeDayHour", value: "2 weeks", days: 14},
+		{name: "minutes", dateFormat: "relativeDayHour", value: "90 minutes", hours: 90 * time.Minute},
 		{name: "singular hour", dateFormat: "relativeDayHour", value: "1 hour", hours: time.Hour},
 		{name: "plural hours", dateFormat: "relativeDayHour", value: "14 hours", hours: 14 * time.Hour},
 	} {
@@ -122,6 +124,19 @@ func TestHTMLSearchCandidatesRelativeDates(t *testing.T) {
 	}
 }
 
+// results older than a month are written "1 month", and were not found at all
+func TestBinsearchMonths(t *testing.T) {
+	got, err := searchEngines["binsearch"].htmlSearchCandidates(`<a href="/details/a">A</a><td>1 month</td><a href="/details/b">B</a><td>3 months</td><a href="/details/c">C</a><td>1 year</td>`)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("candidates = %#v, error = %v", got, err)
+	}
+	for i, want := range []time.Time{time.Now().AddDate(0, -1, 0), time.Now().AddDate(0, -3, 0), time.Now().AddDate(-1, 0, 0)} {
+		if d := got[i].date.Sub(want); d < -time.Minute || d > time.Minute {
+			t.Errorf("%s: %v, want %v", got[i].subject, got[i].date, want)
+		}
+	}
+}
+
 func TestBinsearchMultiDigitAge(t *testing.T) {
 	body := `<a href="/details/first">First</a><span>12 days</span><a href="/details/second">Second</a><span>14 hours</span>`
 	candidates, err := searchEngines["binsearch"].htmlSearchCandidates(body)
@@ -139,7 +154,7 @@ func TestHTMLSearchCandidatesDateFormats(t *testing.T) {
 	}{
 		{name: "unix", dateFormat: "unix timestamp", value: "1700000000", want: time.Unix(1700000000, 0)},
 		{name: "custom layout", dateFormat: "02.01.2006", value: "11.12.2025", want: time.Date(2025, 12, 11, 0, 0, 0, 0, time.UTC)},
-		{name: "invalid relative unit", dateFormat: "relativeDayHour", value: "2 weeks"},
+		{name: "invalid relative unit", dateFormat: "relativeDayHour", value: "2 parsecs"},
 		{name: "negative relative age", dateFormat: "relativeDayHour", value: "-2 days"},
 		{name: "invalid relative day", dateFormat: "relativeDay", value: "not a day"},
 	} {

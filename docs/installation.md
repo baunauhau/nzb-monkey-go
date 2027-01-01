@@ -52,6 +52,16 @@ register the links in Terminal:
 open -t ~/Library/Application\ Support/nzb-monkey-go/config.txt
 ```
 
+The app shows no window and asks nothing: a found NZB goes to the target, only an error is
+shown. To watch the search and answer its questions, run the tool in Terminal (with the
+quotes; the plain `.zip` is enough for that):
+
+```bash
+/Applications/NZBMonkeyGo.app/Contents/MacOS/nzb-monkey-go 'nzblnk:?t=...&h=...'
+```
+
+`--register` makes the app the default for the links, in place of another program.
+
 The app bundle receives `nzblnk://` links from macOS and forwards them to the bundled
 command-line tool. Its configuration is stored outside the signed application bundle at
 `~/Library/Application Support/nzb-monkey-go/config.txt`.

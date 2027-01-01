@@ -103,7 +103,7 @@ var searchEngines = SearchEngines{
 		searchURL:      "https://binsearch.info/search?q=%s",
 		maxRetention:   400,
 		downloadURL:    "https://binsearch.info/nzb?%s=on",
-		regexString:    `href="\/details\/([^"]+)">([^<]*)<[\s\S]*?>(\d+ (?:hours?|days?))`,
+		regexString:    `href="\/details\/([^"]+)">([^<]*)<[\s\S]*?>(\d+ (?:minute|hour|day|week|month|year)s?)<`,
 		groupNoId:      1,
 		groupNoSubject: 2,
 		groupNoDate:    3,
@@ -319,10 +319,18 @@ func (engine SearchEngine) htmlSearchCandidates(body string) ([]searchCandidate,
 					fields := strings.Fields(value)
 					if len(fields) == 2 {
 						if amount, err := strconv.Atoi(fields[0]); err == nil && amount >= 0 {
-							switch fields[1] {
-							case "day", "days":
+							switch strings.TrimSuffix(fields[1], "s") {
+							case "year":
+								candidate.date = now.AddDate(-amount, 0, 0)
+							case "month":
+								candidate.date = now.AddDate(0, -amount, 0)
+							case "week":
+								candidate.date = now.AddDate(0, 0, -7*amount)
+							case "minute":
+								candidate.date = now.Add(-time.Duration(amount) * time.Minute)
+							case "day":
 								candidate.date = now.AddDate(0, 0, -amount)
-							case "hour", "hours":
+							case "hour":
 								if duration, err := time.ParseDuration(fields[0] + "h"); err == nil {
 									candidate.date = now.Add(-duration)
 								}
