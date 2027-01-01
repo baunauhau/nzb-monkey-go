@@ -38,6 +38,7 @@ replace (
 	github.com/Tensai75/nntp => ./thirdparty/nntp
 	github.com/Tensai75/nntpDirectSearch => ./thirdparty/nntpDirectSearch
 	github.com/Tensai75/nntpPool => ./thirdparty/nntpPool
+	github.com/Tensai75/subjectparser => ./thirdparty/subjectparser
 )
 
 require (

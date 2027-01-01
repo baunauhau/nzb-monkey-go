@@ -1,5 +1,12 @@
 ## Change log
 
+#### Unreleased
+
+- direct search: large posts are found faster on a fast server. The patterns that take a
+  subject apart were prepared again for every segment, one segment at a time: 12 s for a
+  post of 250,000 segments. Now they are prepared once, and each file's subject is taken
+  apart only once
+
 #### v0.5.0-turbo.2 (fork of baunauhau)
 
 - fast scan: a segment could be missing without any warning when two copies of a range

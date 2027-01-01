@@ -18,4 +18,5 @@ require (
 replace (
 	github.com/Tensai75/nntp => ../nntp
 	github.com/Tensai75/nntpPool => ../nntpPool
+	github.com/Tensai75/subjectparser => ../subjectparser
 )

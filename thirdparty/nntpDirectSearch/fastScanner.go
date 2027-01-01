@@ -1415,6 +1415,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		}
 		recordHit = func(i, n int, v []byte) bool {
 			nu := uint(n)
+			hit := posts.parseHit(fastSubjectString(v)) // (not under mu: it is the slow part)
 			mu.Lock()
 			defer mu.Unlock()
 			select {
@@ -1428,7 +1429,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				return false
 			}
 			hits[uint(n)] = struct{}{}
-			posts.add(fastSubjectString(v))
+			posts.addParsed(hit)
 			if hitLo == 0 || nu < hitLo {
 				hitLo = nu
 			}
@@ -1739,7 +1740,8 @@ func matchFastSubject(matcher *headerMatcher, subject []byte) bool {
 
 // completeness tracks the file and segment counters of the hits ("[3/13]", "(12/40)").
 type completeness struct {
-	posts map[string]*postFiles
+	subjects subjectCache
+	posts    map[string]*postFiles
 }
 
 type postFiles struct {
@@ -1756,14 +1758,25 @@ type fileSegs struct {
 func (c *completeness) add(subject string) { c.addDone(subject) }
 
 // addDone adds a hit and reports whether its post is complete now.
-func (c *completeness) addDone(subject string) bool {
-	s, err := subjectparser.Parse(subject)
-	if err != nil || s.TotalSegments == 0 {
-		return false // without segment counters completeness cannot be judged
+func (c *completeness) addDone(subject string) bool { return c.addParsed(c.parseHit(subject)) }
+
+// parseHit reads the counters and names of a hit's subject for addParsed.
+func (c *completeness) parseHit(subject string) subjectparser.Subject {
+	s, uncounted, err := c.subjects.parse(subject)
+	if err != nil {
+		return subjectparser.Subject{}
 	}
-	if noFileCount(subject) {
+	if uncounted {
 		// the parser reads file 1 of 1 then: tracked for uncountedDone, never complete here
 		s.File, s.TotalFiles = 0, 0
+	}
+	return s
+}
+
+// addParsed is addDone for a subject read with parseHit.
+func (c *completeness) addParsed(s subjectparser.Subject) bool {
+	if s.TotalSegments == 0 {
+		return false // without segment counters completeness cannot be judged
 	}
 	if s.TotalFiles > 0 && (s.File < 1 || s.File > s.TotalFiles) || s.Segment < 1 || s.Segment > s.TotalSegments {
 		return false // impossible counters must not satisfy completeness

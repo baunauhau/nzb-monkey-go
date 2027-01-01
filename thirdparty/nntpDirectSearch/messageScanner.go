@@ -17,7 +17,6 @@ import (
 	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpPool"
 	"github.com/Tensai75/nzbparser"
-	"github.com/Tensai75/subjectparser"
 )
 
 // messageScanner holds state for concurrent overview and line scanning.
@@ -32,6 +31,7 @@ type messageScanner struct {
 	overviewScannerLimiter chan struct{}
 	linesScannerWG         sync.WaitGroup
 	linesScannerChannel    chan string
+	subjects               subjectCache
 	iterationNotifier      *callbackNotifier
 	results                map[string]map[string]nzbparser.NzbFile
 	resultsMutex           sync.Mutex
@@ -388,7 +388,7 @@ func (ds *DirectSearch) lineScanner() {
 			}
 			subject := html.UnescapeString(strings.ToValidUTF8(overview.Subject, ""))
 			if ds.messageScanner.preselected || matcher.match([]byte(subject)) {
-				if subject, err := subjectparser.Parse(subject); err == nil {
+				if subject, _, err := ds.messageScanner.subjects.parse(subject); err == nil {
 					if ds.messageScanner.preselected {
 						ds.messageScanner.matchedLinesMutex.Lock()
 						ds.messageScanner.matchedLines = append(ds.messageScanner.matchedLines, line)
