@@ -102,8 +102,8 @@ func TestSelectSabnzbdServer(t *testing.T) {
 	if c.Directsearch.Servers[1].Connections != 50 || !c.Directsearch.Servers[1].SSL || c.Directsearch.Servers[1].Port != 563 {
 		t.Fatalf("unexpected second server entry: %+v", c.Directsearch.Servers[1])
 	}
-	if c.Sabnzbd.Nzbkey != "TESTAPIKEY123" || c.Sabnzbd.Host != "10.0.0.1" || c.Sabnzbd.Port != 8080 {
-		t.Fatalf("unexpected SABNZBD target import: %q %q %d", c.Sabnzbd.Nzbkey, c.Sabnzbd.Host, c.Sabnzbd.Port)
+	if c.Sabnzbd.Apikey != "TESTAPIKEY123" || c.Sabnzbd.Host != "10.0.0.1" || c.Sabnzbd.Port != 8080 {
+		t.Fatalf("unexpected SABNZBD target import: %q %q %d", c.Sabnzbd.Apikey, c.Sabnzbd.Host, c.Sabnzbd.Port)
 	}
 }
 
@@ -127,7 +127,7 @@ func TestImportSabnzbdIniKeepsExplicitValues(t *testing.T) {
 		t.Fatal("explicit credentials overwritten")
 	}
 	// explicit SABNZBD values must survive
-	if c.Sabnzbd.Nzbkey != "OWNKEY" || c.Sabnzbd.Host != "sab.local" || c.Sabnzbd.Port != 9090 {
+	if c.Sabnzbd.Apikey != "" || c.Sabnzbd.Nzbkey != "OWNKEY" || c.Sabnzbd.Host != "sab.local" || c.Sabnzbd.Port != 9090 {
 		t.Fatal("explicit SABNZBD values overwritten")
 	}
 }
@@ -141,7 +141,7 @@ func TestImportSabnzbdIniDisabled(t *testing.T) {
 		t.Fatal("server credentials imported despite use_server_credentials = false")
 	}
 	// api_key import is independent of the server creds toggle
-	if c.Sabnzbd.Nzbkey != "TESTAPIKEY123" {
+	if c.Sabnzbd.Apikey != "TESTAPIKEY123" {
 		t.Fatal("api_key not imported")
 	}
 }
@@ -280,7 +280,7 @@ func testServeState(t *testing.T, execFn func(ctx context.Context, nzblnk string
 	t.Cleanup(func() { conf, execServeJob, newServeCoordinator = oldConf, oldExec, oldCoord })
 
 	conf.Serve = Serve{SabnzbdPause: false}
-	conf.Sabnzbd.Nzbkey = ""
+	conf.Sabnzbd.Apikey, conf.Sabnzbd.Nzbkey = "", ""
 	execServeJob = execFn
 	newServeCoordinator = func() sabCoordinator {
 		return &sabPauseCoordinator{baseURL: "http://127.0.0.1:0", settle: time.Millisecond, pollWait: time.Second}

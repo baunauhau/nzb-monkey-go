@@ -37,6 +37,7 @@ type SABnzbd struct {
 	Port              int    `ini:"port"`
 	Ssl               bool   `ini:"ssl"`
 	SkipCheck         bool   `ini:"skip_check"`
+	Apikey            string `ini:"apikey"`
 	Nzbkey            string `ini:"nzbkey"`
 	BasicauthUsername string `ini:"basicauth_username"`
 	BasicauthPassword string `ini:"basicauth_password"`

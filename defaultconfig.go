@@ -54,10 +54,10 @@ port = 8080
 ssl = false
 # skip SSL security checks (e.g. for self signed certificates)
 skip_check = false
-# Key for SABnzbd: enter the API KEY here, although this setting is called nzbkey.
-# In SABnzbd both are found in Config > General > Security:
-#   API Key = full access: add downloads, pause while searching, choose a category
-#   NZB Key = can only add downloads
+# SABnzbd's two keys, named as in SABnzbd (Config > General). Enter the API Key.
+# API Key: full access - add downloads, pause while searching, choose a category
+apikey = ""
+# NZB Key: can only add downloads. Used if there is no API Key
 nzbkey = ""
 # Basic Auth Username
 basicauth_username = ""

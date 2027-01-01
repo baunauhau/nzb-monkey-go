@@ -75,12 +75,11 @@ func importSabnzbdIni(c *Configuration, path string) error {
 	if misc == nil {
 		return nil
 	}
-	if c.Sabnzbd.Nzbkey == "" {
-		if apikey := strings.TrimSpace(misc.Key("api_key").String()); apikey != "" {
-			c.Sabnzbd.Nzbkey = apikey
-		} else if nzbkey := strings.TrimSpace(misc.Key("nzb_key").String()); nzbkey != "" {
+	if c.Sabnzbd.key() == "" {
+		c.Sabnzbd.Apikey = strings.TrimSpace(misc.Key("api_key").String())
+		c.Sabnzbd.Nzbkey = strings.TrimSpace(misc.Key("nzb_key").String())
+		if c.Sabnzbd.Apikey == "" && c.Sabnzbd.Nzbkey != "" {
 			// the nzb key only allows adding jobs - pause/status calls will fail
-			c.Sabnzbd.Nzbkey = nzbkey
 			Log.Warn("sabnzbd.ini has no api_key - imported nzb_key instead (add-jobs only)")
 		}
 	}

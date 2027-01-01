@@ -177,7 +177,7 @@ func serve() {
 	}
 
 	// probe whether the SABnzbd web interface has its own login
-	if conf.Sabnzbd.Host != "" && conf.Sabnzbd.Nzbkey != "" {
+	if conf.Sabnzbd.Host != "" && conf.Sabnzbd.key() != "" {
 		loginURL, err := sabnzbdLoginURL(sabnzbdBaseURL())
 		if err != nil {
 			Log.Warn("Could not probe SABnzbd web login: %v - login form disabled", err)
@@ -192,13 +192,13 @@ func serve() {
 		// un-stick a leftover queue pause from a previous run, best effort
 		if conf.Serve.SabnzbdPause {
 			warnSabnzbdKey()
-			if err := sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.Nzbkey, "resume"); err != nil {
+			if err := sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.key(), "resume"); err != nil {
 				Log.Debug("SABnzbd resume at startup skipped: %v", err)
 			}
 			// and release it on shutdown - a killed process never reaches
 			// the deferred release in runServeJob
 			registerShutdownHook(func() {
-				sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.Nzbkey, "resume")
+				sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.key(), "resume")
 			})
 		}
 	}

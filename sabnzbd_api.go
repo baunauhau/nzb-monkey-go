@@ -141,7 +141,7 @@ type sabPauseCoordinator struct {
 func newSabPauseCoordinator() *sabPauseCoordinator {
 	return &sabPauseCoordinator{
 		baseURL:  sabnzbdBaseURL(),
-		apikey:   conf.Sabnzbd.Nzbkey,
+		apikey:   conf.Sabnzbd.key(),
 		settle:   2 * time.Second,
 		pollWait: 15 * time.Second,
 	}

@@ -107,11 +107,13 @@ func main() {
 	checkForConfig()
 	if args.Serve {
 		loadConfig()
+		migrateSabnzbdKey()
 		serve()
 		return
 	}
 	checkArguments()
 	loadConfig()
+	migrateSabnzbdKey()
 
 	fmt.Println()
 	Log.Info("Arguments provided:")

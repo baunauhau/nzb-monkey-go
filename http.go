@@ -153,7 +153,7 @@ func request(conf any, httpMethod string, path string, headers map[string]string
 		// the extraction password travels in the query string of the
 		// SABnzbd addfile call - it is not part of the target config struct
 		secrets := []string{args.Password}
-		for _, field := range []string{"Nzbkey", "BasicauthPassword", "Password"} {
+		for _, field := range []string{"Apikey", "Nzbkey", "BasicauthPassword", "Password"} {
 			if v := values.FieldByName(field); v.IsValid() && v.Kind() == reflect.String {
 				secrets = append(secrets, v.String())
 			}

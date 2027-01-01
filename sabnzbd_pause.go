@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,7 +33,7 @@ var (
 // pauseSabnzbd pauses the SABnzbd queue if it is downloading. A queue that is idle or
 // that somebody has paused is left as it is. Nothing here stops the search.
 func pauseSabnzbd() {
-	if !conf.Sabnzbd.PauseForSearch || conf.Sabnzbd.Nzbkey == "" || !slices.Contains(conf.General.Targets, "SABNZBD") {
+	if !conf.Sabnzbd.PauseForSearch || conf.Sabnzbd.key() == "" || !slices.Contains(conf.General.Targets, "SABNZBD") {
 		return
 	}
 	var state struct {
@@ -43,13 +44,14 @@ func pauseSabnzbd() {
 		Error string `json:"error"`
 	}
 	err := sabnzbdCall(&state, url.Values{"mode": {"queue"}, "limit": {"1"}})
-	if err == nil && state.Error != "" { // the NZB key can only add downloads
-		if warnSabnzbdKey() {
-			return
-		}
+	if err == nil && state.Error != "" {
 		err = errors.New(state.Error)
 	}
 	if err != nil {
+		// SABnzbd refuses the NZB Key with a plain 403
+		if (state.Error != "" || strings.HasPrefix(err.Error(), "403")) && warnSabnzbdKey() {
+			return
+		}
 		Log.Debug("SABnzbd is not paused for the search: %v", err)
 		return
 	}
@@ -75,27 +77,6 @@ func pauseSabnzbd() {
 	time.Sleep(sabPauseSettle)
 }
 
-// warnSabnzbdKey asks SABnzbd which of its keys the setting nzbkey holds and says so if it
-// is not the API key. It reports whether it did.
-func warnSabnzbdKey() bool {
-	var answer struct {
-		Auth string `json:"auth"`
-	}
-	if err := sabnzbdCall(&answer, url.Values{"mode": {"auth"}, "key": {conf.Sabnzbd.Nzbkey}}); err != nil {
-		return false
-	}
-	switch answer.Auth {
-	case "nzbkey":
-		Log.Warn("The setting nzbkey holds SABnzbd's NZB Key: adding downloads works, pausing SABnzbd and choosing a category do not")
-	case "badkey":
-		Log.Warn("SABnzbd does not know the key in the setting nzbkey: adding downloads will fail")
-	default:
-		return false
-	}
-	Log.Warn("Enter the API Key there instead (in SABnzbd: Config > General > API Key)")
-	return true
-}
-
 // resumeSabnzbd ends the pause made by pauseSabnzbd, if there is one. It is called where
 // the search ends, before a result is pushed, and wherever the program may end.
 func resumeSabnzbd() {
@@ -111,7 +92,7 @@ func resumeSabnzbd() {
 // sabnzbdCall sends one API request and decodes the answer.
 func sabnzbdCall(answer any, query url.Values) error {
 	query.Set("output", "json")
-	query.Set("apikey", conf.Sabnzbd.Nzbkey)
+	query.Set("apikey", conf.Sabnzbd.key())
 	target := conf.Sabnzbd
 	target.Timeout = sabPauseTimeout
 	body, err := request(target, "GET", "api", nil, query, nil, "")

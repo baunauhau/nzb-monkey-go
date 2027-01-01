@@ -22,7 +22,7 @@ func sabnzbd_getCategories() (Categories, error) {
 	// add values
 	query.Add("mode", "get_cats")
 	query.Add("output", "json")
-	query.Add("apikey", conf.Sabnzbd.Nzbkey)
+	query.Add("apikey", conf.Sabnzbd.key())
 
 	if response, err := request(conf.Sabnzbd, "GET", "api", nil, query, nil, ""); err != nil {
 		return nil, err
@@ -70,7 +70,7 @@ func sabnzbd_push(nzb string) error {
 	// add values
 	query.Add("mode", "addfile")
 	query.Add("output", "json")
-	query.Add("apikey", conf.Sabnzbd.Nzbkey)
+	query.Add("apikey", conf.Sabnzbd.key())
 	query.Add("nzbname", args.Title+".nzb")
 	query.Add("password", args.Password)
 	query.Add("cat", category)

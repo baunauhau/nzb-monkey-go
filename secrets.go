@@ -97,7 +97,7 @@ func logins() [][2]string {
 }
 
 func passwordValues() []string {
-	out := []string{args.Password, conf.Sabnzbd.Nzbkey, conf.Serve.Token, conf.Directsearch.CacheS3SecretKey}
+	out := []string{args.Password, conf.Sabnzbd.Apikey, conf.Sabnzbd.Nzbkey, conf.Serve.Token, conf.Directsearch.CacheS3SecretKey}
 	for _, e := range newznabEngines {
 		out = append(out, e.apikey)
 	}

@@ -18,11 +18,15 @@ func fakeSabQueue(t *testing.T, queue, command string) (calls func() []string) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("mode") == "queue" {
+			if queue == "403" { // as SABnzbd refuses the NZB Key
+				http.Error(w, "API Key Incorrect", http.StatusForbidden)
+				return
+			}
 			fmt.Fprint(w, queue)
 			return
 		}
 		if q.Get("mode") == "auth" {
-			fmt.Fprintf(w, `{"auth":%q}`, q.Get("key"))
+			fmt.Fprintf(w, `{"auth":%q}`, strings.TrimPrefix(q.Get("key"), "test-"))
 			return
 		}
 		mu.Lock()
@@ -52,7 +56,7 @@ func TestPauseSabnzbd(t *testing.T) {
 		{"downloading", `{"queue":{"paused":false,"status":"Downloading"}}`, ok, nil, both},
 		{"idle", `{"queue":{"paused":false,"status":"Idle"}}`, ok, nil, nil},
 		{"paused by the user", `{"queue":{"paused":true,"status":"Paused"}}`, ok, nil, nil},
-		{"NZB key only", `{"status":false,"error":"API Key Incorrect"}`, `{"status":false,"error":"API Key Incorrect"}`, nil, nil},
+		{"NZB key only", "403", `{"status":false,"error":"API Key Incorrect"}`, nil, nil},
 		{"switched off", `{"queue":{"status":"Downloading"}}`, ok, func() { conf.Sabnzbd.PauseForSearch = false }, nil},
 		{"not a target", `{"queue":{"status":"Downloading"}}`, ok, func() { conf.General.Targets = []string{"EXECUTE"} }, nil},
 	} {
@@ -73,15 +77,15 @@ func TestPauseSabnzbd(t *testing.T) {
 
 func TestWarnSabnzbdKey(t *testing.T) {
 	for key, want := range map[string]string{
-		"nzbkey": "NZB Key: adding downloads works",
+		"nzbkey": "Only SABnzbd's NZB Key is set (setting nzbkey)",
 		"badkey": "does not know the key",
 		"apikey": "",
 	} {
 		t.Run(key, func(t *testing.T) {
-			calls := fakeSabQueue(t, `{"status":false,"error":"API Key Incorrect"}`, `{"status":true}`)
-			conf.Sabnzbd.Nzbkey = key // the fake server answers with it
+			calls := fakeSabQueue(t, "403", `{"status":true}`)
+			conf.Sabnzbd.Nzbkey = "test-" + key // the fake server answers with the rest
 			out, _ := captureLogs(t, pauseSabnzbd)
-			if want == "" && strings.Contains(out, "API Key there") || !strings.Contains(out, want) {
+			if want == "" && strings.Contains(out, "API Key in the setting") || !strings.Contains(out, want) {
 				t.Errorf("output %q, want %q", out, want)
 			}
 			if got := calls(); len(got) != 0 {
