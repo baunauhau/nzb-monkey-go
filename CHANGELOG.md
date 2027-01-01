@@ -15,6 +15,8 @@
 - fast scan: a group the server hardly answers, or a large one without the post, no longer
   holds up the others (parallel_groups): connections it has no work for go on to the next
   group, and after 3 seconds up to half of them read samples there
+- fast scan: ranges the server did not answer are read again at the end if they lie near
+  the post
 
 #### v0.4.7
 
