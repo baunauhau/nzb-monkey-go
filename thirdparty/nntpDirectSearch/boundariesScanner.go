@@ -458,6 +458,16 @@ func (ds *DirectSearch) overview(overviewStart, overviewEnd uint) (results []nnt
 		}
 		results, err = ds.boundariesScannerOverview(overviewStart, overviewEnd)
 		if err == nil {
+			// a server may answer a range with the next existing articles
+			// after it (giganews-family): lines outside the range asked for
+			// must not feed the date median or mask an empty range
+			inRange := results[:0]
+			for _, m := range results {
+				if n := uint(m.MessageNumber); n >= overviewStart && n <= overviewEnd {
+					inRange = append(inRange, m)
+				}
+			}
+			results = inRange
 			break
 		}
 	}

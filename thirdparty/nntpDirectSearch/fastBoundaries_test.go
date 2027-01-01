@@ -430,3 +430,41 @@ func TestFastBoundariesUncheckedAnchorCannotCollapse(t *testing.T) {
 	}
 	checkBrackets(t, f, []time.Time{target}, res)
 }
+
+// A server may answer an empty probe range with the next existing articles
+// after it (giganews-family): those dates belong to other positions and must
+// not count as the probe's answer - the window at the probed spot is empty.
+func TestFastBoundariesProbeIgnoresOutOfRangeLines(t *testing.T) {
+	newD := func(lines []int) *fastDateSearch {
+		return &fastDateSearch{
+			o:        FastDateOptions{},
+			group:    "alt.binaries.test",
+			flight:   map[int]fastFlying{},
+			results:  make(chan fastDateResult, 1),
+			finished: make(chan struct{}),
+			fetch: func(ctx context.Context, a, b int, fn func(number int, v []byte) error) error {
+				for _, n := range lines {
+					if err := fn(n, []byte(fakeEpoch.Add(time.Duration(n)*time.Second).Format(time.RFC1123Z))); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+	}
+
+	// mixed answer: only the in-range line counts
+	d := newD([]int{105, 107, 103})
+	d.launch(context.Background(), 100, 100, 104, false)
+	r := <-d.results
+	if len(r.dates) != 1 || !r.dates[0].Equal(fakeEpoch.Add(103*time.Second)) {
+		t.Fatalf("dates = %v, want article 103's own date only", r.dates)
+	}
+
+	// all lines out of range: the window reads empty
+	d = newD([]int{105, 107})
+	d.launch(context.Background(), 100, 100, 104, false)
+	if r = <-d.results; len(r.dates) != 0 {
+		t.Fatalf("dates = %v, want none - the range is empty", r.dates)
+	}
+}
