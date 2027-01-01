@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.5.0-turbo.2 (fork of baunauhau)
 
 - fast scan: a segment could be missing without any warning when two copies of a range
   were read at the same time and the scan ended at that moment
