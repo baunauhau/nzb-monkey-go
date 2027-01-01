@@ -2256,3 +2256,39 @@ func TestFastHedgePipelinedChunkWaits(t *testing.T) {
 		t.Errorf("took %d-%d, want the new chunk", got.first, got.last)
 	}
 }
+
+// A copy that is held up between receiving a hit and recording it: the second copy of the
+// range reads it to the end meanwhile, and the hit must not be lost.
+func TestFastScanHitOfASlowCopyIsNotLost(t *testing.T) {
+	quickTimes(t, 100*time.Millisecond, 20*time.Second)
+	fastDeadAfter = 20 * time.Second // the second copy comes first
+	f := newFakeNNTP()
+	f.hangChunk, f.hits = 0, map[int]string{}
+	for i := 1; i <= 20; i++ {
+		f.hits[1000+i] = fmt.Sprintf(`[1/1] - "SECRET.rar" yEnc (%d/20)`, i)
+	}
+	var held atomic.Bool
+	release := make(chan struct{})
+	fastHitHook = func(n uint) {
+		if n == 1010 && held.CompareAndSwap(false, true) {
+			select {
+			case <-release:
+			case <-time.After(6 * time.Second):
+			}
+		}
+	}
+	ds, done := newTestSearch(t, f)
+	defer func() { done(); fastHitHook = nil }()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	close(release)
+	if err != nil || len(nzbs) != 1 {
+		t.Fatalf("%d posts, %v", len(nzbs), err)
+	}
+	segs := 0
+	for _, file := range nzbs[0].Files {
+		segs += len(file.Segments)
+	}
+	if !held.Load() || segs != 20 {
+		t.Errorf("held %v, %d of 20 segments (%+v)", held.Load(), segs, ds.GetFastScanStats())
+	}
+}

@@ -88,6 +88,8 @@ var (
 	// a scan chunk is read as overview lines when every item of the request
 	// overlaps this article distance around the hits known so far
 	xoverNear uint = 10000
+	// for tests: called with each matching article just before it is recorded
+	fastHitHook func(n uint)
 	// XHDR requests pipelined per connection (a var so tests can serialize scans)
 	fastDepth = 2
 )
@@ -1344,8 +1346,13 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		// dedup, matching and hit recording. Returns true only for a hit the
 		// scan has not seen before - for fusion that is the line the NZB build
 		// still needs.
+		// A hit is recorded before its article counts as read: the other way round
+		// a second copy could take the article as done, close the range and end the
+		// scan in between, and the hit was dropped as too late.
+		var recordHit func(i, n int, v []byte) bool
 		scanLine := func(i, n int, v []byte) bool {
 			lines++
+			matched := matchFastSubject(matcher, v)
 			it := items[i]
 			nu := uint(n)
 			q.mu.Lock()
@@ -1367,24 +1374,34 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				q.mu.Unlock()
 				return false
 			}
+			it.lastData = time.Now()
+			r.lastData = it.lastData
+			isNew := false
+			if matched && !it.bit(nu) {
+				q.mu.Unlock()
+				if fastHitHook != nil {
+					fastHitHook(nu)
+				}
+				isNew = recordHit(i, n, v)
+				q.mu.Lock()
+			}
 			if r.readTos[i] < nu {
 				r.readTos[i] = nu
 			}
-			it.lastData = time.Now()
-			r.lastData = it.lastData
 			if it.bit(nu) {
-				// another copy delivered this article already: the sink sees it once
+				// another copy delivered this article already: it counts once
 				q.mu.Unlock()
-				return false
+				return isNew
 			}
 			it.set(nu)
 			q.mu.Unlock()
 			ms.messagesRead.Add(1)
 			ms.bytesRead.Add(uint64(len(v)))
 			ms.iterationNotifier.Enqueue()
-			if !matchFastSubject(matcher, v) {
-				return false
-			}
+			return isNew
+		}
+		recordHit = func(i, n int, v []byte) bool {
+			nu := uint(n)
 			mu.Lock()
 			defer mu.Unlock()
 			select {

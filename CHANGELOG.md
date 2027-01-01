@@ -17,6 +17,8 @@
   group, and after 3 seconds up to half of them read samples there
 - fast scan: ranges the server did not answer are read again at the end if they lie near
   the post
+- fast scan: a segment could be missing without any warning when two copies of a range
+  were read at the same time and the scan ended at that moment
 
 #### v0.4.7
 
