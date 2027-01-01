@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.5.0-turbo.1 (fork of baunauhau)
 
 - passwords, API keys, tokens and other credentials are shown as *** in the
   output and in the debug log, there user names and the title too. New option
