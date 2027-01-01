@@ -36,6 +36,8 @@
   on for a complete version (enough_missing_segments_percent)
 - fast scan: ranges the server did not answer are read again at the end if they lie near the
   post, and a post found incomplete well inside the window no longer starts a wider search
+- macOS: --register makes the app the default for nzblnk links. Before, another app that
+  held them kept them although success was reported
 - SABnzbd's two keys have a setting each, named as in SABnzbd: apikey and nzbkey. An API Key
   in nzbkey (older configurations) is moved to apikey at the next start, the old file is
   kept as config.txt.old. A warning says so if only the NZB Key or a wrong key is set
