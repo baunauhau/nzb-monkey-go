@@ -79,6 +79,7 @@ func init() {
 		exit := make(chan os.Signal, 1)
 		signal.Notify(exit, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 		<-exit
+		resumeSabnzbd()
 		for _, hook := range shutdownHooks {
 			hook()
 		}
@@ -237,6 +238,7 @@ func processResult(nzb *nzbparser.Nzb, name string) {
 }
 
 func processFoundNzb(nzb *Result) {
+	resumeSabnzbd() // (a complete result ends the program from within the search)
 	Log.Info("Using NZB file from %s", nzb.SearchEngine)
 	if !nzb.FilesComplete || !nzb.SegmentsComplete {
 		Log.Warn("NZB file is probably incomplete!")
@@ -273,6 +275,8 @@ func processFoundNzb(nzb *Result) {
 // always use exit function to terminate
 // cmd window will stay open for the configured time if the program was startet outside a cmd window
 func exit(exitCode int) {
+
+	resumeSabnzbd()
 
 	if conf.General.Success_wait_time == 0 {
 		conf.General.Success_wait_time = 3

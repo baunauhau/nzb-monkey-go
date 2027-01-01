@@ -28,6 +28,8 @@
   that takes 1 s)
 - web service: SABnzbd is paused for links without a date too, they are
   searched as well; the job list hides the password in a link
+- SABnzbd is paused while the direct search runs, not only in the web service
+  (pause_for_search), if it is downloading and is a target
 - merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at
   the indexers, NZBIndex and Binsearch skipped for posts older than their 400
   days, a choice between several results ([INDEXER] section). With --no-wait

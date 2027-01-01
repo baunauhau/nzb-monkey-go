@@ -88,6 +88,8 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 
 	// nothing found on any server: the window is widened and searched again,
 	// without the parts already read (fast scan only)
+	pauseSabnzbd()
+	defer resumeSabnzbd()
 	widenFactor, scanned = 1, map[string][2]uint{}
 	resultsBefore := len(results)
 	for {

@@ -59,6 +59,7 @@ Uploads the NZB to SABnzbd via its API.
 | `timeout` | `30` | Connection timeout in seconds. |
 | `ini` | `""` | Path to a `sabnzbd.ini` file to import settings from (see below). |
 | `use_server_credentials` | `true` | Fill empty `DIRECTSEARCH` credentials from the enabled usenet servers in `sabnzbd.ini` (in priority order, used as fallbacks). |
+| `pause_for_search` | `true` | Pause SABnzbd while the direct search runs, if it is downloading and is a `target`: both usually share one usenet account. It goes on right after the search, and by itself after 30 minutes at most. A queue you paused yourself stays paused. Needs the API key (the NZB key can only add downloads). |
 
 ### sabnzbd.ini import
 

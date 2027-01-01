@@ -47,6 +47,7 @@ type SABnzbd struct {
 	Timeout           int    `ini:"timeout"`
 	Ini               string `ini:"ini"`
 	UseServerCreds    bool   `ini:"use_server_credentials"`
+	PauseForSearch    bool   `ini:"pause_for_search"`
 }
 
 type Serve struct {
@@ -245,6 +246,7 @@ func loadConfig() {
 		},
 		Sabnzbd: SABnzbd{
 			UseServerCreds: true,
+			PauseForSearch: true,
 		},
 		Nzbking: NZBKing{
 			PersistSession: true,

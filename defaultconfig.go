@@ -77,6 +77,10 @@ ini = ""
 # Use the usenet server credentials from sabnzbd.ini for the direct search
 # (only fills values that are not configured in DIRECTSEARCH, default = true)
 use_server_credentials = true
+# Pause SABnzbd while the direct search runs, if it is downloading and is a target
+# (GENERAL): both usually share one usenet account. It goes on right after the search,
+# and by itself after 30 minutes at most. Needs the API key, not the NZB key (default = true)
+pause_for_search = true
 
 [SERVE]
 # Listen address for the web service started with --serve
