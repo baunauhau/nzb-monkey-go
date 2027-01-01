@@ -378,7 +378,8 @@ func TestCheckRetention(t *testing.T) {
 			conf.Indexer.UseDate = test.useDate
 			conf.Indexer.DateRange = 7
 			args.Time = time.Now().AddDate(0, 0, -test.age)
-			err := (SearchEngine{maxRetention: test.maxRetention}).checkRetention()
+			engine := SearchEngine{maxRetention: test.maxRetention}
+			err := engine.checkRetention()
 			if (err != nil) != test.wantError {
 				t.Errorf("checkRetention() error = %v, wantError %v", err, test.wantError)
 			}
@@ -409,14 +410,14 @@ func TestSearchReturnsRetentionError(t *testing.T) {
 // the web service runs the search without a terminal: the first result is taken
 // instead of a prompt nobody can answer
 func TestSelectSearchCandidateNoWait(t *testing.T) {
-	oldIndexer, oldNoWait := conf.Indexer, args.NoWait
-	t.Cleanup(func() { conf.Indexer, args.NoWait = oldIndexer, oldNoWait })
-	conf.Indexer.PromptForMultipleResults, args.NoWait = true, true
-	got, err := selectSearchCandidate([]searchCandidate{{id: "a"}, {id: "b"}}, func() string {
+	oldComfort, oldNoWait := conf.Comfort, args.NoWait
+	t.Cleanup(func() { conf.Comfort, args.NoWait = oldComfort, oldNoWait })
+	conf.Comfort.AskResult, args.NoWait = 30, true
+	got, err := selectSearchCandidate([]searchCandidate{{id: []string{"a"}}, {id: []string{"b"}}}, func() string {
 		t.Fatal("prompted")
 		return ""
 	}, io.Discard)
-	if got != 0 || err != nil {
-		t.Errorf("selected %d, %v, want the first result", got, err)
+	if len(got.id) != 1 || got.id[0] != "a" || err != nil {
+		t.Errorf("selected %v, %v, want the first result", got, err)
 	}
 }

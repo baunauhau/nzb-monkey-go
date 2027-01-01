@@ -33,7 +33,7 @@ func TestRepairable(t *testing.T) {
 		{"switched off", 8, 100, 3, 0, 1, false},
 		{"stricter max_missing_segments_percent", 20, 100, 3, 0.5, 0.1, false},
 	} {
-		conf.Nzbcheck.EnoughMissingPercent, conf.Nzbcheck.MaxMissingSegmentsPercent = c.enough, c.maximum
+		conf.Comfort.EnoughMissingPercent, conf.Nzbcheck.MaxMissingSegmentsPercent = c.enough, c.maximum
 		if got := repairable(post(c.missing, c.par, c.files)); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}

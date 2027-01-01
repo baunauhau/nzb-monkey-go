@@ -264,7 +264,7 @@ func TestCheckArgumentsHelperProcess(t *testing.T) {
 		return
 	}
 	argParser, _ = parser.NewParser(parser.Config{IgnoreEnv: true}, &args)
-	conf.General.Error_wait_time = 1 // keep the exit countdown short
+	conf.General.ErrorWaitTime = 1 // keep the exit countdown short
 	args.Nzblnk = os.Getenv("TEST_NZBLNK")
 	args.Header = os.Getenv("TEST_SUBJECT")
 	args.Date = os.Getenv("TEST_DATE")

@@ -14,10 +14,12 @@ target = "EXECUTE"
 # If set to "auto" the program will automatically choose a category based on the defined rules in section CATEGORIZER.
 # If set to "off", the program will not categorize NZBs.
 categorize = "off"
-# Seconds to wait befor ending/closing the window after success
+# Seconds to wait before ending/closing the window after success (default = 3)
+# A zero value will end/close the window immediately. A negative value will keep the window open and ask to press enter to end the program.
 success_wait_time = 3
-# Seconds to wait befor ending/closing the window after an error
-error_wait_time = 10
+# Seconds to wait before ending/closing the window after an error (default = 10)
+# A zero value will end/close the window immediately. A negative value will keep the window open and ask to press enter to end the program.
+error_wait_time = -1
 # Write debug log (macOS: ~/Library/Logs/nzb-monkey-go.log, Linux: /tmp/nzb-monkey-go.log, Windows: same directory as nzb-monkey-go)
 # Passwords, keys, user names and the title are replaced by *** in it (see show_secrets).
 debug = false
@@ -148,10 +150,6 @@ skip_failed = true
 max_missing_segments_percent = 1
 # Max missing failed files
 max_missing_files = 1
-# Direct search: a post missing less than this percentage of its segments, with par2 files
-# to repair it, is sent to the targets at once; then you are asked whether to search on
-# for a complete one (no answer = no). 0 = always search on
-enough_missing_segments_percent = 0.5
 # Use always all Searchengines to find the best NZB but stop once a NZB with 100% completeness has been found.
 best_nzb = true
 
@@ -168,8 +166,27 @@ best_nzb = true
 use_date = true
 # The plus/minus date range to consider when searching by date (in days). 0 will only consider the exact date. (default = 0)
 date_range = 1
-# Prompt for multiple results if the indexer returns more than one result (default = false)
-prompt_for_multiple_results = true
+
+# Comfort: what the program asks and how it helps with faulty or split uploads
+[COMFORT]
+# Questions: seconds to wait for an answer. 0 = do not ask, -1 = wait until you answer.
+# Without an answer the program goes on by itself as described here
+# No date in the link: ask for it, otherwise search backwards from now (default = 5)
+ask_date = 5
+# Nothing found: ask whether to search a wider time window, otherwise stop (default = 10)
+ask_widen = 10
+# A repairable post has been sent (see enough_missing_segments_percent): ask whether to
+# search on for a complete version, otherwise end the program (default = 10)
+ask_search_on = 10
+# An indexer has several results: ask which one, otherwise take the first (default = 30)
+ask_result = 30
+# Join several uploads of a post by the same poster, e.g. a few files posted again years
+# later. Used only where it completes the post (default = true)
+merge_same_poster_results = true
+# Send a post at once if less than this percentage of its segments is missing and its par2
+# files can repair it, instead of searching on for the rest (default = 0.5, 0 = off)
+enough_missing_segments_percent = 0.5
+# (How long the window stays open at the end: success_wait_time, error_wait_time in GENERAL)
 
 [SEARCHENGINES]
 # Set values between 0-9

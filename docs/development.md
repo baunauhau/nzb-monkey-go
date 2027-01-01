@@ -59,6 +59,7 @@ Dependabot keeps the Go module dependencies up to date.
 | NZB targets | `targets.go`, `target_execute.go`, `target_sabnzbd.go`, `target_nzbget.go`, `target_synologyds.go` |
 | Web service | `serve.go`, `sabnzbd_api.go`, `sabnzbd_ini.go`, embedded UI `assets/serve.html` |
 | Categories | `categories.go` |
+| Questions, joined uploads, repairable posts | `comfort.go`, `mergeposts.go`, `enough.go` |
 | Protocol registration | `registerprotocol_*.go` |
 | Utilities | `logger.go`, `http.go` |
 | Deployment | `deploy/nzb-monkey-go.service` |
@@ -69,6 +70,10 @@ Notable dependencies (`go.mod`): `go-arg` (CLI), `ini.v1` (config), `nntpDirectS
 
 ## Conventions
 
+- A change is one of three kinds. **Comfort** helps the user with faulty or split uploads,
+  or asks something: it gets a switch or a waiting time in `[COMFORT]`. **Technical** ones
+  cope with server quirks and connection problems, **optimizations** make the search
+  cleverer: they are on by default and get a setting only where users differ.
 - `gofmt`-clean, `go vet`-clean code; race-enabled tests must pass.
 - Exported behavior is covered by table-driven unit tests plus the integration
   tests; new features should extend the fake servers rather than hit the network.

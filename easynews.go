@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,28 +59,30 @@ func easynewsSearch(engine SearchEngine, name string) error {
 		return fmt.Errorf("error checking search response: %s", err.Error())
 	}
 	candidates := easynewsCandidates(groups)
-	selected, err := selectSearchCandidate(candidates, inputReader, os.Stdout)
-	if err != nil || selected < 0 {
+	candidates = mergeCandidates(candidates)
+	selected, err := selectSearchCandidate(candidates, readAnswer, os.Stdout)
+	if err != nil || len(selected.id) == 0 {
 		return err
 	}
-	formData, contentType, err := makeDownloadFormData(groups[selected])
-	if err != nil {
-		return fmt.Errorf("error creating download form data: %s", err.Error())
-	}
-	downloadURL := engine.downloadURL
-	response, _, err := postURLWithHeaders(downloadURL, formData, contentType, headers)
-	if err != nil {
-		return fmt.Errorf("error calling download URL: %s", err.Error())
-	}
-	if nzb, err := nzbparser.ParseString(string(response)); err != nil {
-		return fmt.Errorf("error parsing NZB file: %s", err.Error())
-	} else {
-		if nzb.Files.Len() > 0 {
-			processResult(nzb, name)
-		} else {
-			return fmt.Errorf("the returned NZB file is empty")
+	nzb, err := loadAndMerge(selected, func(id string) (*nzbparser.Nzb, error) {
+		i := slices.IndexFunc(groups, func(g []easynewsResult) bool { return len(g) > 0 && g[0].SetID == id })
+		if i < 0 {
+			return nil, fmt.Errorf("selected Easynews result was not found")
 		}
+		formData, contentType, err := makeDownloadFormData(groups[i])
+		if err != nil {
+			return nil, fmt.Errorf("error creating download form data: %s", err.Error())
+		}
+		response, _, err := postURLWithHeaders(engine.downloadURL, formData, contentType, headers)
+		if err != nil {
+			return nil, fmt.Errorf("error calling download URL: %s", err.Error())
+		}
+		return parseNZB(string(response))
+	})
+	if err != nil {
+		return err
 	}
+	processResult(nzb, name)
 	return nil
 }
 
@@ -87,9 +90,15 @@ func easynewsCandidates(groups [][]easynewsResult) []searchCandidate {
 	candidates := make([]searchCandidate, len(groups))
 	for index, group := range groups {
 		var subject string
+		var poster string
 		for _, item := range group {
 			if strings.TrimSpace(item.Subject) != "" {
 				subject = item.Subject
+			}
+			if poster == "" && strings.TrimSpace(item.Poster) != "" {
+				poster = strings.TrimSpace(item.Poster)
+			}
+			if subject != "" && poster != "" {
 				break
 			}
 		}
@@ -97,7 +106,7 @@ func easynewsCandidates(groups [][]easynewsResult) []searchCandidate {
 		if err != nil {
 			date = time.Time{}
 		}
-		candidates[index] = searchCandidate{id: group[0].SetID, date: date, subject: subject}
+		candidates[index] = searchCandidate{id: []string{group[0].SetID}, date: date, subject: subject, poster: poster}
 	}
 	return candidates
 }
