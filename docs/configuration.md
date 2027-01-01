@@ -19,8 +19,8 @@ be quoted. `#` starts a comment.
 | --- | ------- | ----------- |
 | `target` | `"EXECUTE"` | Where to send the NZB file: `EXECUTE`, `SABNZBD`, `NZBGET` or `SYNOLOGYDLS`. Multiple targets can be comma-separated, e.g. `"EXECUTE,SABNZBD"`. |
 | `categorize` | `"off"` | Category handling: `off`, `auto` (match title against the `[CATEGORIZER]` regexes) or `manual` (pick from the target's category list). |
-| `success_wait_time` | `3` | Seconds before the window closes after success. `0` closes it at once, a negative value waits for Enter. |
-| `error_wait_time` | `10` (new configs `-1`) | The same after an error. |
+| `success_wait_time` | `3` | Seconds to wait before closing the window after success. |
+| `error_wait_time` | `10` | Seconds to wait before closing the window after an error. |
 | `debug` | `false` | Write a debug log (`logfile.txt` next to the binary on Windows, `/tmp/nzb-monkey-go.log` on Linux, `~/Library/Logs/nzb-monkey-go.log` on macOS). |
 | `show_secrets` | `false` | Show passwords, API keys, tokens and user names in the output and the debug log. By default they are replaced by `***`. |
 
@@ -131,6 +131,7 @@ Every downloaded/created NZB is checked for completeness before it is used.
 | `skip_failed` | `true` | Skip NZBs that exceed the missing file/segment limits below. |
 | `max_missing_segments_percent` | `1` | Maximum allowed percentage of missing segments. |
 | `max_missing_files` | `1` | Maximum number of missing files. |
+| `enough_missing_segments_percent` | `0.5` | Direct search: a post with all its files that misses less than this percentage of its segments, and has enough par2 data to repair them, is sent to the targets at once. Then you have 10 seconds to let the search go on for a complete version; without an answer the program ends. `0` always searches on. |
 | `best_nzb` | `true` | Always run all search engines and use the best NZB. Stops early once a 100 % complete NZB is found. |
 
 ## [CATEGORIZER]
@@ -147,25 +148,6 @@ movies = "(x264|xvid|bluray|720p|1080p|untouched)"
 With `categorize = "manual"` the category list is fetched from the first configured
 target that supports it (SABnzbd, NZBGet) and you pick one interactively.
 
-## [COMFORT]
-
-What the program asks, and how it helps with faulty or split uploads. The `ask_` settings
-are seconds to wait for an answer: `0` does not ask, `-1` waits until you answer. Without
-an answer, with `--no-wait` and in the web service the program goes on by itself.
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `ask_date` | `5` | No date in the link: ask for it. Otherwise: search backwards from now (`no_date_hours`). |
-| `ask_widen` | `10` | Nothing found: ask whether to search a window four times as wide. Otherwise: stop. |
-| `ask_search_on` | `10` | A repairable post has been sent: ask whether to search on for a complete version. Otherwise: end the program. |
-| `ask_result` | `30` | An indexer has several results: ask which one. Otherwise: take the first. |
-| `merge_same_poster_results` | `true` | Join several uploads of a post by the same poster into one result, e.g. a few files posted again years later. A complete upload is not mixed with another complete one. |
-| `enough_missing_segments_percent` | `0.5` | Direct search: a post with all its files that misses less than this percentage of its segments, and has enough par2 data to repair them, is sent at once. `0` always searches on. |
-
-`merge_same_poster_results` and `prompt_for_multiple_results` in `[INDEXER]` and
-`enough_missing_segments_percent` in `[NZBCheck]` (other versions) are still read if
-`[COMFORT]` does not have the setting.
-
 ## [INDEXER]
 
 How the search engines are asked (NZBIndex, NZBKing, Binsearch, Easynews).
@@ -174,6 +156,7 @@ How the search engines are asked (NZBIndex, NZBKing, Binsearch, Easynews).
 | --- | --- | --- |
 | `use_date` | `false` | Search around the link's date where the engine can. NZBIndex and Binsearch are skipped for posts older than 400 days, which they do not keep. |
 | `date_range` | `0` | Days searched before and after the date (0 = the day itself). |
+| `prompt_for_multiple_results` | `false` | Ask which result to take when an engine finds several. Never asked with `--no-wait` or in the web service: the first is taken. |
 
 ## [SEARCHENGINES]
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"html"
 	"math"
-
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -300,9 +299,15 @@ func exit(exitCode int) {
 
 	resumeSabnzbd()
 
-	waitTime := conf.General.SuccessWaitTime
+	if conf.General.Success_wait_time == 0 {
+		conf.General.Success_wait_time = 3
+	}
+	if conf.General.Error_wait_time == 0 {
+		conf.General.Error_wait_time = 10
+	}
+	wait_time := int(math.Abs(float64(conf.General.Success_wait_time)))
 	if exitCode > 0 {
-		waitTime = conf.General.ErrorWaitTime
+		wait_time = int(math.Abs(float64(conf.General.Error_wait_time)))
 	}
 
 	logClose() // clean up
@@ -312,25 +317,16 @@ func exit(exitCode int) {
 		os.Exit(exitCode)
 	}
 
-	if waitTime < 0 {
-		// keep the window open until the user presses enter
-		if interactive() {
-			fmt.Println()
-			fmt.Print("   Press enter to exit...")
-			inputWithin(0)
+	// pause before ending the program
+	fmt.Println()
+	for i := wait_time; i >= 0; i-- {
+		fmt.Print("\033[G\033[K") // move the cursor left and clear the line
+		fmt.Printf("   Ending program in %d seconds %s", i, strings.Repeat(".", wait_time-i))
+		if i > 0 {
+			time.Sleep(1 * time.Second)
 		}
-	} else if waitTime > 0 {
-		// pause before ending the program
-		fmt.Println()
-		for i := waitTime; i >= 0; i-- {
-			fmt.Print("\033[G\033[K") // move the cursor left and clear the line
-			fmt.Printf("   Ending program in %d seconds %s", i, strings.Repeat(".", waitTime-i))
-			if i > 0 {
-				time.Sleep(1 * time.Second)
-			}
-		}
-		fmt.Println()
 	}
+	fmt.Println()
 	fmt.Println()
 	os.Exit(exitCode)
 }

@@ -6,9 +6,12 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Tensai75/nzbparser"
 )
+
+const searchOnTimeout = 10 * time.Second
 
 // handedOver is the repairable result already sent to the targets, after which the user
 // let the search go on (nil: none).
@@ -17,7 +20,7 @@ var handedOver *Result
 // repairable reports whether few enough segments are missing and the post's own par2 files
 // can make up for them.
 func repairable(nzb *nzbparser.Nzb) bool {
-	missing, limit := nzb.TotalSegments-nzb.Segments, conf.Comfort.EnoughMissingPercent
+	missing, limit := nzb.TotalSegments-nzb.Segments, conf.Nzbcheck.EnoughMissingPercent
 	if limit <= 0 || missing <= 0 || nzb.TotalSegments <= 0 || nzb.Files.Len() < nzb.TotalFiles {
 		return false
 	}
@@ -49,20 +52,19 @@ func searchOn(nzb *nzbparser.Nzb, name string) {
 	if !ok {
 		exit(1)
 	}
-	wait := conf.Comfort.AskSearchOn
-	if !asks(wait) {
+	if !interactive() {
 		exit(0)
 	}
 	fmt.Printf("\n   Search the other groups for a complete version anyway?\n")
-	fmt.Printf("   [y = yes, %s = no, end the program]: ", noAnswer(wait))
-	text, answered := inputWithin(askWait(wait))
+	fmt.Printf("   [y = yes, Enter or %d s without input = no, end the program]: ", int(searchOnTimeout.Seconds()))
+	text, answered := inputWithin(searchOnTimeout)
 	if !answered {
 		fmt.Println()
 	}
 	switch strings.ToLower(strings.TrimSpace(text)) {
 	case "y", "yes", "j", "ja":
 	default:
-		args.NoWait = wait > 0 // the countdown has just been
+		args.NoWait = true // the countdown has just been
 		exit(0)
 	}
 	handedOver = &result

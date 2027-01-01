@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -584,33 +583,22 @@ func nzbkingSearch(engine SearchEngine, name string) error {
 		return fmt.Errorf("error calling search URL: %s", err.Error())
 	}
 
-	candidates, err := engine.htmlSearchCandidates(string(body))
-	if err != nil || len(candidates) == 0 {
-		// the result list looks different: take the first result
-		resultID, err := extractNZBKingResultID(string(body))
-		if err != nil {
-			return err
-		}
-		candidates = []searchCandidate{{id: []string{resultID}}}
-	}
-	for _, c := range candidates {
-		if !nzbKingResultIDPattern.MatchString(c.id[0]) {
-			return errors.New("invalid characters in NZBKing result ID")
-		}
-	}
-	selected, err := selectSearchCandidate(mergeCandidates(candidates), readAnswer, os.Stdout)
-	if err != nil || len(selected.id) == 0 {
-		return err
-	}
-	nzb, err := loadAndMerge(selected, func(id string) (*nzbparser.Nzb, error) {
-		body, err := getNZBKingAuthenticated(&sharedNZBKingSession, baseURL, fmt.Sprintf(engine.downloadURL, url.PathEscape(id)), username, password)
-		if err != nil {
-			return nil, fmt.Errorf("error calling download URL: %s", err.Error())
-		}
-		return parseNZB(string(body))
-	})
+	resultID, err := extractNZBKingResultID(string(body))
 	if err != nil {
 		return err
+	}
+	downloadURL := fmt.Sprintf(engine.downloadURL, url.PathEscape(resultID))
+	body, err = getNZBKingAuthenticated(&sharedNZBKingSession, baseURL, downloadURL, username, password)
+	if err != nil {
+		return fmt.Errorf("error calling download URL: %s", err.Error())
+	}
+
+	nzb, err := nzbparser.ParseString(string(body))
+	if err != nil {
+		return fmt.Errorf("error parsing NZB file: %s", err.Error())
+	}
+	if nzb.Files.Len() == 0 {
+		return errors.New("the returned NZB file is empty")
 	}
 	processResult(nzb, name)
 	return nil

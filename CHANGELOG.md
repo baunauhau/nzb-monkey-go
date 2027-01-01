@@ -36,14 +36,6 @@
   on for a complete version (enough_missing_segments_percent)
 - fast scan: ranges the server did not answer are read again at the end if they lie near the
   post, and a post found incomplete well inside the window no longer starts a wider search
-- new section COMFORT: how long each question waits for an answer (0 = not asked, -1 =
-  without end), joining of several uploads, hand-over of repairable posts
-- results of the same poster that are uploads of one post are joined (from Tensai75's
-  development version, where all results of a poster are): a complete upload stays as it
-  is, files posted again replace the old ones, gaps are filled from other uploads
-- binsearch: results older than a month (shown as "1 month") were not found at all
-- success_wait_time and error_wait_time: 0 closes the window at once, a negative value
-  waits for Enter (from Tensai75's development version)
 - macOS: --register makes the app the default for nzblnk links. Before, another app that
   held them kept them although success was reported
 - SABnzbd's two keys have a setting each, named as in SABnzbd: apikey and nzbkey. An API Key

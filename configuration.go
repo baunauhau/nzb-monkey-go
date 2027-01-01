@@ -12,16 +12,14 @@ import (
 )
 
 type General struct {
-	Target          string   `ini:"target"`
-	Targets         []string `ini:"-"`
-	Categorize      string   `ini:"categorize"`
-	SuccessWaitTime int      `ini:"success_wait_time"`
-	ErrorWaitTime   int      `ini:"error_wait_time"`
-	Debug           bool     `ini:"debug"`
-	ShowSecrets     bool     `ini:"show_secrets"`
+	Target            string   `ini:"target"`
+	Targets           []string `ini:"-"`
+	Categorize        string   `ini:"categorize"`
+	Success_wait_time int      `ini:"success_wait_time"`
+	Error_wait_time   int      `ini:"error_wait_time"`
+	Debug             bool     `ini:"debug"`
+	ShowSecrets       bool     `ini:"show_secrets"`
 }
-
-var defaultGeneral = General{SuccessWaitTime: 3, ErrorWaitTime: 10}
 
 type Execute struct {
 	Passtofile      bool   `ini:"passtofile"`
@@ -91,6 +89,7 @@ type NZBcheck struct {
 	MaxMissingSegmentsPercent float64 `ini:"max_missing_segments_percent"`
 	MaxMissingFiles           int     `ini:"max_missing_files"`
 	BestNZB                   bool    `ini:"best_nzb"`
+	EnoughMissingPercent      float64 `ini:"enough_missing_segments_percent"`
 }
 
 type CategorySettings struct {
@@ -99,8 +98,9 @@ type CategorySettings struct {
 }
 
 type Indexer struct {
-	UseDate   bool `ini:"use_date"`
-	DateRange int  `ini:"date_range"`
+	UseDate                  bool `ini:"use_date"`
+	DateRange                int  `ini:"date_range"`
+	PromptForMultipleResults bool `ini:"prompt_for_multiple_results"`
 }
 
 type Easynews struct {
@@ -194,7 +194,6 @@ type Configuration struct {
 	Categories    []CategorySettings `ini:"-"` // will hold the categories regex patterns
 	Searchengines []string           `ini:"-"` // will hold the search engines
 	Indexer       Indexer            `ini:"INDEXER"`
-	Comfort       Comfort            `ini:"COMFORT"`
 	Easynews      Easynews           `ini:"EASYNEWS"`
 	Nzbking       NZBKing            `ini:"NZBKING"`
 	Directsearch  DirectSearch       `ini:"DIRECTSEARCH"`
@@ -203,15 +202,14 @@ type Configuration struct {
 
 // global configuration variable
 var (
-	conf           = Configuration{General: defaultGeneral} // (errors before loading wait as well)
+	conf           Configuration
 	newznabEngines SearchEngines
 )
 
 func loadConfig() {
 
 	conf = Configuration{
-		General: defaultGeneral,
-		Comfort: defaultComfort,
+		Nzbcheck: NZBcheck{EnoughMissingPercent: 0.5},
 		Directsearch: DirectSearch{
 			SkipCheck:                  true, // must stay aligned with the previous behavior of never verifying the certificate.
 			Connections:                20,
@@ -265,7 +263,6 @@ func loadConfig() {
 		},
 	}
 
-	// load the configuration file
 	iniOption := ini.LoadOptions{
 		IgnoreInlineComment: true,
 	}
@@ -275,7 +272,6 @@ func loadConfig() {
 		exit(1)
 	}
 
-	// parse the configuration file into the conf struct
 	err = cfg.MapTo(&conf)
 	if err != nil {
 		Log.Error("Unable to parse configuration file: %s", err.Error())
@@ -289,29 +285,6 @@ func loadConfig() {
 		if err := importSabnzbdIni(&conf, conf.Sabnzbd.Ini); err != nil {
 			Log.Warn("Failed to import sabnzbd.ini: %s", err.Error())
 		}
-	}
-
-	comfortFromOldSections(cfg, &conf.Comfort)
-
-	// check if Success_wait_time and Error_wait_time are set in the configuration file
-	generalSection := cfg.Section("GENERAL")
-	if generalSection.HasKey("success_wait_time") {
-		conf.General.SuccessWaitTime, err = generalSection.Key("success_wait_time").Int()
-		if err != nil {
-			Log.Warn("Invalid value for success_wait_time in configuration file: %s", generalSection.Key("success_wait_time").Value())
-			conf.General.SuccessWaitTime = 3
-		}
-	} else {
-		conf.General.SuccessWaitTime = 3
-	}
-	if generalSection.HasKey("error_wait_time") {
-		conf.General.ErrorWaitTime, err = generalSection.Key("error_wait_time").Int()
-		if err != nil {
-			Log.Warn("Invalid value for error_wait_time in configuration file: %s", generalSection.Key("error_wait_time").Value())
-			conf.General.ErrorWaitTime = 10
-		}
-	} else {
-		conf.General.ErrorWaitTime = 10
 	}
 
 	// load categories

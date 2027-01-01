@@ -107,7 +107,7 @@ func TestProcessFoundNzbHelperProcess(t *testing.T) {
 		return
 	}
 	conf.General.Targets = []string{"EXECUTE"}
-	conf.General.SuccessWaitTime = 1 // keep the exit countdown short
+	conf.General.Success_wait_time = 1 // keep the exit countdown short
 	conf.Execute = Execute{
 		Nzbsavepath: os.Getenv("TEST_SAVEDIR"),
 		Dontexecute: true,

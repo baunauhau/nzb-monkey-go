@@ -15,6 +15,11 @@ import (
 	"golang.org/x/term"
 )
 
+const (
+	datePromptTimeout  = 5 * time.Second
+	widenPromptTimeout = 10 * time.Second
+)
+
 var (
 	noDateWindow bool // no date known: the window is the last no_date_hours
 	dateGuessed  bool // the date was typed at the prompt, not given by the link
@@ -64,8 +69,8 @@ func setSearchWindow() {
 	}
 }
 
-// interactive: somebody can answer a prompt (replaced in tests).
-var interactive = func() bool {
+// interactive: somebody can answer a prompt.
+func interactive() bool {
 	return !args.NoWait && term.IsTerminal(int(os.Stdin.Fd()))
 }
 
@@ -73,7 +78,7 @@ var interactive = func() bool {
 // the search goes backwards from now.
 func chooseDate() {
 	hint := dateHint{}
-	if asks(conf.Comfort.AskDate) {
+	if interactive() {
 		hint = askForDate()
 	}
 	switch {
@@ -98,8 +103,8 @@ type dateHint struct {
 
 func askForDate() dateHint {
 	fmt.Printf("   No date in the link. Approximate posting date? (YYYY-MM-DD, DD.MM.YYYY, today, yesterday, 3d, 12h)\n")
-	fmt.Printf("   [%s = search backwards from now, last %d h]: ", noAnswer(conf.Comfort.AskDate), conf.Directsearch.NoDateHours)
-	wait := askWait(conf.Comfort.AskDate)
+	fmt.Printf("   [Enter or %d s without input = search backwards from now, last %d h]: ", int(datePromptTimeout.Seconds()), conf.Directsearch.NoDateHours)
+	wait := datePromptTimeout
 	for {
 		text, ok := inputWithin(wait)
 		if !ok {
@@ -183,12 +188,12 @@ func widenWindow() bool {
 		Log.Info("Not found in %s: widening the search window to %s", current, describe())
 		return true
 	}
-	if widenFactor > auto || !asks(conf.Comfort.AskWiden) {
+	if widenFactor > auto || !interactive() {
 		return false // asked once already, or nobody to ask
 	}
 	fmt.Printf("\n   Not found in %s. Search a window four times as wide?\n", current)
-	fmt.Printf("   [y = yes, %s = no]: ", noAnswer(conf.Comfort.AskWiden))
-	text, ok := inputWithin(askWait(conf.Comfort.AskWiden))
+	fmt.Printf("   [y = yes, Enter or %d s without input = no]: ", int(widenPromptTimeout.Seconds()))
+	text, ok := inputWithin(widenPromptTimeout)
 	if !ok {
 		fmt.Println()
 	}
