@@ -133,10 +133,12 @@ jobs:
           count=$(gh api "repos/${{ github.repository }}/actions/runners" \
             --jq '[.runners[] | select(.status == "online" and .os == "macOS" and ([.labels[].name] | contains(["self-hosted"])))] | length' \
             2>/dev/null || echo 0)
-          if [ "$count" = "0" ]; then
-            echo 'labels=["macos-15"]' >> "$GITHUB_OUTPUT"
-          else
+          # without the right to list the runners (a fork) gh prints the error
+          # as JSON: only a number above 0 means one is there
+          if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
             echo 'labels=["self-hosted","macOS","X64"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'labels=["macos-15"]' >> "$GITHUB_OUTPUT"
           fi
 
   build-macos-app:
