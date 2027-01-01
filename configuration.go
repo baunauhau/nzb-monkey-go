@@ -155,6 +155,7 @@ type DirectSearch struct {
 	CacheS3SecretKey           string `ini:"cache_s3_secret_key"`
 	CacheS3PathStyle           bool   `ini:"cache_s3_path_style"`
 	DateCache                  bool   `ini:"date_cache"`
+	ParallelGroups             bool   `ini:"parallel_groups"`
 	DateCachePath              string `ini:"date_cache_path"`
 	DateCacheSize              int    `ini:"date_cache_size"`
 	// DatesAs lists pairs of configured servers (host or host:port, two
@@ -240,6 +241,7 @@ func loadConfig() {
 			CacheS3AccessKey:           "",
 			CacheS3SecretKey:           "",
 			CacheS3PathStyle:           true,
+			ParallelGroups:             true,
 			DateCache:                  true,
 			DateCachePath:              "",
 			DateCacheSize:              1,

@@ -28,6 +28,9 @@
   that takes 1 s)
 - web service: SABnzbd is paused for links without a date too, they are
   searched as well; the job list hides the password in a link
+- fast scan: a group the server hardly answers, or a large one without the post, no longer
+  holds up the others (parallel_groups): connections it has no work for go on to the next
+  group, and after 3 seconds up to half of them read samples there
 - SABnzbd is paused while the direct search runs, not only in the web service
   (pause_for_search), if it is downloading and is a target
 - merged nzb-monkey-go v0.5.0 (Tensai75) without its scanner: date search at

@@ -254,6 +254,7 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `overview_retries` | `3` | Retries per overview request. |
 | `skip` | `true` | Skip the direct search when `best_nzb` already found a complete NZB. |
 | `first_group_only` | `false` | Only search the first group when the NZBLNK lists several (results are virtually always identical across groups). |
+| `parallel_groups` | `true` | Fast scanner only: do not wait for the first group to be read to its end. Connections it has no work for go on to the next group, and after 3 seconds up to half of them read samples there. The group where the post shows up gets all connections. `false` searches one group after the other. |
 | `use_ansi_codes` | `true` | Use ANSI codes for the progress bar. |
 | `show_counter` | `true` | Show a counter in the progress bar. |
 | `one_instance_only` | `true` | Only allow one direct search at a time (avoids exceeding the connection limit). |

@@ -59,6 +59,11 @@ type FastScanOptions struct {
 	// Skip (0,0 = none): articles first..last not to read again, a range searched in full
 	// before the window was widened.
 	Skip [2]uint
+	// Lane (nil = all connections): the scan's place among scans of other groups that run
+	// at the same time.
+	Lane *ShareLane
+	// Stop ends the scan when closed; what it found until then is returned.
+	Stop <-chan struct{}
 }
 
 // variables only so that tests can shorten them
@@ -98,6 +103,7 @@ const (
 	probeCoarseMax = 400    // probes of the coarse grid at most
 	probeMinPitch  = 5000   // the finest probe grid
 	overviewChunk  = 2000   // articles per XOVER request in phase 2
+	sampleChunks   = 100    // a window of at most this many chunks is its own sample
 )
 
 // fastItem is one range to read: a chunk of the scan, a probe, or a range of overviews.
@@ -240,6 +246,8 @@ type fastQueue struct {
 	// not safe to read from them
 	deadAfter, outage, pauseMin, pauseMax time.Duration
 	typical                               time.Duration // the median time of a whole chunk (0 = not known yet)
+	lane                                  *ShareLane    // nil: every connection is this scan's
+	sample                                int           // the first probes (or chunks of a small window) are its samples
 	stats                                 *FastScanStats
 }
 
@@ -352,6 +360,13 @@ func (q *fastQueue) take(n int) []*fastItem {
 			t.Stop()
 			continue
 		}
+		if q.lane != nil && !q.lane.acquire(q.hasPending(), q.samplesLeft()) {
+			// another group's turn (a short sleep: its end does not wake this queue)
+			q.mu.Unlock()
+			time.Sleep(shareGate)
+			q.mu.Lock()
+			continue
+		}
 		var batch []*fastItem
 		pick := func(it *fastItem) {
 			it.queued = false
@@ -424,6 +439,9 @@ func (q *fastQueue) take(n int) []*fastItem {
 		if len(batch) > 0 {
 			return batch
 		}
+		if q.lane != nil {
+			q.lane.release()
+		}
 		// nothing to send now: wait for a request to finish, or for one to become slow
 		t := time.AfterFunc(time.Second, func() {
 			q.mu.Lock()
@@ -433,6 +451,17 @@ func (q *fastQueue) take(n int) []*fastItem {
 		q.cond.Wait()
 		t.Stop()
 	}
+}
+
+// samplesLeft counts the samples not sent yet (holds q.mu).
+func (q *fastQueue) samplesLeft() int {
+	if q.sample == 0 {
+		return 0
+	}
+	if q.probesTaken > 0 || len(q.probes) > 0 {
+		return max(0, min(q.sample-q.probesTaken, len(q.probes)))
+	}
+	return max(0, min(q.sample, len(q.items))-q.next)
 }
 
 func (q *fastQueue) pop() *fastItem {
@@ -938,9 +967,15 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				if items == nil {
 					return
 				}
+				release := func() {
+					if q.lane != nil {
+						q.lane.release()
+					}
+				}
 				conn, err := ds.scanConn(ctx)
 				ok := make([]bool, len(items))
 				if err != nil {
+					release()
 					if ctx.Err() != nil {
 						q.stop()
 						return
@@ -991,6 +1026,7 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 					}
 				}
 				ds.pool.Put(conn)
+				release()
 			}
 		})
 	}
@@ -1134,7 +1170,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		return nil, nil
 	}
 	t1 := time.Now()
-	stats2, err := ds.fastOverviews(ctx, hits, delivered)
+	stats2, err := ds.fastOverviews(ctx, hits, delivered, opts.Lane)
 	if err != nil {
 		return nil, err
 	}
@@ -1194,6 +1230,21 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		}
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
+	q.lane, q.sample = opts.Lane, coarse
+	if len(probes) == 0 && len(chunks) <= sampleChunks {
+		q.sample = len(chunks) // a small window: read whole instead
+	}
+	if opts.Stop != nil {
+		ended := make(chan struct{})
+		defer close(ended)
+		go func() {
+			select {
+			case <-opts.Stop:
+				q.softStop()
+			case <-ended:
+			}
+		}()
+	}
 	if opts.ExactCenter {
 		coarse = 0
 	}
@@ -1321,6 +1372,9 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			// the ones most likely to hold the rest of it.
 			if !recentered {
 				recentered = true
+				if opts.Lane != nil {
+					opts.Lane.setHit()
+				}
 				if items[i].probe {
 					ds.log(fmt.Sprintf("Fast scan: probe hit at article %d", n))
 				} else {
@@ -1470,7 +1524,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 }
 
 // phase 2: the overview lines of the hits, built into NZBs by the line scanner
-func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[uint]struct{}) (FastScanStats, error) {
+func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[uint]struct{}, lane *ShareLane) (FastScanStats, error) {
 	var stats FastScanStats
 	nums := make([]uint, 0, len(hits))
 	for n := range hits {
@@ -1491,6 +1545,7 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[u
 	}
 	ms := ds.messageScanner
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
+	q.lane = lane
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
