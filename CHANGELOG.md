@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.7
 
 - directsearch: date probes and the legacy boundaries overview now drop
   header lines outside the range asked for - giganews-family servers answer
