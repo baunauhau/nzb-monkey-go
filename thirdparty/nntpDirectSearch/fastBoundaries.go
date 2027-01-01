@@ -409,7 +409,14 @@ func (d *fastDateSearch) launch(ctx context.Context, n, a, b int, check bool) {
 			defer d.o.Late.Done()
 		}
 		var dates []time.Time
-		err := d.fetch(ctx, a, b, func(_ int, v []byte) error {
+		err := d.fetch(ctx, a, b, func(num int, v []byte) error {
+			// a server may answer an empty range with the next existing
+			// articles after it (giganews-family): those dates belong to
+			// other positions, so only lines of the range asked for count
+			// as this probe's answer
+			if num < a || num > b {
+				return nil
+			}
 			if t, err := nntp.ParseDate(string(v)); err == nil {
 				dates = append(dates, t)
 			}

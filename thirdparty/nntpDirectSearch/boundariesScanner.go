@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -565,6 +566,13 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 				}
 			}
 			healthy = true
+			// a server may answer a range with the next existing articles
+			// after it (giganews-family): lines outside the range asked for
+			// must not feed the date median, mask an empty range or win
+			// over a copy that brings the right ones
+			messages = slices.DeleteFunc(messages, func(m nntp.MessageOverview) bool {
+				return m.MessageNumber < int(begin) || m.MessageNumber > int(end)
+			})
 			if len(messages) == 0 {
 				empty.Add(1)
 				return

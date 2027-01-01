@@ -35,6 +35,14 @@
 - a day in a link stays the local day (v0.5.0 reads it as UTC): on 58 links,
   the four posts made between 0:00 and 1:00 German time name the German day
 
+#### v0.4.7
+
+- directsearch: date probes and the legacy boundaries overview now drop
+  header lines outside the range asked for - giganews-family servers answer
+  an empty range with the next existing articles after it, and their dates
+  were being recorded at the probed position (mispositioned window edges and
+  poisoned cache points). Scan and fusion reads already dropped them
+  (reported by @baunauhau)
 - nzblnk: a group with its prefix written twice ("a.b.alt.binaries.x",
   "a.b.a.b.x", "alt.binaries.alt.binaries.x") now reads as the group it
   names instead of a group no server has (issue #35, ported from
