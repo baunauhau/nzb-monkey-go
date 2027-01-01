@@ -70,6 +70,8 @@ type fakeNNTP struct {
 	xoverHook func(a, b int) (empty bool, delay time.Duration)
 	groupCmds atomic.Int64 // GROUP commands
 	overDates bool         // XOVER lines carry the articles' own dates, not one for all
+	// overForeign, if set: this XOVER is answered with the next articles after the range
+	overForeign func() bool
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -364,6 +366,9 @@ func (f *fakeNNTP) handle(c net.Conn) {
 					send("224", "")
 					break
 				}
+			}
+			if f.overForeign != nil && f.overForeign() {
+				a, b = b+1, b+10
 			}
 			hang := f.overHang != 0 && a <= f.overHang && f.overHang <= b && f.overHung.CompareAndSwap(false, true)
 			var sb strings.Builder

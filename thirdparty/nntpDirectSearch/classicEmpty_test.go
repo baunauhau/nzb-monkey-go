@@ -62,3 +62,29 @@ func TestBoundariesEdgeProbeStepsInward(t *testing.T) {
 		t.Fatalf("all empty: %d overviews, err %v", len(got), err)
 	}
 }
+
+// A server may answer a range with the next existing articles after it. Such a copy does
+// not win over one that brings the range, and alone it means the range is empty.
+func TestBoundariesOverviewForeignLinesLose(t *testing.T) {
+	f := newFakeNNTP()
+	f.noCompress = true
+	var first atomic.Bool
+	f.overForeign = func() bool { return first.CompareAndSwap(false, true) }
+	f.xoverHook = func(a, b int) (bool, time.Duration) {
+		if !first.Load() {
+			return false, 0
+		}
+		return false, 150 * time.Millisecond
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	startBoundaries(ds)
+	got, err := ds.overview(1, 1000)
+	if err != nil || len(got) != 1000 || got[0].MessageNumber != 1 {
+		t.Fatalf("%d overviews, err %v", len(got), err)
+	}
+	f.overForeign = func() bool { return true }
+	if got, err := ds.overview(1, 1000); err != nil || len(got) != 0 {
+		t.Fatalf("%d overviews, err %v", len(got), err)
+	}
+}
