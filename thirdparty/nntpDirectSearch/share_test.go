@@ -1,6 +1,8 @@
 package nntpDirectSearch
 
 import (
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -149,5 +151,47 @@ func TestFastScansShareConnections(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatalf("%d connections never given back", busy)
 		}
+	}
+}
+
+// A range the server fails for a while in the middle of the post is read again at the end;
+// one far from it is not.
+func TestFastScanReadsGivenUpRangesNearThePostAgain(t *testing.T) {
+	f := newFakeNNTP()
+	f.total, f.hangChunk, f.refuseCode, f.hits = 120_000, 0, 441, map[int]string{}
+	for i := 1; i <= 90; i++ {
+		f.hits[20_000+i*50] = fmt.Sprintf(`[1/1] - "SECRET.rar" yEnc (%d/90)`, i)
+	}
+	// refused until every retry and every piece is used up
+	var near, far atomic.Int32
+	f.subjectHook = func(a, b int) (int, bool, bool, <-chan struct{}) {
+		switch {
+		case a <= 23_000 && b >= 22_600:
+			return -1, near.Add(1) <= 8, false, nil
+		case a <= 101_000 && b >= 100_900:
+			far.Add(1)
+			return -1, true, false, nil
+		}
+		return -1, false, false, nil
+	}
+	ds, stop := newTestSearch(t, f)
+	defer stop()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, 120_000, FastScanOptions{Center: 110_000, StopWhenComplete: true}, nil)
+	if err != nil || len(nzbs) != 1 {
+		t.Fatalf("%d posts, %v", len(nzbs), err)
+	}
+	segs := 0
+	for _, file := range nzbs[0].Files {
+		segs += len(file.Segments)
+	}
+	st := ds.GetFastScanStats()
+	if segs != 90 {
+		t.Errorf("%d of 90 segments (near requests %d, %+v)", segs, near.Load(), st)
+	}
+	if st.Rescued == 0 {
+		t.Errorf("nothing was read again: %+v", st)
+	}
+	if ds.GetDroppedRanges() == 0 {
+		t.Error("the range far from the post is not reported as given up")
 	}
 }

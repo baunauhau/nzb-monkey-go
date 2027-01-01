@@ -130,6 +130,7 @@ Every downloaded/created NZB is checked for completeness before it is used.
 | `skip_failed` | `true` | Skip NZBs that exceed the missing file/segment limits below. |
 | `max_missing_segments_percent` | `1` | Maximum allowed percentage of missing segments. |
 | `max_missing_files` | `1` | Maximum number of missing files. |
+| `enough_missing_segments_percent` | `0.5` | Direct search: a post with all its files that misses less than this percentage of its segments, and has enough par2 data to repair them, is sent to the targets at once. Then you have 10 seconds to let the search go on for a complete version; without an answer the program ends. `0` always searches on. |
 | `best_nzb` | `true` | Always run all search engines and use the best NZB. Stops early once a 100 % complete NZB is found. |
 
 ## [CATEGORIZER]

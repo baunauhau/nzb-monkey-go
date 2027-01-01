@@ -199,6 +199,7 @@ type FastScanStats struct {
 	Retries     int // copies sent again after a failure
 	Reaped      int // ranges declared dead while still silent
 	Splits      int // chunks read in pieces after repeated failures
+	Rescued     int // ranges given up near the post, read once more at the end
 	Pauses      int // outage pause rounds engaged
 	Probes      int // alive probes sent
 	ProbeOK     int // alive probes the server answered
@@ -228,9 +229,14 @@ type fastQueue struct {
 	retries                  int
 	failed                   int
 	failedArticles           uint64
-	inFlight                 map[*fastReq]struct{}
-	drainCh                  chan struct{}   // closed when the scan starts draining
-	chunkTimes               []time.Duration // how long finished copies read, for the reaper's p90
+	lost                     []*fastItem // the ranges given up
+	// rescue picks those of the lost ranges to read once more when everything else is
+	// done (nil: none); called with q.mu held, at most fastRescueRounds times
+	rescue     func(lost []*fastItem) []*fastItem
+	rescues    int
+	inFlight   map[*fastReq]struct{}
+	drainCh    chan struct{}   // closed when the scan starts draining
+	chunkTimes []time.Duration // how long finished copies read, for the reaper's p90
 	// outage detection: while no request at all gets data the server or the
 	// line is probably down, so failures do not count against their ranges
 	lastOK     time.Time            // the last time any request got data
@@ -293,6 +299,8 @@ func classifyError(err error) failKind {
 const (
 	fastRescueParts = 4
 	fastRescueMin   = 100
+	// ranges given up are read again in smaller pieces this often, if the post may be there
+	fastRescueRounds = 2
 )
 
 // splitFastItem returns the unread rest from..last of it as pieces queued for
@@ -308,19 +316,24 @@ func splitFastItem(it *fastItem, from uint) []*fastItem {
 	for a := from; a <= it.last; {
 		remaining := it.last - a + 1
 		n := min(uint(size), remaining)
-		p := &fastItem{first: a, last: a + n - 1, piece: true, queued: true}
-		for m := a; m < a+n; m++ {
-			if it.bit(m) {
-				p.set(m)
-			}
-		}
-		out = append(out, p)
+		out = append(out, restOf(it, a, a+n-1))
 		if n == remaining {
 			break
 		}
 		a += n
 	}
 	return out
+}
+
+// restOf is first..last of it as a piece to queue, with the bits of what was delivered.
+func restOf(it *fastItem, first, last uint) *fastItem {
+	p := &fastItem{first: first, last: last, piece: true, queued: true}
+	for m := first; m <= last; m++ {
+		if it.bit(m) {
+			p.set(m)
+		}
+	}
+	return p
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
@@ -571,6 +584,24 @@ func (q *fastQueue) start(r *fastReq) {
 func (q *fastQueue) coverageFinished() {
 	if q.coverageOpen != 0 || q.stopped {
 		return
+	}
+	if q.rescue != nil && len(q.lost) > 0 && q.rescues < fastRescueRounds {
+		q.rescues++
+		again := q.rescue(q.lost)
+		for _, it := range again {
+			q.failed--
+			q.failedArticles -= uint64(it.last - it.first + 1)
+			for _, piece := range splitFastItem(it, it.first) {
+				q.open++
+				q.coverageOpen++
+				q.retry = append(q.retry, piece)
+			}
+		}
+		q.lost = slices.DeleteFunc(q.lost, func(it *fastItem) bool { return slices.Contains(again, it) })
+		if len(again) > 0 {
+			q.stats.Rescued += len(again)
+			return
+		}
 	}
 	q.softStopLocked()
 }
@@ -895,6 +926,7 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			it.done = true
 			q.open--
 			if !it.probe {
+				q.lost = append(q.lost, restOf(it, cov+1, it.last))
 				q.failed++
 				q.failedArticles += uint64(it.last - cov)
 				q.coverageOpen--
@@ -1268,6 +1300,25 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	var hitLo, hitHi uint
 	posts := &completeness{posts: map[string]*postFiles{}}
 	recentered := false
+	q.rescue = func(lost []*fastItem) []*fastItem {
+		mu.Lock()
+		defer mu.Unlock()
+		if hitLo == 0 || posts.complete() {
+			return nil
+		}
+		// the post is here but not whole: around it nothing may stay unread
+		m := max((hitHi-hitLo+1)/uncountedShare, xoverNear)
+		var near []*fastItem
+		for _, it := range lost {
+			if it.last+m >= hitLo && it.first <= hitHi+m {
+				near = append(near, it)
+			}
+		}
+		if len(near) > 0 {
+			ds.log(fmt.Sprintf("Fast scan: reading %d ranges given up near the post again", len(near)))
+		}
+		return near
+	}
 	ms := ds.messageScanner
 	if opts.StopWhenComplete {
 		// a post without a file count cannot be counted complete: it is once its files
@@ -1546,6 +1597,7 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[u
 	ms := ds.messageScanner
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
 	q.lane = lane
+	q.rescue = func(lost []*fastItem) []*fastItem { return slices.Clone(lost) } // all of them hold hits
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex

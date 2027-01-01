@@ -145,6 +145,10 @@ skip_failed = true
 max_missing_segments_percent = 1
 # Max missing failed files
 max_missing_files = 1
+# Direct search: a post missing less than this percentage of its segments, with par2 files
+# to repair it, is sent to the targets at once; then you are asked whether to search on
+# for a complete one (no answer = no). 0 = always search on
+enough_missing_segments_percent = 0.5
 # Use always all Searchengines to find the best NZB but stop once a NZB with 100% completeness has been found.
 best_nzb = true
 

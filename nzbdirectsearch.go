@@ -90,12 +90,16 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	// without the parts already read (fast scan only)
 	pauseSabnzbd()
 	defer resumeSabnzbd()
-	widenFactor, scanned = 1, map[string][2]uint{}
+	widenFactor, scanned, foundInside = 1, map[string][2]uint{}, false
 	resultsBefore := len(results)
 	for {
 		setSearchWindow()
 		searched, err := searchServers(name)
-		if len(results) > resultsBefore || !searched {
+		if len(results) > resultsBefore || handedOver != nil || !searched {
+			return err
+		}
+		if foundInside && conf.Directsearch.FastScan {
+			Log.Info("The post was found, but too incomplete: a wider search window would not change that")
 			return err
 		}
 		if !conf.Directsearch.FastScan || !widenWindow() {

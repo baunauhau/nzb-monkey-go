@@ -165,6 +165,9 @@ func main() {
 			return results[i].SegmentsMissingPercent < results[j].SegmentsMissingPercent
 		})
 		processFoundNzb(&results[0])
+	} else if handedOver != nil {
+		Log.Info("No more complete version found: the one already sent stays")
+		exit(0)
 	} else {
 		fmt.Println()
 		Log.Error("No results found for header '%s'", args.Header)
@@ -203,7 +206,22 @@ func processResult(nzb *nzbparser.Nzb, name string) {
 		Log.Warn("The NZB file is invalid and will be skipped: %s", err.Error())
 		return
 	}
-	result := Result{
+	result := newResult(nzb, name)
+	printResult(&result)
+
+	if !conf.Nzbcheck.SkipFailed || (result.FilesComplete && result.SegmentsComplete) {
+		if !conf.Nzbcheck.BestNZB || (result.FilesMissing == 0 && result.SegmentsMissing == 0) {
+			processFoundNzb(&result)
+		} else {
+			results = append(results, result)
+		}
+	} else {
+		Log.Warn("NZB file is skipped because it is incomplete!")
+	}
+}
+
+func newResult(nzb *nzbparser.Nzb, name string) Result {
+	return Result{
 		SearchEngine:           name,
 		Nzb:                    nzb,
 		FilesMissing:           nzb.TotalFiles - nzb.Files.Len(),
@@ -212,6 +230,9 @@ func processResult(nzb *nzbparser.Nzb, name string) {
 		SegmentsMissingPercent: float64(float64(nzb.TotalSegments-nzb.Segments) / float64(nzb.TotalSegments) * 100),
 		SegmentsComplete:       float64(float64(nzb.TotalSegments-nzb.Segments)/float64(nzb.TotalSegments)*100) <= conf.Nzbcheck.MaxMissingSegmentsPercent,
 	}
+}
+
+func printResult(result *Result) {
 	if result.FilesComplete {
 		filesColor = green
 	} else {
@@ -225,19 +246,21 @@ func processResult(nzb *nzbparser.Nzb, name string) {
 	Log.Info("Found:    %s", green(fmt.Sprintf("%s (%s)", result.Nzb.Files[0].Subject, humanize.Bytes(uint64(max(result.Nzb.Bytes, 0))))))
 	Log.Info("Files:    %s", filesColor(fmt.Sprintf("%d/%d (Missing files: %d)", result.Nzb.Files.Len(), result.Nzb.TotalFiles, result.FilesMissing)))
 	Log.Info("Segments: %s", segmentsColor(fmt.Sprintf("%d/%d (Missing segments: %f %%)", result.Nzb.Segments, result.Nzb.TotalSegments, result.SegmentsMissingPercent)))
-
-	if !conf.Nzbcheck.SkipFailed || (result.FilesComplete && result.SegmentsComplete) {
-		if !conf.Nzbcheck.BestNZB || (result.FilesMissing == 0 && result.SegmentsMissing == 0) {
-			processFoundNzb(&result)
-		} else {
-			results = append(results, result)
-		}
-	} else {
-		Log.Warn("NZB file is skipped because it is incomplete!")
-	}
 }
 
 func processFoundNzb(nzb *Result) {
+	if !betterThanHandedOver(nzb) {
+		Log.Info("No more complete version found: the one already sent stays")
+		exit(0)
+	}
+	if pushResult(nzb) {
+		exit(0)
+	}
+	exit(1)
+}
+
+// pushResult sends the NZB to the targets and reports whether all of them took it.
+func pushResult(nzb *Result) bool {
 	resumeSabnzbd() // (a complete result ends the program from within the search)
 	Log.Info("Using NZB file from %s", nzb.SearchEngine)
 	if !nzb.FilesComplete || !nzb.SegmentsComplete {
@@ -265,11 +288,7 @@ func processFoundNzb(nzb *Result) {
 		Log.Error(err.Error())
 		hasError = true
 	}
-	if hasError {
-		exit(1)
-	} else {
-		exit(0)
-	}
+	return !hasError
 }
 
 // always use exit function to terminate

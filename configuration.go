@@ -88,6 +88,7 @@ type NZBcheck struct {
 	MaxMissingSegmentsPercent float64 `ini:"max_missing_segments_percent"`
 	MaxMissingFiles           int     `ini:"max_missing_files"`
 	BestNZB                   bool    `ini:"best_nzb"`
+	EnoughMissingPercent      float64 `ini:"enough_missing_segments_percent"`
 }
 
 type CategorySettings struct {
@@ -207,6 +208,7 @@ var (
 func loadConfig() {
 
 	conf = Configuration{
+		Nzbcheck: NZBcheck{EnoughMissingPercent: 0.5},
 		Directsearch: DirectSearch{
 			SkipCheck:                  true, // must stay aligned with the previous behavior of never verifying the certificate.
 			Connections:                20,

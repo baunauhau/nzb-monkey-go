@@ -23,7 +23,10 @@ const (
 var (
 	noDateWindow bool // no date known: the window is the last no_date_hours
 	dateGuessed  bool // the date was typed at the prompt, not given by the link
-	widenFactor  = 1  // how often the configured window has been multiplied
+	// foundInside: the post was found incomplete and lies well inside the window, so
+	// nothing of it can be missing for being outside
+	foundInside bool
+	widenFactor = 1 // how often the configured window has been multiplied
 	// scanned: per server and group the articles searched in full in an earlier round,
 	// not read again after widening
 	scanned = map[string][2]uint{}

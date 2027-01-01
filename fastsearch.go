@@ -370,6 +370,9 @@ func (p *fastPlanner) capLookups() {
 // in the narrower window once another group shows when the post was made
 const restartSize = 1_000_000
 
+// windowEdge: a post this close to an end of the window may go on beyond it (seconds)
+const windowEdge = 60 * 60
+
 // groupScan is one group being searched, maybe while others are.
 type groupScan struct {
 	index   int
@@ -379,6 +382,14 @@ type groupScan struct {
 	stopped bool // (main loop only)
 	nzbs    []*nzbparser.Nzb
 	err     error
+}
+
+// halt ends the scan; what it found is not used.
+func (g *groupScan) halt() {
+	if !g.stopped {
+		g.stopped = true
+		close(g.stop)
+	}
 }
 
 // scanBar is one progress bar for all groups being searched at the same time.
@@ -480,12 +491,26 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 		cancel()
 		scans.Wait()
 	}()
+	usablePlans := 0
 	bar := &scanBar{}
+	// stopScans ends the scans still running; their groups are searched again if the
+	// search goes on
+	stopScans := func() {
+		for _, o := range running {
+			o.halt()
+		}
+		for range running {
+			g := <-finished
+			planner.order = append(planner.order, g.index)
+			usablePlans--
+		}
+		running = nil
+		planner.lookupCap.Store(0)
+	}
 
 	var span []int64 // earliest and latest file date of a post found incomplete
 	searched := false
 	lastScanOK := false
-	usablePlans := 0
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
 	for len(planner.order) > 0 || len(running) > 0 {
@@ -609,7 +634,12 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			for id := range nzb.Files {
 				sort.Sort(nzb.Files[id].Segments)
 			}
-			processResult(nzb, name)
+			if len(nzbs) == 1 && handedOver == nil && repairable(nzb) {
+				stopScans() // (the question stands alone, and SABnzbd gets the connections)
+				searchOn(nzb, name)
+			} else {
+				processResult(nzb, name)
+			}
 			if nzb.Files.Len() >= nzb.TotalFiles && nzb.Segments >= nzb.TotalSegments {
 				complete = true
 			}
@@ -622,11 +652,11 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			if candidate := nzbDateSpan(nzbs); candidate != nil {
 				if reason, ok := usablePostSpan(candidate, args.UnixDate, args.IsTimestamp); ok {
 					span = candidate
+					foundInside = foundInside || span[0] > startDate+windowEdge && span[1] < endDate-windowEdge
 					for _, o := range running {
 						// a small window is read on, it is done as soon as a new lookup
 						if o.plan.size() > restartSize && !o.lane.Hit() {
-							o.stopped = true
-							close(o.stop)
+							o.halt()
 						}
 					}
 				} else {
