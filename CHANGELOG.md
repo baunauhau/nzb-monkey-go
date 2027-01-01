@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.5.0-turbo.3-rc1 (fork of baunauhau)
 
 - direct search: large posts are found faster on a fast server. The patterns that take a
   subject apart were prepared again for every segment, one segment at a time: 12 s for a
