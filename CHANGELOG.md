@@ -1,5 +1,10 @@
 ## Change log
 
+#### Unreleased
+
+- fast scan: a segment could be missing without any warning when two copies of a range
+  were read at the same time and the scan ended at that moment
+
 #### v0.5.0-turbo.1 (fork of baunauhau)
 
 - passwords, API keys, tokens and other credentials are shown as *** in the
