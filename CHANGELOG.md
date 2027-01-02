@@ -1,6 +1,7 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.8
+
 
 - directsearch: the classic date lookup (fast_scan = false) no longer cuts the
   copies of a request that lost: with few connections they were all gone after
@@ -19,45 +20,6 @@
   the post
 - fast scan: a segment could be missing without any warning when two copies of a range
   were read at the same time and the scan ended at that moment
-
-#### v0.4.7
-
-- directsearch: date probes and the legacy boundaries overview now drop
-  header lines outside the range asked for - giganews-family servers answer
-  an empty range with the next existing articles after it, and their dates
-  were being recorded at the probed position (mispositioned window edges and
-  poisoned cache points). Scan and fusion reads already dropped them
-  (reported by @baunauhau)
-- nzblnk: a group with its prefix written twice ("a.b.alt.binaries.x",
-  "a.b.a.b.x", "alt.binaries.alt.binaries.x") now reads as the group it
-  names instead of a group no server has (issue #35, ported from
-  nzblnk-turbo)
-
-#### v0.4.6
-
-- directsearch: a copy cancelled or cut with its answer still buffered no
-  longer counts its whole range as read - only what it actually delivered
-  counts, the rest is read again. Before, segments behind such a cut copy
-  could be missing from the NZB (observed on a 2 GB post: hundreds to
-  thousands of missing segments in 3 of 8 runs). And a pipelined copy that
-  already read the completed chunk whole and moved on to other open chunks
-  is not cut any more (PR #36, thanks @baunauhau)
-- directsearch: the fusion scan's end now waits for the overview hits its
-  workers still have in flight - before, a hit could be counted after the
-  stats were taken, race with phase 2 reading the delivered map, or be sent
-  after the line channel closed (PR #37, thanks @baunauhau)
-- pool: a cut connection's dial slot is now held for 5 s instead of 3 s -
-  measured on Eweka a mid-answer cut counts server-side for up to ~5 s, and
-  the longer hold removed the 502 refusal bursts in nzblnk-turbo's busiest
-  scan test (309 refusals before, 0 after)
-- directsearch: a losing hedge copy is no longer cut mid-answer but read out
-  within the drain grace (fastDrain, 2 s): a connection cut in the middle of
-  an answer keeps the request counting on the server for seconds after and
-  feeds the 502 bursts under load (measured by nzblnk-turbo on Eweka: median
-  ~1 s, up to ~5 s). A copy that reads its stream out now returns its
-  connection to the pool although cancelled; black-hole chunks and shutdown
-  paths still cut at once (issue #33)
-
 - directsearch: the coarse probe grid has 400 probes at most (the finer grids
   stay inside it): on a busy group's two-day window it had ~1,000, and every
   connection probed for 10+ s before the chunks at the start were read
@@ -99,6 +61,45 @@
   answering a range empty ended the search with "no messages found within
   search range" or turned the binary search the wrong way. The edge probes
   also move inward when a group's first articles are expired
+
+#### v0.4.7
+
+- directsearch: date probes and the legacy boundaries overview now drop
+  header lines outside the range asked for - giganews-family servers answer
+  an empty range with the next existing articles after it, and their dates
+  were being recorded at the probed position (mispositioned window edges and
+  poisoned cache points). Scan and fusion reads already dropped them
+  (reported by @baunauhau)
+- nzblnk: a group with its prefix written twice ("a.b.alt.binaries.x",
+  "a.b.a.b.x", "alt.binaries.alt.binaries.x") now reads as the group it
+  names instead of a group no server has (issue #35, ported from
+  nzblnk-turbo)
+
+#### v0.4.6
+
+- directsearch: a copy cancelled or cut with its answer still buffered no
+  longer counts its whole range as read - only what it actually delivered
+  counts, the rest is read again. Before, segments behind such a cut copy
+  could be missing from the NZB (observed on a 2 GB post: hundreds to
+  thousands of missing segments in 3 of 8 runs). And a pipelined copy that
+  already read the completed chunk whole and moved on to other open chunks
+  is not cut any more (PR #36, thanks @baunauhau)
+- directsearch: the fusion scan's end now waits for the overview hits its
+  workers still have in flight - before, a hit could be counted after the
+  stats were taken, race with phase 2 reading the delivered map, or be sent
+  after the line channel closed (PR #37, thanks @baunauhau)
+- pool: a cut connection's dial slot is now held for 5 s instead of 3 s -
+  measured on Eweka a mid-answer cut counts server-side for up to ~5 s, and
+  the longer hold removed the 502 refusal bursts in nzblnk-turbo's busiest
+  scan test (309 refusals before, 0 after)
+- directsearch: a losing hedge copy is no longer cut mid-answer but read out
+  within the drain grace (fastDrain, 2 s): a connection cut in the middle of
+  an answer keeps the request counting on the server for seconds after and
+  feeds the 502 bursts under load (measured by nzblnk-turbo on Eweka: median
+  ~1 s, up to ~5 s). A copy that reads its stream out now returns its
+  connection to the pool although cancelled; black-hole chunks and shutdown
+  paths still cut at once (issue #33)
+
 
 #### v0.4.5
 
