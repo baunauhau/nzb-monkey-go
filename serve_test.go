@@ -661,6 +661,34 @@ func TestServeHandlers(t *testing.T) {
 		t.Fatal("no job id returned")
 	}
 
+	// Polling returns only job state and uses the same authentication as other job routes.
+	statusURL := fmt.Sprintf("%s/api/jobs/%d/status", ts.URL, jobData.ID)
+	resp, err = http.Get(statusURL)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for job status without token, got %v %v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+	req, _ = http.NewRequest(http.MethodGet, statusURL, nil)
+	req.Header.Set("Authorization", "Bearer "+loginData.Token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("job status failed: %v %v", resp.StatusCode, err)
+	}
+	var statusData map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&statusData); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if statusData["id"] != float64(jobData.ID) || statusData["status"] != "queued" {
+		t.Fatalf("unexpected job status: %+v", statusData)
+	}
+	if _, ok := statusData["nzblnk"]; ok {
+		t.Fatal("status response contains NZBLNK")
+	}
+	if _, ok := statusData["log"]; ok {
+		t.Fatal("status response contains job log")
+	}
+
 	// invalid nzblnk -> 400
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/jobs", strings.NewReader(`{"nzblnk":"nzblnk://?t=nope"}`))
 	req.Header.Set("Authorization", "Bearer "+loginData.Token)

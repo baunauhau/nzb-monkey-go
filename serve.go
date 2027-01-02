@@ -236,6 +236,7 @@ func (s *serveState) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/jobs", s.withAuth(s.handleSubmitJob))
 	mux.HandleFunc("GET /api/jobs", s.withAuth(s.handleListJobs))
 	mux.HandleFunc("GET /api/jobs/{id}", s.withAuth(s.handleGetJob))
+	mux.HandleFunc("GET /api/jobs/{id}/status", s.withAuth(s.handleJobStatus))
 	mux.HandleFunc("GET /api/jobs/{id}/log", s.withAuth(s.handleJobLog))
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.withAuth(s.handleCancelJob))
 	return mux
@@ -374,6 +375,22 @@ func (s *serveState) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		"id": j.ID, "nzblnk": maskConsole(j.Nzblnk), "status": j.Status,
 		"created": j.Created, "finished": j.Finished, "error": j.Error,
 		"log": string(j.logTail),
+	})
+}
+
+// handleJobStatus gives polling clients the state without sending the link or log.
+func (s *serveState) handleJobStatus(w http.ResponseWriter, r *http.Request) {
+	var id int64
+	fmt.Sscanf(r.PathValue("id"), "%d", &id)
+	j := s.jobs.get(id)
+	if j == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "job not found"})
+		return
+	}
+	s.jobs.mu.Lock()
+	defer s.jobs.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": j.ID, "status": j.Status, "finished": j.Finished, "error": j.Error,
 	})
 }
 

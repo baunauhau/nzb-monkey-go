@@ -59,7 +59,13 @@ proxy.
 NZBLNKs from any web page directly to this service. Right-click an NZBLNK link (or select
 NZBLNK text and right-click it) and choose **Send to nzb-monkey-go** in the small custom
 menu. The same action is also available as **Send last right-clicked NZBLNK** in
-Violentmonkey's own script menu.
+Violentmonkey's own script menu. After the service accepts a link, the script shows
+a persistent job status button on the page. It checks the job until success,
+failure, or cancellation; clicking the button opens the web interface with the
+live job log. A failed status check also points there. The page must stay open
+for this status feedback; the service keeps running the job if the page closes.
+For polling, the script uses the small status response and falls back to the
+original job endpoint when the service has not yet been updated.
 
 Violentmonkey userscripts cannot extend the browser's native context menu, so the script
 shows its own compact menu next to the clicked link instead. Hold Shift while right-clicking
@@ -68,8 +74,14 @@ to bypass the userscript and open the browser's normal context menu.
 Installation:
 
 1. Install the Violentmonkey browser extension.
+   In Brave, open `brave://extensions`, select **Details** for Violentmonkey,
+   and enable **Allow user scripts**. On older Chromium versions, enable
+   **Developer mode** on the extensions page instead. Reload the page where
+   you want to use the script after changing this setting.
 2. Open [`../userscripts/nzb-monkey-go-web.user.js`](../userscripts/nzb-monkey-go-web.user.js)
    and install it as a userscript, or copy its contents into a new Violentmonkey script.
+   If you pasted a local copy into Violentmonkey, paste and save it again after
+   updating the file; reloading the web page alone does not update that copy.
 3. Start `nzb-monkey-go --serve`.
 4. If the service does not use the default `http://127.0.0.1:8085` address, use the
    script menu command **Configure server URL**. For a service behind a path-prefix reverse
@@ -100,6 +112,7 @@ authentication when it is configured.
 | `POST /api/jobs` | Body `{"nzblnk": "nzblnk://?h=..."}`; validates the NZBLNK and queues a job. Returns `202` with `{"id": <n>}`, `400` on an invalid NZBLNK, `503` when the queue is full. |
 | `GET /api/jobs` | Lists the known jobs (newest first): `[{"id", "nzblnk", "status", "created", "finished", "error"}]`. |
 | `GET /api/jobs/{id}` | Same fields for one job plus `"log"` with the captured output. `404` when unknown. |
+| `GET /api/jobs/{id}/status` | Job ID, status, finish time and error, without the NZBLNK or log. Intended for frequent polling. |
 | `GET /api/jobs/{id}/log` | The job's log as `text/plain`. |
 | `DELETE /api/jobs/{id}` | Cancels a queued or running job; returns its new status. |
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NZB Monkey Go Web Integration
 // @namespace    https://github.com/Tensai75/nzb-monkey-go
-// @version      1.0.0
+// @version      1.1.0
 // @description  Right-click an NZBLNK and send it to a running nzb-monkey-go web service.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -450,6 +450,112 @@
     }
   }
 
+  function jobNotice(jobId) {
+    const root = toastRoot();
+    const note = document.createElement('button');
+    note.type = 'button';
+    note.style.display = 'block';
+    note.style.maxWidth = '24rem';
+    note.style.marginTop = '.5rem';
+    note.style.padding = '.65rem .8rem';
+    note.style.border = '0';
+    note.style.borderRadius = '.45rem';
+    note.style.background = '#334155';
+    note.style.color = '#fff';
+    note.style.boxShadow = '0 .35rem 1rem rgba(0,0,0,.35)';
+    note.style.font = '13px system-ui, sans-serif';
+    note.style.cursor = 'pointer';
+    note.style.textAlign = 'left';
+    note.title = 'Open the web interface for the live job log';
+    note.addEventListener('click', openWebInterface);
+    root.appendChild(note);
+
+    return (message, finished = false) => {
+      note.textContent = 'Job ' + jobId + ': ' + message + ' (click for details)';
+      if (finished) {
+        setTimeout(() => {
+          note.remove();
+          if (!root.childElementCount) root.remove();
+        }, 30000);
+      }
+    };
+  }
+
+  function watchJob(jobId) {
+    let failedChecks = 0;
+    const jobPath = '/api/jobs/' + jobId;
+    let statusPath = jobPath + '/status';
+    const showStatus = jobNotice(jobId);
+    showStatus('queued');
+    const check = () => {
+      const headers = {};
+      const token = configuredToken();
+      if (token) headers.Authorization = 'Bearer ' + token;
+
+      const retry = () => {
+        failedChecks += 1;
+        if (failedChecks >= 3) {
+          showStatus('status unavailable', true);
+          toast('Could not check job ' + jobId + '. Open the web interface for its status.', 'error');
+        } else {
+          setTimeout(check, 5000);
+        }
+      };
+
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: serviceUrl(statusPath),
+        headers,
+        responseType: 'json',
+        timeout: 15000,
+        onload(response) {
+          if (response.status === 401) {
+            showStatus('access token rejected', true);
+            toast('Could not check job ' + jobId + ': access token rejected.', 'error');
+            return;
+          }
+          if (response.status === 404) {
+            if (statusPath !== jobPath) {
+              // Older services have no lightweight status endpoint.
+              statusPath = jobPath;
+              check();
+              return;
+            }
+            showStatus('no longer available', true);
+            toast('Job ' + jobId + ' is no longer available. The service may have restarted.', 'error');
+            return;
+          }
+          if (response.status !== 200) {
+            retry();
+            return;
+          }
+
+          failedChecks = 0;
+          const job = responseData(response);
+          if (job.status === 'done') {
+            showStatus('finished successfully', true);
+            toast('Job ' + jobId + ' finished successfully.', 'success');
+          } else if (job.status === 'failed') {
+            showStatus('failed', true);
+            toast('Job ' + jobId + ' failed. Open the web interface for details.', 'error');
+          } else if (job.status === 'canceled') {
+            showStatus('canceled', true);
+            toast('Job ' + jobId + ' was canceled.', 'info');
+          } else if (job.status === 'queued' || job.status === 'running') {
+            showStatus(job.status);
+            setTimeout(check, 2500);
+          } else {
+            showStatus('unknown status', true);
+            toast('Job ' + jobId + ' returned an unknown status.', 'error');
+          }
+        },
+        onerror: retry,
+        ontimeout: retry,
+      });
+    };
+    check();
+  }
+
   function sendNzblnk(nzblnk, position) {
     nzblnk = String(nzblnk || '').trim();
     if (!nzblnk) {
@@ -485,7 +591,13 @@
       onload(response) {
         const data = responseData(response);
         if (response.status === 202) {
-          toast('NZBLNK queued as job ' + (data.id || '?'), 'success');
+          const jobId = Number(data.id);
+          if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+            toast('NZBLNK queued, but the service returned no job ID. Check the web interface.', 'error');
+            return;
+          }
+          toast('NZBLNK queued as job ' + jobId, 'success');
+          watchJob(jobId);
         } else if (response.status === 401) {
           toast('Unauthorized. Set the web service access token in the script menu.', 'error');
         } else {
