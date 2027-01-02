@@ -38,7 +38,7 @@ func (ds *DirectSearch) getConn(ctx context.Context) (*nntpPool.NNTPConn, error)
 	err = conn.SetDeadline(deadline)
 	if err == nil {
 		err = ctx.Err()
-		if err == nil {
+		if err == nil && conn.CurrentGroup() != ds.group { // (one round trip less per range)
 			_, _, _, err = conn.Group(ds.group)
 		}
 	}

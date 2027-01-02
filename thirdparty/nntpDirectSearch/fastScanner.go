@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"html"
 	"os"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,13 +45,28 @@ type FastScanOptions struct {
 	// ProbeSpacing > 0: before scanning a large range, all connections read small samples
 	// of subjects on a grid with this spacing around Center ("battleship" probing). A
 	// large post far from Center is hit within seconds; the scan then continues outward
-	// from the hit. Good value: about 5 minutes of the group's volume in articles.
+	// from the hit. Good value: about 2.5 minutes of the group's volume in articles. After
+	// this coarse grid, grids of half the pitch follow (down to probeMinPitch), read by a
+	// few connections only while the others scan.
 	ProbeSpacing uint
+	// Also (0 = none): a second start, for a link with a day only (the morning as well as
+	// the afternoon): chunks are read by their distance to the nearer of the two.
+	Also uint
+	// ExactCenter: Center is where the post was made (the link gives its exact time), not
+	// a guess: no connection waits for the coarse grid, all but the few that keep probing
+	// scan from Center at once (as nzblnk-turbo does).
+	ExactCenter bool
+	// Lane (nil = all connections): the scan's place among scans of other groups that run
+	// at the same time.
+	Lane *ShareLane
+	// Stop ends the scan when closed; what it found until then is returned.
+	Stop <-chan struct{}
 }
 
 // variables only so that tests can shorten them
 var (
 	fastHedge     = 4 * time.Second  // a request without an answer this long is sent again
+	fastHedgeMax  = 12 * time.Second // the longest that wait grows on a slow server
 	fastStall     = 20 * time.Second // a request that receives nothing this long fails
 	fastDrain     = 2 * time.Second  // answers in flight read out this long when the scan completes
 	fastIdleHedge = time.Second      // a silent chunk at the scan tail is doubled this soon
@@ -71,16 +88,21 @@ var (
 	// a scan chunk is read as overview lines when every item of the request
 	// overlaps this article distance around the hits known so far
 	xoverNear uint = 10000
+	// for tests: called with each matching article just before it is recorded
+	fastHitHook func(n uint)
 	// XHDR requests pipelined per connection (a var so tests can serialize scans)
 	fastDepth = 2
 )
 
 const (
-	fastCopies    = 2      // copies of a request at the same time
-	probeSize     = 100    // subjects per probe
-	probeMinRange = 250000 // probe only ranges of at least this many articles
-	probeMax      = 400    // probes per scan at most
-	overviewChunk = 2000   // articles per XOVER request in phase 2
+	fastCopies     = 2      // copies of a request at the same time
+	probeSize      = 100    // subjects per probe
+	probeMinRange  = 250000 // probe only ranges of at least this many articles
+	probeMax       = 20000  // probes per scan at most (coarse grid and finer ones)
+	probeCoarseMax = 400    // probes of the coarse grid at most
+	probeMinPitch  = 5000   // the finest probe grid
+	overviewChunk  = 2000   // articles per XOVER request in phase 2
+	sampleChunks   = 100    // a window of at most this many chunks is its own sample
 )
 
 // fastItem is one range to read: a chunk of the scan, a probe, or a range of overviews.
@@ -162,6 +184,7 @@ type fastReq struct {
 	conn      *nntpPool.NNTPConn
 	cancelled bool // another copy finished first, or the scan stopped
 	sentAt    time.Time
+	lastData  time.Time // the last line of any of its items (sentAt before the first)
 }
 
 // fastQueue hands out ranges to the workers: copies of slow requests first, then
@@ -175,6 +198,7 @@ type FastScanStats struct {
 	Retries     int // copies sent again after a failure
 	Reaped      int // ranges declared dead while still silent
 	Splits      int // chunks read in pieces after repeated failures
+	Rescued     int // ranges given up near the post, read once more at the end
 	Pauses      int // outage pause rounds engaged
 	Probes      int // alive probes sent
 	ProbeOK     int // alive probes the server answered
@@ -187,22 +211,31 @@ type FastScanStats struct {
 }
 
 type fastQueue struct {
-	mu             sync.Mutex
-	cond           *sync.Cond
-	items          []*fastItem // chunks, sorted by distance to the center
-	next           int         // first chunk in items that may still be unsent
-	probes         []*fastItem
-	retry          []*fastItem
-	open           int  // items not done yet
-	coverageOpen   int  // chunks (not probes) whose coverage is not decided yet
-	stopped        bool // complete post found, coverage finished, or fatal error
-	draining       bool // the scan completed on its own: answers in flight read out instead of being cut
-	retries        int
-	failed         int
-	failedArticles uint64
-	inFlight       map[*fastReq]struct{}
-	drainCh        chan struct{}   // closed when the scan starts draining
-	chunkTimes     []time.Duration // how long finished copies read, for the reaper's p90
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []*fastItem // chunks, sorted by distance to the center
+	next   int         // first chunk in items that may still be unsent
+	probes []*fastItem
+	retry  []*fastItem
+	// probeCoarse: the probes of the coarse grid, read by every connection; the finer
+	// ones only by keepProbing connections at a time while the others scan
+	probeCoarse, keepProbing int
+	probesTaken              int
+	open                     int  // items not done yet
+	coverageOpen             int  // chunks (not probes) whose coverage is not decided yet
+	stopped                  bool // complete post found, coverage finished, or fatal error
+	draining                 bool // the scan completed on its own: answers in flight read out instead of being cut
+	retries                  int
+	failed                   int
+	failedArticles           uint64
+	lost                     []*fastItem // the ranges given up
+	// rescue picks those of the lost ranges to read once more when everything else is
+	// done (nil: none); called with q.mu held, at most fastRescueRounds times
+	rescue     func(lost []*fastItem) []*fastItem
+	rescues    int
+	inFlight   map[*fastReq]struct{}
+	drainCh    chan struct{}   // closed when the scan starts draining
+	chunkTimes []time.Duration // how long finished copies read, for the reaper's p90
 	// outage detection: while no request at all gets data the server or the
 	// line is probably down, so failures do not count against their ranges
 	lastOK     time.Time            // the last time any request got data
@@ -218,6 +251,8 @@ type fastQueue struct {
 	// not safe to read from them
 	deadAfter, outage, pauseMin, pauseMax time.Duration
 	typical                               time.Duration // the median time of a whole chunk (0 = not known yet)
+	lane                                  *ShareLane    // nil: every connection is this scan's
+	sample                                int           // the first probes (or chunks of a small window) are its samples
 	stats                                 *FastScanStats
 }
 
@@ -263,6 +298,8 @@ func classifyError(err error) failKind {
 const (
 	fastRescueParts = 4
 	fastRescueMin   = 100
+	// ranges given up are read again in smaller pieces this often, if the post may be there
+	fastRescueRounds = 2
 )
 
 // splitFastItem returns the unread rest from..last of it as pieces queued for
@@ -278,19 +315,24 @@ func splitFastItem(it *fastItem, from uint) []*fastItem {
 	for a := from; a <= it.last; {
 		remaining := it.last - a + 1
 		n := min(uint(size), remaining)
-		p := &fastItem{first: a, last: a + n - 1, piece: true, queued: true}
-		for m := a; m < a+n; m++ {
-			if it.bit(m) {
-				p.set(m)
-			}
-		}
-		out = append(out, p)
+		out = append(out, restOf(it, a, a+n-1))
 		if n == remaining {
 			break
 		}
 		a += n
 	}
 	return out
+}
+
+// restOf is first..last of it as a piece to queue, with the bits of what was delivered.
+func restOf(it *fastItem, first, last uint) *fastItem {
+	p := &fastItem{first: first, last: last, piece: true, queued: true}
+	for m := first; m <= last; m++ {
+		if it.bit(m) {
+			p.set(m)
+		}
+	}
+	return p
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
@@ -330,6 +372,13 @@ func (q *fastQueue) take(n int) []*fastItem {
 			t.Stop()
 			continue
 		}
+		if q.lane != nil && !q.lane.acquire(q.hasPending(), q.samplesLeft()) {
+			// another group's turn (a short sleep: its end does not wake this queue)
+			q.mu.Unlock()
+			time.Sleep(shareGate)
+			q.mu.Lock()
+			continue
+		}
 		var batch []*fastItem
 		pick := func(it *fastItem) {
 			it.queued = false
@@ -347,6 +396,14 @@ func (q *fastQueue) take(n int) []*fastItem {
 		if idle {
 			hedge = min(hedge, fastIdleHedge)
 		}
+		// A slow server is not a silent one: while its usual answer takes seconds, a
+		// copy after a fixed time only doubles its work, and cutting the losing copy
+		// costs a connection the server goes on counting for a while.
+		usual := 2 * q.typical
+		if idle {
+			usual = q.typical * 3 / 2
+		}
+		hedge = max(hedge, min(usual, fastHedgeMax))
 		// a chunk still getting lines, but slowly, is taken over at the scan
 		// tail as well: once it has run twice the typical chunk time
 		// (nzblnk-turbo's slow copies). Until the median is known the
@@ -365,6 +422,9 @@ func (q *fastQueue) take(n int) []*fastItem {
 				if it.lastData.After(it.sent) {
 					quiet = now.Sub(it.lastData)
 				}
+				// the answers of one connection come one after another: a chunk behind
+				// one that is being read waits, it is not silent
+				quiet = min(quiet, now.Sub(r.lastData))
 				slowTalker := idle && now.Sub(it.sent) > slowAfter*time.Duration(len(it.reqs))
 				if (quiet > hedge || slowTalker) && (slow == nil || it.sent.Before(slow.sent)) {
 					slow = it
@@ -391,6 +451,9 @@ func (q *fastQueue) take(n int) []*fastItem {
 		if len(batch) > 0 {
 			return batch
 		}
+		if q.lane != nil {
+			q.lane.release()
+		}
 		// nothing to send now: wait for a request to finish, or for one to become slow
 		t := time.AfterFunc(time.Second, func() {
 			q.mu.Lock()
@@ -402,10 +465,28 @@ func (q *fastQueue) take(n int) []*fastItem {
 	}
 }
 
+// samplesLeft counts the samples not sent yet (holds q.mu).
+func (q *fastQueue) samplesLeft() int {
+	if q.sample == 0 {
+		return 0
+	}
+	if q.probesTaken > 0 || len(q.probes) > 0 {
+		return max(0, min(q.sample-q.probesTaken, len(q.probes)))
+	}
+	return max(0, min(q.sample, len(q.items))-q.next)
+}
+
 func (q *fastQueue) pop() *fastItem {
+	if len(q.probes) > 0 && len(q.items) > 0 && q.next >= len(q.items) && len(q.retry) == 0 {
+		q.dropProbesLocked() // every chunk is out: the probes can find nothing new
+	}
 	for len(q.probes) > 0 {
+		if q.keepProbing > 0 && q.probesTaken >= q.probeCoarse && q.probesInFlight() >= q.keepProbing {
+			break // the finer grids: a few connections only, the others scan
+		}
 		it := q.probes[0]
 		q.probes = q.probes[1:]
+		q.probesTaken++
 		if it.queued && !it.done {
 			return it
 		}
@@ -424,6 +505,31 @@ func (q *fastQueue) pop() *fastItem {
 		}
 	}
 	return nil
+}
+
+// dropProbesLocked drops the probes not sent yet (holds q.mu).
+func (q *fastQueue) dropProbesLocked() {
+	for _, it := range q.probes {
+		if it.queued && !it.done {
+			it.done = true
+			q.open--
+		}
+	}
+	q.probes = nil
+}
+
+// probesInFlight: requests out for probes (holds q.mu).
+func (q *fastQueue) probesInFlight() int {
+	n := 0
+	for r := range q.inFlight {
+		for _, it := range r.items {
+			if it.probe {
+				n++
+				break
+			}
+		}
+	}
+	return n
 }
 
 // hasPending reports whether pop would hand out an item: anything queued that
@@ -449,6 +555,7 @@ func (q *fastQueue) start(r *fastReq) {
 	defer q.mu.Unlock()
 	q.inFlight[r] = struct{}{}
 	r.sentAt = time.Now()
+	r.lastData = r.sentAt
 	r.starts = make([]uint, len(r.items))
 	r.readTos = make([]uint, len(r.items))
 	for j, it := range r.items {
@@ -477,6 +584,24 @@ func (q *fastQueue) coverageFinished() {
 	if q.coverageOpen != 0 || q.stopped {
 		return
 	}
+	if q.rescue != nil && len(q.lost) > 0 && q.rescues < fastRescueRounds {
+		q.rescues++
+		again := q.rescue(q.lost)
+		for _, it := range again {
+			q.failed--
+			q.failedArticles -= uint64(it.last - it.first + 1)
+			for _, piece := range splitFastItem(it, it.first) {
+				q.open++
+				q.coverageOpen++
+				q.retry = append(q.retry, piece)
+			}
+		}
+		q.lost = slices.DeleteFunc(q.lost, func(it *fastItem) bool { return slices.Contains(again, it) })
+		if len(again) > 0 {
+			q.stats.Rescued += len(again)
+			return
+		}
+	}
 	q.softStopLocked()
 }
 
@@ -500,6 +625,35 @@ func (q *fastQueue) softStopLocked() {
 		}
 	}
 	q.cond.Broadcast()
+}
+
+// uncountedMargin, uncountedShare: around the hits of a post without a file count,
+// a quarter of their span on each side (at least uncountedMargin articles) must be read
+// before the post counts as complete (nzblnk-turbo's rule).
+const (
+	uncountedMargin uint = 5000
+	uncountedShare  uint = 4
+)
+
+// uncountedCheck: how often the scan checks for a complete post without a file count
+var uncountedCheck = 250 * time.Millisecond
+
+// covered reports whether every chunk within the margin around lo..hi (inside
+// first..last) is done.
+func (q *fastQueue) covered(lo, hi, first, last uint) bool {
+	if lo == 0 || hi < lo {
+		return false
+	}
+	m := max((hi-lo+1)/uncountedShare, uncountedMargin)
+	a, b := lo-min(m, lo-first), min(hi+m, last)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, it := range q.items {
+		if !it.done && it.last >= a && it.first <= b {
+			return false
+		}
+	}
+	return true
 }
 
 // softStop is softStopLocked for callers without q.mu.
@@ -771,6 +925,7 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			it.done = true
 			q.open--
 			if !it.probe {
+				q.lost = append(q.lost, restOf(it, cov+1, it.last))
 				q.failed++
 				q.failedArticles += uint64(it.last - cov)
 				q.coverageOpen--
@@ -823,13 +978,7 @@ func (q *fastQueue) stop() {
 func (q *fastQueue) recenter(c uint) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, it := range q.probes {
-		if it.queued && !it.done {
-			it.done = true
-			q.open--
-		}
-	}
-	q.probes = nil
+	q.dropProbesLocked()
 	rest := q.items[q.next:]
 	sort.SliceStable(rest, func(i, j int) bool { return absDiff(chunkMid(rest[i]), c) < absDiff(chunkMid(rest[j]), c) })
 }
@@ -849,9 +998,15 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				if items == nil {
 					return
 				}
+				release := func() {
+					if q.lane != nil {
+						q.lane.release()
+					}
+				}
 				conn, err := ds.scanConn(ctx)
 				ok := make([]bool, len(items))
 				if err != nil {
+					release()
 					if ctx.Err() != nil {
 						q.stop()
 						return
@@ -891,10 +1046,18 @@ func (ds *DirectSearch) fastWorkers(ctx context.Context, q *fastQueue, depth int
 				if q.finish(r, ok, err, ds.log) {
 					conn.SetDeadline(time.Time{})
 				} else {
+					q.mu.Lock()
+					cut := r.cancelled || ctx.Err() != nil
+					q.mu.Unlock()
 					conn.SetDeadline(time.Now())
-					conn.Close()
+					if cut {
+						conn.Close()
+					} else {
+						conn.CloseAfter(err)
+					}
 				}
 				ds.pool.Put(conn)
+				release()
 			}
 		})
 	}
@@ -1038,7 +1201,7 @@ func (ds *DirectSearch) FastMessageScanner(header string, firstMessage, lastMess
 		return nil, nil
 	}
 	t1 := time.Now()
-	stats2, err := ds.fastOverviews(ctx, hits, delivered)
+	stats2, err := ds.fastOverviews(ctx, hits, delivered, opts.Lane)
 	if err != nil {
 		return nil, err
 	}
@@ -1075,27 +1238,41 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			break
 		}
 	}
+	dist := func(a uint) uint { return absDiff(a, center) }
+	if opts.Also >= first && opts.Also <= last && opts.Also != center {
+		dist = func(a uint) uint { return min(absDiff(a, center), absDiff(a, opts.Also)) }
+	}
 	sort.SliceStable(chunks, func(i, j int) bool {
-		return absDiff(chunkMid(chunks[i]), center) < absDiff(chunkMid(chunks[j]), center)
+		return dist(chunkMid(chunks[i])) < dist(chunkMid(chunks[j]))
 	})
 	var probes []*fastItem
+	coarse := 0
 	if opts.ProbeSpacing > 0 && last-first+1 >= probeMinRange {
-		for k := uint(1); len(probes) < probeMax; k++ {
-			added := false
-			if d := k * opts.ProbeSpacing; d <= center-first {
-				probes = append(probes, &fastItem{first: center - d, last: min(center-d+probeSize-1, last), probe: true})
-				added = true
-			}
-			if d := k * opts.ProbeSpacing; center+d <= last {
-				probes = append(probes, &fastItem{first: center + d, last: min(center+d+probeSize-1, last), probe: true})
-				added = true
-			}
-			if !added {
-				break
-			}
-		}
+		probes, coarse = probeGrid(center, first, last, opts.ProbeSpacing, probeCoarseMax)
 	}
 	q := newFastQueue(chunks, probes, int(ds.config.OverviewRetries))
+	q.lane, q.sample = opts.Lane, coarse
+	if len(probes) == 0 && len(chunks) <= sampleChunks {
+		q.sample = len(chunks) // a small window: read whole instead
+	}
+	if opts.Stop != nil {
+		ended := make(chan struct{})
+		defer close(ended)
+		go func() {
+			select {
+			case <-opts.Stop:
+				q.softStop()
+			case <-ended:
+			}
+		}()
+	}
+	if opts.ExactCenter {
+		coarse = 0
+	}
+	// half the connections keep probing until the first hit (any first hit drops the
+	// probes left): with a fifth, the finer grids of a long window took 14-28 s to reach a
+	// narrow post the scan was far from, with half 10-12 s
+	q.probeCoarse, q.keepProbing = coarse, max(4, int(ds.config.Connections)/2)
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
@@ -1112,7 +1289,53 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	var hitLo, hitHi uint
 	posts := &completeness{posts: map[string]*postFiles{}}
 	recentered := false
+	q.rescue = func(lost []*fastItem) []*fastItem {
+		mu.Lock()
+		defer mu.Unlock()
+		if hitLo == 0 || posts.complete() {
+			return nil
+		}
+		// the post is here but not whole: around it nothing may stay unread
+		m := max((hitHi-hitLo+1)/uncountedShare, xoverNear)
+		var near []*fastItem
+		for _, it := range lost {
+			if it.last+m >= hitLo && it.first <= hitHi+m {
+				near = append(near, it)
+			}
+		}
+		if len(near) > 0 {
+			ds.log(fmt.Sprintf("Fast scan: reading %d ranges given up near the post again", len(near)))
+		}
+		return near
+	}
 	ms := ds.messageScanner
+	if opts.StopWhenComplete {
+		// a post without a file count cannot be counted complete: it is once its files
+		// are complete and the articles around its hits hold no other file of it
+		stopCheck := make(chan struct{})
+		defer close(stopCheck)
+		go func() {
+			t := time.NewTicker(uncountedCheck)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopCheck:
+					return
+				case <-q.drainCh:
+					return
+				case <-t.C:
+				}
+				mu.Lock()
+				lo, hi, done := hitLo, hitHi, posts.uncountedDone()
+				mu.Unlock()
+				if done && q.covered(lo, hi, first, last) {
+					ds.log(fmt.Sprintf("Fast scan: post without file count complete, articles %d - %d and around read", lo, hi))
+					q.softStop()
+					return
+				}
+			}
+		}()
+	}
 
 	ds.fastWorkers(ctx, q, fastDepth, true, func(conn *nntpPool.NNTPConn, r *fastReq, ok []bool) error {
 		items := r.items
@@ -1123,8 +1346,13 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		// dedup, matching and hit recording. Returns true only for a hit the
 		// scan has not seen before - for fusion that is the line the NZB build
 		// still needs.
+		// A hit is recorded before its article counts as read: the other way round
+		// a second copy could take the article as done, close the range and end the
+		// scan in between, and the hit was dropped as too late.
+		var recordHit func(i, n int, v []byte) bool
 		scanLine := func(i, n int, v []byte) bool {
 			lines++
+			matched := matchFastSubject(matcher, v)
 			it := items[i]
 			nu := uint(n)
 			q.mu.Lock()
@@ -1146,23 +1374,34 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 				q.mu.Unlock()
 				return false
 			}
+			it.lastData = time.Now()
+			r.lastData = it.lastData
+			isNew := false
+			if matched && !it.bit(nu) {
+				q.mu.Unlock()
+				if fastHitHook != nil {
+					fastHitHook(nu)
+				}
+				isNew = recordHit(i, n, v)
+				q.mu.Lock()
+			}
 			if r.readTos[i] < nu {
 				r.readTos[i] = nu
 			}
-			it.lastData = time.Now()
 			if it.bit(nu) {
-				// another copy delivered this article already: the sink sees it once
+				// another copy delivered this article already: it counts once
 				q.mu.Unlock()
-				return false
+				return isNew
 			}
 			it.set(nu)
 			q.mu.Unlock()
 			ms.messagesRead.Add(1)
 			ms.bytesRead.Add(uint64(len(v)))
 			ms.iterationNotifier.Enqueue()
-			if !matchFastSubject(matcher, v) {
-				return false
-			}
+			return isNew
+		}
+		recordHit = func(i, n int, v []byte) bool {
+			nu := uint(n)
 			mu.Lock()
 			defer mu.Unlock()
 			select {
@@ -1188,6 +1427,9 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			// the ones most likely to hold the rest of it.
 			if !recentered {
 				recentered = true
+				if opts.Lane != nil {
+					opts.Lane.setHit()
+				}
 				if items[i].probe {
 					ds.log(fmt.Sprintf("Fast scan: probe hit at article %d", n))
 				} else {
@@ -1337,7 +1579,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 }
 
 // phase 2: the overview lines of the hits, built into NZBs by the line scanner
-func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[uint]struct{}) (FastScanStats, error) {
+func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[uint]struct{}, lane *ShareLane) (FastScanStats, error) {
 	var stats FastScanStats
 	nums := make([]uint, 0, len(hits))
 	for n := range hits {
@@ -1358,6 +1600,8 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[u
 	}
 	ms := ds.messageScanner
 	q := newFastQueue(ranges, nil, int(ds.config.OverviewRetries))
+	q.lane = lane
+	q.rescue = func(lost []*fastItem) []*fastItem { return slices.Clone(lost) } // all of them hold hits
 	stall := fastStall
 	q.aliveProbe = func(good uint) bool { return ds.probeAlive(ctx, good, stall) }
 	var mu sync.Mutex
@@ -1385,6 +1629,7 @@ func (ds *DirectSearch) fastOverviews(ctx context.Context, hits, delivered map[u
 				r.readTos[0] = nu
 			}
 			r.items[0].lastData = time.Now()
+			r.lastData = r.items[0].lastData
 			q.mu.Unlock()
 			if _, hit := hits[uint(n)]; !hit {
 				return nil
@@ -1487,6 +1732,7 @@ type completeness struct {
 type postFiles struct {
 	totalFiles int
 	files      map[string]*fileSegs
+	done       int // files with all their segments
 }
 
 type fileSegs struct {
@@ -1494,13 +1740,20 @@ type fileSegs struct {
 	segs  map[int]struct{}
 }
 
-func (c *completeness) add(subject string) {
+func (c *completeness) add(subject string) { c.addDone(subject) }
+
+// addDone adds a hit and reports whether its post is complete now.
+func (c *completeness) addDone(subject string) bool {
 	s, err := subjectparser.Parse(subject)
-	if err != nil || s.TotalFiles == 0 || s.TotalSegments == 0 {
-		return // without counters completeness cannot be judged
+	if err != nil || s.TotalSegments == 0 {
+		return false // without segment counters completeness cannot be judged
 	}
-	if s.File < 1 || s.File > s.TotalFiles || s.Segment < 1 || s.Segment > s.TotalSegments {
-		return // impossible counters must not satisfy completeness
+	if noFileCount(subject) {
+		// the parser reads file 1 of 1 then: tracked for uncountedDone, never complete here
+		s.File, s.TotalFiles = 0, 0
+	}
+	if s.TotalFiles > 0 && (s.File < 1 || s.File > s.TotalFiles) || s.Segment < 1 || s.Segment > s.TotalSegments {
+		return false // impossible counters must not satisfy completeness
 	}
 	key := s.Header + "\x00" + strconv.Itoa(s.TotalFiles)
 	p := c.posts[key]
@@ -1514,13 +1767,38 @@ func (c *completeness) add(subject string) {
 		f = &fileSegs{total: s.TotalSegments, segs: map[int]struct{}{}}
 		p.files[fk] = f
 	}
-	f.segs[s.Segment] = struct{}{}
+	if _, ok := f.segs[s.Segment]; !ok {
+		f.segs[s.Segment] = struct{}{}
+		if len(f.segs) == f.total {
+			p.done++
+		}
+	}
+	return p.totalFiles > 0 && p.done >= p.totalFiles && p.done == len(p.files)
+}
+
+// reCounter: a counter such as [3/13], (12/40) or "3 of 13"
+var reCounter = regexp.MustCompile(`[\[(]\s*\d+\s*(/|of)\s*\d+\s*[\])]|\d+\s+of\s+\d+`)
+
+// noFileCount: the subject has no file counter besides its segment counter.
+func noFileCount(subject string) bool {
+	return len(reCounter.FindAllStringIndex(subject, 3)) < 2
+}
+
+// uncountedDone reports whether a post without a file count has all segments of the
+// files found so far.
+func (c *completeness) uncountedDone() bool {
+	for _, p := range c.posts {
+		if p.totalFiles == 0 && len(p.files) > 0 && p.done == len(p.files) {
+			return true
+		}
+	}
+	return false
 }
 
 // complete reports whether one post has all its files with all their segments.
 func (c *completeness) complete() bool {
 	for _, p := range c.posts {
-		if len(p.files) < p.totalFiles {
+		if p.totalFiles == 0 || len(p.files) < p.totalFiles {
 			continue
 		}
 		ok := true
@@ -1535,6 +1813,55 @@ func (c *completeness) complete() bool {
 		}
 	}
 	return false
+}
+
+// probeGrid lays out the probes around center ("battleship" probing): first the coarse
+// grid every spacing articles, coarseMax/2 pitches each way, which every connection reads
+// before scanning (on a busy group's two-day window a grid over all of it would keep
+// every connection probing for many seconds); then, for the few connections that keep
+// probing, the rest of the coarse grid out to the window's ends and the grids of half the
+// pitch in the gaps of the one before (down to probeMinPitch), by turns. A post far out
+// is met by the coarse grid, one narrower than the spacing nearer the center by a finer
+// grid, and neither waits for all of the other (nzblnk-turbo's ProbeGrid reads the whole
+// coarse grid, then the finer ones). coarse is the number of probes of the first part.
+func probeGrid(center, first, last, spacing, coarseMax uint) (probes []*fastItem, coarse int) {
+	if spacing == 0 {
+		return nil, 0
+	}
+	// the probes at center±off that lie in the window
+	at := func(list []*fastItem, off uint) []*fastItem {
+		if off <= last-center {
+			list = append(list, &fastItem{first: center + off, last: min(center+off+probeSize-1, last), probe: true})
+		}
+		if off <= center-first {
+			list = append(list, &fastItem{first: center - off, last: min(center-off+probeSize-1, last), probe: true})
+		}
+		return list
+	}
+	reach := coarseMax / 2 * spacing
+	ends := max(last-center, center-first)
+	for off := spacing; off <= reach && off <= ends; off += spacing {
+		probes = at(probes, off)
+	}
+	coarse = len(probes)
+	var far, fine []*fastItem
+	for off := reach + spacing; off <= ends && len(far) < probeMax; off += spacing {
+		far = at(far, off)
+	}
+	for pitch := spacing / 2; pitch >= probeMinPitch && len(fine) < probeMax; pitch /= 2 {
+		for off := pitch; off <= ends && len(fine) < probeMax; off += 2 * pitch {
+			fine = at(fine, off)
+		}
+	}
+	for i := 0; (i < len(far) || i < len(fine)) && len(probes) < probeMax; i++ {
+		if i < len(far) {
+			probes = append(probes, far[i])
+		}
+		if i < len(fine) && len(probes) < probeMax {
+			probes = append(probes, fine[i])
+		}
+	}
+	return probes, coarse
 }
 
 func absDiff(a, b uint) uint {

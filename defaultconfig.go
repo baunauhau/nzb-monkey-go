@@ -234,6 +234,9 @@ skip = true
 # Search only in the first group if several groups are provided
 # (the chance to get different results in different groups is virtually 0)
 first_group_only = false
+# Fast scan: search the next group with the connections the first one has no work for,
+# and sample it when the first takes longer than 3 seconds
+parallel_groups = true
 # Use ANSI codes for progress bar output
 use_ansi_codes = true
 # Show counter for progress bar
@@ -247,18 +250,20 @@ boundaries_scanner_step = 500
 boundaries_scanner_tolerance = 30
 # Use the fast subject-first direct search: locate the search window by date,
 # scan article subjects outward from the NZBLNK date, and fetch full overview
-# data only for matching articles (default = false; false keeps the classic
+# data only for matching articles (default = true; false keeps the classic
 # overview scanner)
-fast_scan = false
-# Stop the fast scan in a group once the matched subjects form a complete post
-# (default = true, only used with fast_scan = true)
+fast_scan = true
+# Stop the scan in a group once the matched subjects form a complete post, and
+# skip the remaining groups; the classic scan then reads outward from the link's
+# date (default = true)
 stop_when_complete = true
-# Upper bound of one group's search window in articles (default = 100000000,
+# Upper bound of one group's search window in articles (default = 1000000000,
 # 0 = no limit): when date positioning fails to narrow the window it can span
 # the whole group - billions of articles on big servers - and the scan would
-# run for hours. Windows beyond the bound are skipped instead of scanned
+# run for hours (a busy group holds ~500 million articles in two days, which is
+# a correct window). Windows beyond the bound are skipped instead of scanned
 # (only used with fast_scan = true)
-max_scan_articles = 100000000
+max_scan_articles = 1000000000
 # Read scan chunks near found hits as overview lines (XOVER) instead of subject
 # headers, so hits feed the NZB build during the scan already and their ranges
 # need no second read afterwards. Overview lines cost more per line than bare

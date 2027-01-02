@@ -240,13 +240,14 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `overview_retries` | `3` | Retries per overview request. |
 | `skip` | `true` | Skip the direct search when `best_nzb` already found a complete NZB. |
 | `first_group_only` | `false` | Only search the first group when the NZBLNK lists several (results are virtually always identical across groups). |
+| `parallel_groups` | `true` | Fast scanner only: do not wait for the first group to be read to its end. Connections it has no work for go on to the next group, and after 3 seconds up to half of them read samples there. The group where the post shows up gets all connections. `false` searches one group after the other. |
 | `use_ansi_codes` | `true` | Use ANSI codes for the progress bar. |
 | `show_counter` | `true` | Show a counter in the progress bar. |
 | `one_instance_only` | `true` | Only allow one direct search at a time (avoids exceeding the connection limit). |
 | `boundaries_scanner_step` | `500` | Step size of the classic boundary scan that locates the first/last message for the date range. |
 | `boundaries_scanner_tolerance` | `30` | Tolerance in seconds for boundary/date lookup to consider a date close enough. |
-| `fast_scan` | `false` | Use the subject-first fast scanner: locate the window by date, scan subjects outward from the NZBLNK date and fetch full overview data only for matching articles. `false` keeps the classic overview scanner. |
-| `stop_when_complete` | `true` | Fast scanner only: stop scanning a group once the matched subjects form a complete post. |
+| `fast_scan` | `true` | Use the subject-first fast scanner: locate the window by date, scan subjects outward from the NZBLNK date and fetch full overview data only for matching articles. `false` keeps the classic overview scanner. |
+| `stop_when_complete` | `true` | Stop scanning a group once the matched subjects form a complete post, and skip the remaining groups. The classic scanner then reads its ranges outward from the article at the link's date. |
 | `compression` | `true` | Request NNTP data compressed when supported. Fast scans use `XFEATURE COMPRESS GZIP`, or the compressed XZHDR/XZVER variants when a server refuses XFEATURE but lists them in CAPABILITIES; cached overview scans use XZVER (typically 3-8x less transferred data, with Astraweb yEnc-deflate and Diablo zlib-stream variants supported). Unsupported compression falls back automatically; rare truncated compressed answers are recovered transparently. |
 | `cache` | `false` | Cache scanned overview data for the classic scanner - subsequent searches reuse it. Also stores per-search results, so an identical search is answered without the header scan for 24h (including fast scans). |
 | `cache_path` | `""` | Local backend: cache directory; defaults to the OS user cache dir (e.g. `~/.cache/nzb-monkey-go`). `~/` is expanded. |

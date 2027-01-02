@@ -1,6 +1,7 @@
 package nntpDirectSearch
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,5 +66,30 @@ func TestWithinBoundaryTolerance(t *testing.T) {
 				t.Fatalf("withinBoundaryTolerance(%v, %v, %v, %d) = %v, want %v", tt.forFirst, tt.target, tt.mean, tt.tol, got, tt.want)
 			}
 		})
+	}
+}
+
+// The copies of a date lookup that lost are not cut: a cut connection keeps its slot for
+// seconds, and with 8 connections none was left after a few steps.
+func TestBoundariesScannerKeepsConnections(t *testing.T) {
+	f := newFakeNNTP()
+	f.noCompress, f.overDates = true, true // (the classic scanner reads uncompressed)
+	var n atomic.Int64
+	f.xoverHook = func(a, b int) (bool, time.Duration) { // the copies answer at different times
+		return false, time.Duration(n.Add(1)%3) * 20 * time.Millisecond
+	}
+	ds, done := newTestSearch(t, f)
+	defer done()
+	start := time.Now()
+	for range 4 {
+		if _, err := ds.BoundariesScanner(fakeEpoch.Add(20*time.Hour), fakeEpoch.Add(30*time.Hour), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.accepted.Load(); got > 8 {
+		t.Errorf("%d connections opened, want at most the pool's 8", got)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("took %v: waited for connections", took)
 	}
 }

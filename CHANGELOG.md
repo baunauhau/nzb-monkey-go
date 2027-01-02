@@ -1,5 +1,25 @@
 ## Change log
 
+#### Unreleased
+
+- directsearch: the classic date lookup (fast_scan = false) no longer cuts the
+  copies of a request that lost: with few connections they were all gone after
+  a few steps and the search stood still for 5 s at a time
+- pool: a connection the server ended frees its slot at once; only connections
+  cut by us hold it for 5 s
+- directsearch: on a slow server a request is sent a second time only after
+  twice its usual answer time (at least 4 s, at most 12 s), and a chunk
+  waiting behind another one on the same connection no longer counts as
+  silent. Fewer connections are cut, so fewer are refused and more stay open:
+  on a simulated slow server 45 instead of 270 copies and 58 instead of 73 s
+- fast scan: a group the server hardly answers, or a large one without the post, no longer
+  holds up the others (parallel_groups): connections it has no work for go on to the next
+  group, and after 3 seconds up to half of them read samples there
+- fast scan: ranges the server did not answer are read again at the end if they lie near
+  the post
+- fast scan: a segment could be missing without any warning when two copies of a range
+  were read at the same time and the scan ended at that moment
+
 #### v0.4.7
 
 - directsearch: date probes and the legacy boundaries overview now drop
@@ -37,6 +57,48 @@
   ~1 s, up to ~5 s). A copy that reads its stream out now returns its
   connection to the pool although cancelled; black-hole chunks and shutdown
   paths still cut at once (issue #33)
+
+- directsearch: the coarse probe grid has 400 probes at most (the finer grids
+  stay inside it): on a busy group's two-day window it had ~1,000, and every
+  connection probed for 10+ s before the chunks at the start were read
+
+- directsearch: links with a day only are read outward from the afternoon
+  (16:00) and the morning (06:00) at once instead of from noon; the first
+  hit moves both fronts to it
+
+- directsearch: the fast scan's probe grid has a 2.5-minute spacing (was 5,
+  at least 10,000 articles) and finer grids of half the pitch after it, down
+  to 5,000 articles, read by a fifth of the connections while the others
+  scan: a post spanning fewer articles than the spacing is no longer stepped
+  over (a 16,000-article post 3.5 M articles from the link time took 90 s)
+
+- directsearch: fast_scan is the default now (false keeps the classic
+  scanner), and max_scan_articles defaults to 1,000,000,000: a busy group
+  holds about 500 million articles in two days, a correct window the old
+  bound of 100 million skipped
+
+- directsearch: posts without a file counter ("name" yEnc (1/50), no [n/N])
+  no longer count as complete after their first file - the subject parser
+  reads them as file 1 of 1. The fast scan now stops on such a post once all
+  its files are complete and the articles around its hits (a quarter of their
+  span on each side, at least 5,000) hold no other file of it
+
+- directsearch: a range of the classic scan that keeps timing out is skipped
+  with a warning instead of cancelling the whole scan ("message scanner
+  cancelled" after a few slow first lines on busy servers); ranges also keep
+  the connection's group instead of sending GROUP before each one
+
+- directsearch: the classic scanner honours stop_when_complete too - it reads
+  its ranges outward from the article at the link's date and stops once the
+  matched subjects form a complete post (in 2,500-article ranges then, as the
+  fast scanner); the remaining groups are then skipped.
+  Posts without file counters never count as complete
+
+- directsearch: an empty overview answer no longer ends the date lookup - of
+  the parallel tries the first answer won even without lines, so one backend
+  answering a range empty ended the search with "no messages found within
+  search range" or turned the binary search the wrong way. The edge probes
+  also move inward when a group's first articles are expired
 
 #### v0.4.5
 

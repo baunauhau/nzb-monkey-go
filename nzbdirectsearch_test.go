@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Tensai75/fslock"
+	"github.com/Tensai75/nntpDirectSearch"
 )
 
 // acquireLock must acquire, release and re-acquire the lock file
@@ -86,5 +88,30 @@ func TestValidateUsenetServer(t *testing.T) {
 	}
 	if good.Connections != 20 {
 		t.Fatalf("default connections not applied: %d", good.Connections)
+	}
+}
+
+func TestCenterMessage(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	b := nntpDirectSearch.BoundariesScannerResult{
+		FirstMessage: nntpDirectSearch.BoundariesScannerResultMessage{MessageID: 1000, Date: t0},
+		LastMessage:  nntpDirectSearch.BoundariesScannerResultMessage{MessageID: 2000, Date: t0.Add(10 * time.Hour)},
+	}
+	for _, c := range []struct {
+		at   time.Time
+		want uint
+	}{
+		{t0.Add(5 * time.Hour), 1500},
+		{t0.Add(9 * time.Hour), 1900},
+		{t0.Add(-time.Hour), 1000},     // before the window: its start
+		{t0.Add(20 * time.Hour), 2000}, // after it: its end
+	} {
+		if got := centerMessage(b, c.at.Unix()); got != c.want {
+			t.Errorf("centerMessage at %v = %d, want %d", c.at, got, c.want)
+		}
+	}
+	b.LastMessage.Date = t0 // unusable dates: the middle
+	if got := centerMessage(b, t0.Unix()); got != 1500 {
+		t.Errorf("same dates: %d, want 1500", got)
 	}
 }

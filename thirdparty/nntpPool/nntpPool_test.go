@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -406,4 +407,28 @@ func TestSilentRefusalAfterCutIsNotFatal(t *testing.T) {
 	if got != 0 {
 		t.Fatalf("silent refusal after own cuts counted as genuine failure: connErrors=%d", got)
 	}
+}
+
+// A connection the server ended itself is replaced at once: the server no longer counts it.
+func TestEndedByServerFreesSlot(t *testing.T) {
+	shortGrace(t, time.Minute, time.Minute)
+	s := newLingerServer(t, 1, 0)
+	cp, done := lingerPool(t, s, 1, 0)
+	defer done()
+	conn, err := cp.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.CloseAfter(fmt.Errorf("read: %w", io.EOF))
+	cp.Put(conn)
+	if !cp.lastCut.IsZero() {
+		t.Fatal("counted as a cut of our own")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err = cp.Get(ctx)
+	if err != nil {
+		t.Fatalf("no replacement: %v", err)
+	}
+	cp.Put(conn)
 }

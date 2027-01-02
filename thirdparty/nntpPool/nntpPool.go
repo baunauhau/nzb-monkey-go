@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Tensai75/nntp"
@@ -119,6 +121,7 @@ type NNTPConn struct {
 	*nntp.Conn
 	timestamp time.Time
 	closed    bool
+	ended     bool // by the server: it no longer counts the connection
 }
 
 type connectionPool struct {
@@ -289,7 +292,7 @@ func (cp *connectionPool) Put(conn *NNTPConn) {
 		if conn.closed {
 			cp.debug("closing returned connection because it is already closed")
 			cp.connsMutex.Unlock()
-			cp.closeConn(conn, true)
+			cp.closeConn(conn, !conn.ended)
 			return
 		}
 		select {
@@ -598,6 +601,16 @@ func (c *NNTPConn) Close() {
 		}
 		c.closed = true
 	}
+}
+
+// CloseAfter closes the connection after a failed request that nobody cancelled. When the
+// server ended it, the server no longer counts it: its slot in the pool is free at once.
+func (c *NNTPConn) CloseAfter(err error) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		c.ended = true
+	}
+	c.Close()
 }
 
 func (c *NNTPConn) ping() error {

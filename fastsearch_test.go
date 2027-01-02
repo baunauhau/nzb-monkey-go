@@ -357,10 +357,10 @@ func TestNzbDateSpanAndProbeSpacing(t *testing.T) {
 	oldStart, oldEnd := startDate, endDate
 	t.Cleanup(func() { startDate, endDate = oldStart, oldEnd })
 	startDate, endDate = 0, 86400
-	if got := probeSpacing(86400 * 100); got != 30000 {
+	if got := probeSpacing(86400 * 100); got != 15000 {
 		t.Errorf("probeSpacing = %d", got)
 	}
-	if got := probeSpacing(1000); got != 20000 {
+	if got := probeSpacing(1000); got != 10000 {
 		t.Errorf("probeSpacing for a small range = %d", got)
 	}
 }

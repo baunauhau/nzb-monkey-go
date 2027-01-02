@@ -65,6 +65,13 @@ type fakeNNTP struct {
 	xoverReqs     atomic.Int64
 	xhdrCalls     atomic.Int64
 	xhdrArts      atomic.Int64
+
+	// xoverHook, if set, makes an XOVER answer come after delay, and without lines if empty
+	xoverHook func(a, b int) (empty bool, delay time.Duration)
+	groupCmds atomic.Int64 // GROUP commands
+	overDates bool         // XOVER lines carry the articles' own dates, not one for all
+	// overForeign, if set: this XOVER is answered with the next articles after the range
+	overForeign func() bool
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -206,6 +213,7 @@ func (f *fakeNNTP) handle(c net.Conn) {
 		case "DATE":
 			fmt.Fprint(w, "111 20261205000000\r\n")
 		case "GROUP":
+			f.groupCmds.Add(1)
 			fmt.Fprintf(w, "211 %d 1 %d %s\r\n", f.total, f.total, cmd[1])
 		case "XHDR", "XZHDR":
 			xz := strings.EqualFold(cmd[0], "XZHDR")
@@ -350,13 +358,29 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			f.xoverMu.Lock()
 			f.xoverRanges = append(f.xoverRanges, [2]int{a, b})
 			f.xoverMu.Unlock()
+			if f.xoverHook != nil {
+				empty, delay := f.xoverHook(a, b)
+				w.Flush()
+				time.Sleep(delay)
+				if empty {
+					send("224", "")
+					break
+				}
+			}
+			if f.overForeign != nil && f.overForeign() {
+				a, b = b+1, b+10
+			}
 			hang := f.overHang != 0 && a <= f.overHang && f.overHang <= b && f.overHung.CompareAndSwap(false, true)
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {
 				if hang && n == f.overHang {
 					break
 				}
-				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\tSat, 05 Dec 2026 00:00:00 GMT\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), n)
+				date := "Sat, 05 Dec 2026 00:00:00 GMT"
+				if f.overDates {
+					date = f.date(n).Format(time.RFC1123Z)
+				}
+				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\t%s\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), date, n)
 			}
 			if hang { // the lines so far, then nothing until the client gives up
 				if compress || xz {
@@ -1194,6 +1218,7 @@ func TestFastQueueIdleHedge(t *testing.T) {
 	// silent longer than the idle threshold but not the hedge time
 	q.mu.Lock()
 	r.items[0].sent = time.Now().Add(-200 * time.Millisecond)
+	r.sentAt, r.lastData = r.items[0].sent, r.items[0].sent
 	q.mu.Unlock()
 
 	start := time.Now()
@@ -2183,5 +2208,87 @@ func TestFastQueueDoneChunkCancelsIdleCopy(t *testing.T) {
 	defer q.mu.Unlock()
 	if !slow.cancelled {
 		t.Fatal("the slower copy of a completed chunk was not cancelled")
+	}
+}
+
+// hedgeQueue: a queue of three chunks, the first two sent on one connection age ago.
+func hedgeQueue(age time.Duration) (*fastQueue, []*fastItem, *fastReq) {
+	items := []*fastItem{{first: 1, last: 100}, {first: 101, last: 200}, {first: 201, last: 300}}
+	q := newFastQueue(items, nil, 3)
+	r := &fastReq{items: q.take(2)}
+	q.start(r)
+	r.sentAt = time.Now().Add(-age)
+	r.lastData = r.sentAt
+	for _, it := range r.items {
+		it.sent = r.sentAt
+	}
+	return q, items, r
+}
+
+// On a server whose usual answer takes seconds a chunk is copied later than on a fast one.
+func TestFastHedgeWaitsForSlowServer(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		age, typical time.Duration
+		copied       bool
+	}{
+		{"fast server", 5 * time.Second, 500 * time.Millisecond, true},
+		{"slow server, usual wait", 5 * time.Second, 3 * time.Second, false},
+		{"slow server, too long", 7 * time.Second, 3 * time.Second, true},
+		{"very slow server, bounded", 13 * time.Second, 30 * time.Second, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q, items, _ := hedgeQueue(c.age)
+			q.typical = c.typical
+			if got := q.take(1)[0] != items[2]; got != c.copied {
+				t.Errorf("copied = %v, want %v", got, c.copied)
+			}
+		})
+	}
+}
+
+// A chunk behind another one on the same connection is not silent while that one is read.
+func TestFastHedgePipelinedChunkWaits(t *testing.T) {
+	q, items, r := hedgeQueue(6 * time.Second)
+	items[0].lastData = time.Now()
+	r.lastData = items[0].lastData
+	if got := q.take(1)[0]; got != items[2] {
+		t.Errorf("took %d-%d, want the new chunk", got.first, got.last)
+	}
+}
+
+// A copy that is held up between receiving a hit and recording it: the second copy of the
+// range reads it to the end meanwhile, and the hit must not be lost.
+func TestFastScanHitOfASlowCopyIsNotLost(t *testing.T) {
+	quickTimes(t, 100*time.Millisecond, 20*time.Second)
+	fastDeadAfter = 20 * time.Second // the second copy comes first
+	f := newFakeNNTP()
+	f.hangChunk, f.hits = 0, map[int]string{}
+	for i := 1; i <= 20; i++ {
+		f.hits[1000+i] = fmt.Sprintf(`[1/1] - "SECRET.rar" yEnc (%d/20)`, i)
+	}
+	var held atomic.Bool
+	release := make(chan struct{})
+	fastHitHook = func(n uint) {
+		if n == 1010 && held.CompareAndSwap(false, true) {
+			select {
+			case <-release:
+			case <-time.After(6 * time.Second):
+			}
+		}
+	}
+	ds, done := newTestSearch(t, f)
+	defer func() { done(); fastHitHook = nil }()
+	nzbs, err := ds.FastMessageScanner("SECRET", 1, 2500, FastScanOptions{Center: 1250}, nil)
+	close(release)
+	if err != nil || len(nzbs) != 1 {
+		t.Fatalf("%d posts, %v", len(nzbs), err)
+	}
+	segs := 0
+	for _, file := range nzbs[0].Files {
+		segs += len(file.Segments)
+	}
+	if !held.Load() || segs != 20 {
+		t.Errorf("held %v, %d of 20 segments (%+v)", held.Load(), segs, ds.GetFastScanStats())
 	}
 }

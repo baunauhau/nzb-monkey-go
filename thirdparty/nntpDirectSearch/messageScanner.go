@@ -3,8 +3,10 @@ package nntpDirectSearch
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +42,9 @@ type messageScanner struct {
 	messagesRead           atomic.Uint64
 	bytesRead              atomic.Uint64
 	droppedRanges          atomic.Int64
-	fastStats              atomic.Value // FastScanStats of the last fast scan
+	fastStats              atomic.Value  // FastScanStats of the last fast scan
+	posts                  *completeness // with stop when complete: the counters of the hits
+	stopped                atomic.Bool   // the scan ended with a complete post
 }
 
 var (
@@ -65,6 +69,14 @@ var (
 // It returns an error if no group is selected, if the message range is invalid, if
 // no messages are found, or if there is an issue with NNTP requests.
 func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage uint, iterationFunc func()) ([]*nzbparser.Nzb, error) {
+	return ds.MessageScannerFrom(header, firstMessage, lastMessage, firstMessage, false, iterationFunc)
+}
+
+// MessageScannerFrom is MessageScanner reading the ranges outward from center (the
+// article estimated at the post's date), alternately after and before it. With
+// stopWhenComplete it stops once the hits form a complete post (counters such as
+// "[3/13]" and "(12/40)"); the other posts found by then are returned as they are.
+func (ds *DirectSearch) MessageScannerFrom(header string, firstMessage, lastMessage, center uint, stopWhenComplete bool, iterationFunc func()) ([]*nzbparser.Nzb, error) {
 	if ds.group == "" {
 		return nil, ErrNoGroupSelected
 	}
@@ -91,6 +103,9 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 		linesScannerChannel:    make(chan string, 10000),
 		results:                make(map[string]map[string]nzbparser.NzbFile),
 	}
+	if stopWhenComplete {
+		ds.messageScanner.posts = &completeness{posts: map[string]*postFiles{}}
+	}
 	ds.messageScanner.iterationNotifier = newCallbackNotifier(messageScannerCtx, iterationFunc)
 
 	// start line scanners
@@ -103,20 +118,24 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 
 	// start overview scanners
 	ds.log("Starting message overview scanners")
-	last := firstMessage - 1
-	first := firstMessage
-	for last < lastMessage {
-		first = last + 1
-		last = min(first+ds.config.Step-1, lastMessage)
+	// a scan that may stop early wastes what the ranges in flight read beyond the post
+	// (up to 2 x connections of them): it reads small ones, as the fast scanner does
+	step := ds.config.Step
+	if stopWhenComplete {
+		step = min(step, classicSearchStep)
+	}
+dispatch:
+	for _, r := range outwardRanges(firstMessage, lastMessage, center, step) {
 		select {
 		case <-ds.messageScanner.ctx.Done():
+			if ds.messageScanner.stopped.Load() {
+				break dispatch
+			}
 			return nil, ErrMessageScannerCancelled
 		case ds.messageScanner.overviewScannerLimiter <- struct{}{}:
-			f := first
-			l := last
 			ds.messageScanner.overviewScannerWG.Go(func() {
 				defer func() { <-ds.messageScanner.overviewScannerLimiter }()
-				ds.overviewScanner(f, l, 0)
+				ds.overviewScanner(r[0], r[1], 0)
 			})
 		}
 	}
@@ -156,10 +175,53 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 	return nzbFiles, nil
 }
 
+// classicSearchStep: articles per overview request of a classic scan that may stop early
+const classicSearchStep uint = 2500
+
+// FoundComplete reports whether the last MessageScannerFrom with stopWhenComplete found a
+// complete post (one with file and segment counters).
+func (ds *DirectSearch) FoundComplete() bool {
+	return ds.messageScanner != nil && ds.messageScanner.stopped.Load()
+}
+
+// outwardRanges splits first..last into ranges of step articles, starting at center
+// and then alternately after and before it (center = first: in order).
+func outwardRanges(first, last, center, step uint) [][2]uint {
+	center = min(max(center, first), last)
+	var after, before [][2]uint
+	for a := center; a <= last; a += step {
+		after = append(after, [2]uint{a, min(a+step-1, last)})
+		if a+step < a { // overflow
+			break
+		}
+	}
+	for b := center; b > first; {
+		a := first
+		if b-first > step {
+			a = b - step
+		}
+		before = append(before, [2]uint{a, b - 1})
+		b = a
+	}
+	out := make([][2]uint, 0, len(after)+len(before))
+	for i := 0; i < len(after) || i < len(before); i++ {
+		if i < len(after) {
+			out = append(out, after[i])
+		}
+		if i < len(before) {
+			out = append(out, before[i])
+		}
+	}
+	return out
+}
+
 // overviewScanner acquires an overview reader for a message range.
 func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	if restart > ds.config.OverviewRetries {
-		ds.reportMessageScannerError(ErrOverviewReaderFailed(ds.config.OverviewRetries, first, last))
+		// one range that keeps timing out (usually at its first line, on a busy server)
+		// is given up, not the whole scan: the post is usually elsewhere
+		ds.messageScanner.droppedRanges.Add(1)
+		ds.log(ErrOverviewReaderFailed(ds.config.OverviewRetries, first, last).Error() + ": range skipped")
 		return
 	}
 	var conn *nntpPool.NNTPConn
@@ -205,6 +267,11 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	default:
 	}
 	if conn == nil || reader == nil {
+		if errors.Is(lastErr, os.ErrDeadlineExceeded) { // a slow range, as above: skipped
+			ds.messageScanner.droppedRanges.Add(1)
+			ds.log(ErrRetrievingMessageOverview(first, last, lastErr).Error() + ": range skipped")
+			return
+		}
 		ds.reportMessageScannerError(ErrRetrievingMessageOverview(first, last, lastErr))
 		return
 	}
@@ -366,6 +433,10 @@ func (ds *DirectSearch) lineScanner() {
 						Bytes:  overview.Bytes,
 					})
 					ds.messageScanner.results[headerHash][fileHash] = file
+					if p := ds.messageScanner.posts; p != nil && p.addDone(subject.Subject) && ds.messageScanner.stopped.CompareAndSwap(false, true) {
+						ds.log("Complete post found: stopping the scan")
+						ds.messageScanner.ctxCancel()
+					}
 					ds.messageScanner.resultsMutex.Unlock()
 				}
 			}

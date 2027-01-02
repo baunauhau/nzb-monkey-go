@@ -170,7 +170,11 @@ func (ds *DirectSearch) FastBoundariesWithOptions(targets []time.Time, o FastDat
 			stop()
 			if err != nil || ctx.Err() != nil {
 				conn.SetDeadline(time.Now())
-				conn.Close()
+				if ctx.Err() == nil {
+					conn.CloseAfter(err)
+				} else {
+					conn.Close()
+				}
 				ds.pool.Put(conn)
 				if err == nil {
 					err = ctx.Err()
