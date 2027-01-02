@@ -1,7 +1,10 @@
 ## Change log
 
-#### v0.5.0-turbo.3 (fork of baunauhau)
+#### v0.6.0 (fork of baunauhau)
 
+- the releases of this fork are numbered without "-turbo" from now on; this one follows
+  v0.5.0-turbo.2
+- merged luni's v0.4.8: its changes were here already
 - direct search: large posts are found faster on a fast server. The patterns that take a
   subject apart were prepared again for every segment, one segment at a time: 12 s for a
   post of 250,000 segments. Now they are prepared once, and each file's subject is taken
